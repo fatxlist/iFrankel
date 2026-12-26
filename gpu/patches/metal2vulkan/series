@@ -97,3 +97,4 @@ Runtime-restore-linear-filter-feature-and-v1-DRM-mod.patch
 Runtime-non-coherent-dma-buf-import-and-in-block-MOD.patch
 Runtime-query-mutable-DRM_FORMAT_MOD_LINEAR-dma-buf-.patch
 Runtime-skip-unchanged-upload-copies-for-mapped-impo.patch
+Runtime-record-the-Vulkan-failure-before-querying-de.patch
