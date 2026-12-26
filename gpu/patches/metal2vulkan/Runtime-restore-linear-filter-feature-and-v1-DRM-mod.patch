@@ -13,7 +13,7 @@ Subject: [PATCH] Runtime: restore linear filter feature and v1 DRM modifier
  5 files changed, 152 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 73d74779a6edfda4f47e799be85a475594eceba8..29cb3a63d1bd63df74e9a6f356b330237bdbdd35 100644
+index 04e085fc0ceff5074a56224cd3567365419a7480..8357942726a536f7bfe9fdee4e35d8a6168e1625 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -375,6 +375,9 @@ pub(crate) struct Core {
@@ -35,7 +35,7 @@ index 73d74779a6edfda4f47e799be85a475594eceba8..29cb3a63d1bd63df74e9a6f356b33023
              linear_plane_pitch: (capabilities.driver_bugs).contains(&DriverBug::LinearPlanePitch),
              multisample_stencil_copy: (capabilities.driver_bugs)
                  .contains(&DriverBug::MultisampleStencilCopy),
-@@ -2925,6 +2930,7 @@ impl Core {
+@@ -2928,6 +2933,7 @@ impl Core {
              lock(&self.format_features_cache).insert(format, features);
              features
          });
@@ -43,7 +43,7 @@ index 73d74779a6edfda4f47e799be85a475594eceba8..29cb3a63d1bd63df74e9a6f356b33023
          // The device tests' stand-in for a device whose linear tiling of the 32-bit integer
          // formats lacks the image atomic (`linear_atomics_dropped`).
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -2961,6 +2967,28 @@ impl Core {
+@@ -2964,6 +2970,28 @@ impl Core {
          };
          (three.linear_tiling_features, three.optimal_tiling_features)
      }
@@ -73,7 +73,7 @@ index 73d74779a6edfda4f47e799be85a475594eceba8..29cb3a63d1bd63df74e9a6f356b33023
      pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
          match class {
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index c5adfb4e03a0ff3d89ab02a87369cac91b43a282..12b30a59334639d2683f2e4a488714f1c88073a1 100644
+index bcf5ad7c86e2e6d0a3f4523fd5881b0365f000ba..878cb5d8c643f71d2c70381f9f0315e71033ac3b 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -99,6 +99,16 @@ const ROWS: &[Row] = rows! {
@@ -94,10 +94,10 @@ index c5adfb4e03a0ff3d89ab02a87369cac91b43a282..12b30a59334639d2683f2e4a488714f1
      // writes the colour of the fragments its fragment shader demoted where the shader needs the
      // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index aec59329c3518b58064fcbe0f6bb50b9e0b93d8c..6d97ff4e9f0a49bc5976da00055fe8f400bb7ff4 100644
+index 29994442c44b3ff7b6efcda9977732b399937ff1..adc76f422f96df478c4334265fd2c4f1b6daea91 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1483,6 +1483,11 @@ pub enum DriverBug {
+@@ -1489,6 +1489,11 @@ pub enum DriverBug {
      /// (tiann/iDroid#3647). End and resume the rendering with an out-of-pass memory barrier
      /// instead of emitting an in-pass barrier.
      MidRenderPassBarrier,
@@ -239,7 +239,7 @@ index a14d010b5080adc64f5dfb687b523ab8a10003b3..c4aa05b50433a5c8b0b912cbfb0c152d
  
  /// A format's features in the two tilings a plane's image in place takes ([`InPlaceTiling`]): its
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 4019318de1e9cace005e7c89c09609e43b36ed8f..950c18b3e1bcad1ac4e4ef7b7bcd6f115abd394b 100644
+index 79a3d2ab43feca24e3c2ab2b8f13d5d163d05a8a..2733532ae34cd3583ef23bd6f270adceaf2b24d8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -38,6 +38,44 @@ fn multisample_tile_read_bug_range() {

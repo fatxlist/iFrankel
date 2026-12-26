@@ -431,10 +431,10 @@ index beff058759ebbb829d3ad3285e028b93a807b502..dc663f33e70dbb8a5d4ecf397bbd39d7
              (self.private_overs).owe(span.block, (span.start, span.end), 0);
          }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index ed374cc13a79c2aea7b10c25ec4f1180e1600ed4..6d913146299f88d73f0d6f09d3ad3fcca33ff9a1 100644
+index 9337f0199a4392181c032a29b8d02d64b5b8b378..82d5074dc511ade7a2a7a42a4fa1f4b237a2d5ca 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3692,10 +3692,16 @@ impl Device {
+@@ -3697,10 +3697,16 @@ impl Device {
              core.work.list_over(buffer);
          }
          // Over a block whose writes are all known, the submissions keep what changes its bytes

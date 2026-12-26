@@ -16,7 +16,7 @@ Subject: [PATCH] Runtime: non-coherent dma-buf import and in-block MOD_LINEAR
  8 files changed, 269 insertions(+), 24 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 29cb3a63d1bd63df74e9a6f356b330237bdbdd35..ac989e8c89d36c66da90c68e8a58738ebf4f3c6c 100644
+index 8357942726a536f7bfe9fdee4e35d8a6168e1625..bcf0855241c87a862aab13843d458d0c73645c3b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -378,6 +378,10 @@ pub(crate) struct Core {
@@ -77,7 +77,7 @@ index 29cb3a63d1bd63df74e9a6f356b330237bdbdd35..ac989e8c89d36c66da90c68e8a58738e
              multisample_stencil_copy: (capabilities.driver_bugs)
                  .contains(&DriverBug::MultisampleStencilCopy),
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 12b30a59334639d2683f2e4a488714f1c88073a1..7bccdb02f7a420de4405497c237014575e9cbf59 100644
+index 878cb5d8c643f71d2c70381f9f0315e71033ac3b..6102ea7831b98c03f2e758cfc964aeb654112983 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -109,6 +109,16 @@ const ROWS: &[Row] = rows! {
@@ -98,10 +98,10 @@ index 12b30a59334639d2683f2e4a488714f1c88073a1..7bccdb02f7a420de4405497c23701457
      // writes the colour of the fragments its fragment shader demoted where the shader needs the
      // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 6d97ff4e9f0a49bc5976da00055fe8f400bb7ff4..b6005f73e39479bea8684860e56f893542ad35c0 100644
+index adc76f422f96df478c4334265fd2c4f1b6daea91..6cd4820e56059312546d40430cfb691e3f4c1796 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1488,6 +1488,13 @@ pub enum DriverBug {
+@@ -1494,6 +1494,13 @@ pub enum DriverBug {
      /// works. Restore the bit when the linear tiling has `SAMPLED_IMAGE` and optimal tiling has
      /// `SAMPLED_IMAGE_FILTER_LINEAR`.
      LinearFilterFeature,
@@ -347,7 +347,7 @@ index 8ee2beb079134b3685f43f1d5052fb6622f416e8..45127463e79336f227c1d315422ccea6
          spilled: false,
          own: Some(own),
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 950c18b3e1bcad1ac4e4ef7b7bcd6f115abd394b..f50041e95e51fd8283fbb7ce5df77b29d09bbe40 100644
+index 2733532ae34cd3583ef23bd6f270adceaf2b24d8..a8db236c8dec6436c7b80db33fe6b76abdbae49d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -52,6 +52,20 @@ fn linear_filter_feature_bug_range() {
@@ -443,7 +443,7 @@ index 78bd2b56ab7035a8e9327aaafdabafc5398dd705..ecc9abea08a4edef7b5385cb1ffe32f2
  pub(crate) mod on_device {
      use crate::memory::Release;
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb60acbc15 100644
+index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..165b01b9a25c662e3550f1cc6bdad56dd7b31c3c 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -3026,7 +3026,7 @@ impl Device {
@@ -455,7 +455,7 @@ index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb
          let fit = fit_linear(&mut plan, over.bind, |plan, bind| {
              // SAFETY: the device is live, and `plan` was checked against its image format query;
              // no image is bound.
-@@ -3218,7 +3218,15 @@ impl Device {
+@@ -3223,7 +3223,15 @@ impl Device {
              (Source::Over(..), None) => (Bind::Pooled, None),
              (Source::Over(buffer, offset, bytes_per_row, _), Some(laid)) => {
                  let ground = Ground::of(core, buffer);
@@ -472,7 +472,7 @@ index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb
                  // The host reaches the image's memory too: general, from preinitialized, the
                  // layout of bytes the host wrote. Over an import the image is made with the
                  // import's handle, so undefined (`VUID-VkImageCreateInfo-pNext-01443`), and its
-@@ -4274,6 +4282,16 @@ fn check_over(
+@@ -4290,6 +4298,16 @@ fn check_over(
      // one other in-place image an import takes before the copy, for the plan and for its plain
      // form alike.
      let route = |plan: &Plan| {
@@ -489,7 +489,7 @@ index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb
          let (extent, features) = held(plan, base);
          let explicit = match base {
              Laid::DmaBuf { explicit: false } => Some(Laid::DmaBuf { explicit: true }),
-@@ -4294,9 +4312,13 @@ fn check_over(
+@@ -4310,9 +4328,13 @@ fn check_over(
      };
      // The explicit image's own import takes a duplicate of the block's fd of the dma-buf
      // (`memory::Block::dma_buf`), which a block whose import found no fd to spare holds none of
@@ -506,7 +506,7 @@ index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb
      let (laid, extent, features) = route(plan);
      let (linear, _) = tiling_features(core, laid, plan.format);
      // An extended plan whose in-place image the device makes plain but not extended (its linear
-@@ -4703,7 +4725,10 @@ fn tiling_features(
+@@ -4719,7 +4741,10 @@ fn tiling_features(
  /// bar.
  fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk::Extent3D> {
      let (handle, dedicated_ok) = match laid {
@@ -518,7 +518,7 @@ index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb
          Laid::HostMemory { explicit: true } => (
              vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
              false,
-@@ -4765,6 +4790,13 @@ fn imported_extent(
+@@ -4781,6 +4806,13 @@ fn imported_extent(
      .ok()?;
      let max = properties.image_format_properties.max_extent;
      let memory = answer.external_memory_properties;
@@ -532,7 +532,7 @@ index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb
      (memory.compatible_handle_types.contains(handle))
          .then_some((max, memory.external_memory_features))
  }
-@@ -7139,14 +7171,17 @@ fn over_bind(
+@@ -7155,14 +7187,17 @@ fn over_bind(
      ground: &Ground,
      (offset, bytes_per_row): (u64, u64),
      laid: Laid,

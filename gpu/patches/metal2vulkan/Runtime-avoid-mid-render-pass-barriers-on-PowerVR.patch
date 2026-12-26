@@ -13,7 +13,7 @@ End and reopen rendering with an out-of-pass barrier instead of vkCmdPipelineBar
  5 files changed, 25 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6f85e337e59ff7aad3759ab831b31657edf546eb..73d74779a6edfda4f47e799be85a475594eceba8 100644
+index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..04e085fc0ceff5074a56224cd3567365419a7480 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -372,6 +372,9 @@ pub(crate) struct Core {
@@ -36,7 +36,7 @@ index 6f85e337e59ff7aad3759ab831b31657edf546eb..73d74779a6edfda4f47e799be85a4755
              multisample_stencil_copy: (capabilities.driver_bugs)
                  .contains(&DriverBug::MultisampleStencilCopy),
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 097eb1dfe8efef539b33df7924cf73e31085618f..c5adfb4e03a0ff3d89ab02a87369cac91b43a282 100644
+index 20fe17a140f65e0a558e73d778a66ca1b221d03f..bcf5ad7c86e2e6d0a3f4523fd5881b0365f000ba 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -93,6 +93,12 @@ const ROWS: &[Row] = rows! {
@@ -53,13 +53,13 @@ index 097eb1dfe8efef539b33df7924cf73e31085618f..c5adfb4e03a0ff3d89ab02a87369cac9
      // writes the colour of the fragments its fragment shader demoted where the shader needs the
      // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 4d021f2924f96139b81c9053fdd953e5280b1f13..aec59329c3518b58064fcbe0f6bb50b9e0b93d8c 100644
+index 8b608a39c88e46cc23401591eabdac7c0467d8a2..29994442c44b3ff7b6efcda9977732b399937ff1 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1478,6 +1478,11 @@ pub enum DriverBug {
-     /// A secondary command buffer that inherits a dynamic rendering leaves the driver's state
-     /// broken. Such passes record inline on the primary, with their ordinary stores.
-     SecondaryInDynamicRendering,
+@@ -1484,6 +1484,11 @@ pub enum DriverBug {
+     /// attachments with the first format's layout. Disable coherent tile-image colour reads
+     /// so passes fall back to render-pass input attachments.
+     TileImageColorRead,
 +    /// On Imagination's PowerVR driver, recording `vkCmdPipelineBarrier2` inside an active
 +    /// rendering triggers `InsertMidRenderPassBarrier` / `StartSubCommand` heap corruption
 +    /// (tiann/iDroid#3647). End and resume the rendering with an out-of-pass memory barrier
@@ -69,10 +69,10 @@ index 4d021f2924f96139b81c9053fdd953e5280b1f13..aec59329c3518b58064fcbe0f6bb50b9
  
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cf8ec3437f0e894ed142e8fc3713ce74ea48ed4f 100644
+index cf31fda70ee58bb2ec2f2a092b0b6134dd9f6b4c..b657a4eb3a899d46bd93fdea1e16ddf269c04fd5 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -4315,6 +4315,9 @@ impl RenderCommandEncoder {
+@@ -4323,6 +4323,9 @@ impl RenderCommandEncoder {
          if !self.pixel_owed {
              return Ok(());
          }
@@ -82,7 +82,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cf8ec3437f0e894ed142e8fc3713ce74
          self.region_barrier(
              vk::MemoryBarrier2::default()
                  .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-@@ -4430,7 +4433,8 @@ impl RenderCommandEncoder {
+@@ -4438,7 +4441,8 @@ impl RenderCommandEncoder {
          if self.drew {
              self.shadowed.iter_mut().for_each(Shadowed::barrier);
          }
@@ -93,7 +93,7 @@ index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..cf8ec3437f0e894ed142e8fc3713ce74
              && (hazards == 0 || (!self.owed && !self.wrote && hazards & self.scissor_cells() == 0))
          {
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 7ac4cc1effb095d66d0b3fe1852fe8baf4c23c91..4019318de1e9cace005e7c89c09609e43b36ed8f 100644
+index 3f8c1f4608a85c5c76f6bdf84eede03b9bab0139..79a3d2ab43feca24e3c2ab2b8f13d5d163d05a8a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -111,6 +111,10 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
