@@ -282,3 +282,45 @@ func TestCopyJBSafety(t *testing.T) {
 		t.Fatal("copyJB accepted a symlink with NUL in linkname")
 	}
 }
+
+func TestHoldLaunchctlStopsAtBlankLine(t *testing.T) {
+	status := strings.Join([]string{
+		"Status: install ok installed",
+		"Version: 1.0",
+		"Package: before",
+		"",
+		"Package: launchctl",
+		"Essential: yes",
+		"Status: install ok installed",
+		"Architecture: iphoneos-arm64",
+		"Version: 1:1.1.1",
+		"",
+		"Status: install ok installed",
+		"Version: 2.9.4-1",
+		"Package: after",
+		"",
+	}, "\n")
+	want := strings.Join([]string{
+		"Status: install ok installed",
+		"Version: 1.0",
+		"Package: before",
+		"",
+		"Package: launchctl",
+		"Essential: yes",
+		"Status: hold ok installed",
+		"Architecture: iphoneos-arm64",
+		"Version: 99:1.2.0-idroid",
+		"",
+		"Status: install ok installed",
+		"Version: 2.9.4-1",
+		"Package: after",
+		"",
+	}, "\n")
+	got := string(holdLaunchctl([]byte(status)))
+	if got != want {
+		t.Fatalf("holdLaunchctl modified neighboring stanza:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if again := string(holdLaunchctl([]byte(got))); again != want {
+		t.Fatalf("holdLaunchctl is not idempotent:\n%s", again)
+	}
+}

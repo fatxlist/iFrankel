@@ -263,6 +263,8 @@ func holdLaunchctl(status []byte) []byte {
 	in := false
 	for i, line := range lines {
 		switch {
+		case line == "":
+			in = false
 		case strings.HasPrefix(line, "Package: "):
 			in = line == "Package: launchctl"
 		case in && line == "Status: install ok installed":
