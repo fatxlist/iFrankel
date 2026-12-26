@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:03:21 +0400
+Subject: [PATCH] Runtime: skip unchanged upload copies for mapped imported
+ over-textures
+
+---
+ crates/metal2vulkan-runtime/src/over.rs    | 331 +++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/submit.rs  |  21 +-
+ crates/metal2vulkan-runtime/src/texture.rs |  14 +-
+ 3 files changed, 361 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index ca4a731d565a1de23e73f6c2d23a2bbbec5b64af..4c95a7d53f998544ce5502fe24f1381150a9042c 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -969,6 +969,243 @@ impl Drop for ManagedOvers {
+     }
+ }
+ 
++const MAPPED_OVER_MAX_ENTRY_BYTES: usize = 256 * 1024;
++const MAPPED_OVER_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
++
++/// Compares `height` rows of `row_bytes` (spaced `stride` bytes apart at `src`) against
++/// `snapshot`. Returns `false` when `valid` and all rows match byte-for-byte; otherwise updates
++/// `snapshot` and returns `true`.
++///
++/// # Safety
++///
++/// When `height > 0 && row_bytes > 0`, `src` must be readable for
++/// `(height - 1) * stride + row_bytes` bytes.
++unsafe fn compare_and_update_rows(
++    src: *const u8,
++    stride: usize,
++    row_bytes: usize,
++    height: usize,
++    snapshot: &mut Vec<u8>,
++    valid: bool,
++) -> bool {
++    let total = row_bytes * height;
++    if valid && snapshot.len() == total {
++        let mut same = true;
++        for y in 0..height {
++            // SAFETY: the caller guarantees `src` spans all rows at `stride`.
++            let live = unsafe { std::slice::from_raw_parts(src.add(y * stride), row_bytes) };
++            let kept = &snapshot[y * row_bytes..(y + 1) * row_bytes];
++            if live != kept {
++                same = false;
++                break;
++            }
++        }
++        if same {
++            return false;
++        }
++    }
++    snapshot.resize(total, 0);
++    for y in 0..height {
++        // SAFETY: the caller guarantees `src` spans all rows at `stride`.
++        let live = unsafe { std::slice::from_raw_parts(src.add(y * stride), row_bytes) };
++        snapshot[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(live);
++    }
++    true
++}
++
++struct MappedKept {
++    texture: Weak<TextureInner>,
++    memory: Span,
++    block: Weak<Block>,
++    row_bytes: usize,
++    height: usize,
++    stride: usize,
++    snapshot: Vec<u8>,
++    snapshot_valid: bool,
++    blocked_until: u64,
++    needs_settle: bool,
++}
++
++impl MappedKept {
++    fn mark_written(&mut self, value: u64, has_coherence: bool) {
++        self.snapshot_valid = false;
++        self.blocked_until = self.blocked_until.max(value);
++        self.needs_settle |= has_coherence;
++    }
++
++    fn written_by(&self, image: vk::Image, leans: &Leans) -> bool {
++        leans.untracked
++            || leans.unbound
++            || leans.wrote.meets(self.memory)
++            || leans
++                .backed
++                .iter()
++                .any(|&(span, _)| span.meets(self.memory))
++            || leans.writes_first(image)
++    }
++}
++
++/// Skips redundant upload `vkCmdCopyBufferToImage` copies for small static `Form::Copied`
++/// textures over mapped imported `Shared` blocks by comparing their packed rows on the CPU.
++#[derive(Default)]
++pub(crate) struct MappedOvers {
++    kept: HashMap<vk::Image, MappedKept, BuildHasherDefault<AddressHasher>>,
++    total_bytes: usize,
++}
++
++impl MappedOvers {
++    fn prune(&mut self) {
++        self.kept.retain(|_, kept| kept.texture.strong_count() > 0);
++        self.total_bytes = self
++            .kept
++            .values()
++            .map(|kept| kept.row_bytes * kept.height)
++            .sum();
++    }
++
++    pub(crate) fn add(&mut self, texture: &Arc<TextureInner>, copy: &OverCopy, block: &Arc<Block>) {
++        self.prune();
++        if !copy.shared
++            || !copy.imported
++            || copy.on_events
++            || block.memory.mapping.is_none()
++            || copy.unit.block != [1, 1]
++        {
++            return;
++        }
++        let width = copy.region.image_extent.width as usize;
++        let height = copy.region.image_extent.height as usize;
++        let texel = copy.unit.bytes as usize;
++        if width == 0 || height == 0 || texel == 0 {
++            return;
++        }
++        let Some(row_bytes) = width.checked_mul(texel) else {
++            return;
++        };
++        let Ok(stride) = usize::try_from(copy.kind.bytes_per_row) else {
++            return;
++        };
++        if stride < row_bytes {
++            return;
++        }
++        let Some(packed) = row_bytes.checked_mul(height) else {
++            return;
++        };
++        if packed > MAPPED_OVER_MAX_ENTRY_BYTES {
++            return;
++        }
++        let prev = self
++            .kept
++            .get(&copy.image)
++            .map_or(0, |k| k.row_bytes * k.height);
++        let next_total = self.total_bytes.saturating_sub(prev).checked_add(packed);
++        if !next_total.is_some_and(|n| n <= MAPPED_OVER_MAX_TOTAL_BYTES) {
++            return;
++        }
++        let Some(span_len) = (height - 1)
++            .checked_mul(stride)
++            .and_then(|last| last.checked_add(row_bytes))
++        else {
++            return;
++        };
++        if !copy
++            .memory
++            .start
++            .checked_add(span_len as u64)
++            .is_some_and(|end| end <= block.memory.len)
++        {
++            return;
++        }
++        self.kept.insert(
++            copy.image,
++            MappedKept {
++                texture: Arc::downgrade(texture),
++                memory: copy.memory,
++                block: Arc::downgrade(block),
++                row_bytes,
++                height,
++                stride,
++                snapshot: Vec::new(),
++                snapshot_valid: false,
++                blocked_until: 0,
++                needs_settle: false,
++            },
++        );
++        self.total_bytes = next_total.unwrap_or(self.total_bytes);
++    }
++
++    pub(crate) fn takes(
++        &mut self,
++        core: &crate::device::Core,
++        copy: &OverCopy,
++        completed: u64,
++    ) -> bool {
++        let Some(kept) = self
++            .kept
++            .get_mut(&copy.image)
++            .filter(|kept| kept.texture.strong_count() > 0)
++        else {
++            return true;
++        };
++        let Some(block) = kept.block.upgrade() else {
++            kept.snapshot_valid = false;
++            return true;
++        };
++        if block.unseen_writers.load(Relaxed) || completed < kept.blocked_until {
++            kept.snapshot_valid = false;
++            return true;
++        }
++        if kept.needs_settle {
++            if let Some(coherence) = &core.coherence {
++                let len = kept.memory.end.saturating_sub(kept.memory.start);
++                if let Some(range) = crate::coherence::Range::of_block(
++                    &block.memory,
++                    kept.memory.start,
++                    len,
++                    coherence.atom,
++                ) {
++                    coherence.settle(core, crate::coherence::Point::EventSeen, &[range]);
++                }
++            }
++            kept.needs_settle = false;
++        }
++        let Some(mapping) = block.memory.mapping else {
++            kept.snapshot_valid = false;
++            return true;
++        };
++        // SAFETY: `add` verified `memory.start + (height - 1) * stride + row_bytes <= block.memory.len`,
++        // and `block` keeps the mapping live for the duration of this call.
++        let changed = unsafe {
++            let src = mapping.get().as_ptr().add(kept.memory.start as usize);
++            compare_and_update_rows(
++                src,
++                kept.stride,
++                kept.row_bytes,
++                kept.height,
++                &mut kept.snapshot,
++                kept.snapshot_valid,
++            )
++        };
++        kept.snapshot_valid = true;
++        changed
++    }
++
++    pub(crate) fn wrote(&mut self, leans: &Leans, value: u64, has_coherence: bool) {
++        self.prune();
++        for (&image, kept) in self.kept.iter_mut() {
++            if kept.written_by(image, leans) {
++                kept.mark_written(value, has_coherence);
++            }
++        }
++    }
++
++    pub(crate) fn invalidate_all(&mut self) {
++        for kept in self.kept.values_mut() {
++            kept.snapshot_valid = false;
++        }
++    }
++}
++
+ /// Whether two ranges meet.
+ fn meets(a: (u64, u64), b: (u64, u64)) -> bool {
+     a.0 < b.1 && b.0 < a.1
+@@ -1258,3 +1495,97 @@ impl ManagedOvers {
+         Some(copy)
+     }
+ }
++
++#[cfg(test)]
++mod mapped_over_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    #[test]
++    fn compare_and_update_rows_skips_unchanged_and_detects_strided_edit() {
++        let mut buf = vec![
++            1, 2, 3, 4, 5, 0xaa, 0xaa, 0xaa, // row 0 (5 bytes + 3 pad)
++            6, 7, 8, 9, 10, 0xbb, 0xbb, 0xbb, // row 1
++            11, 12, 13, 14, 15, 0xcc, 0xcc, 0xcc, // row 2
++        ];
++        let mut snap = Vec::new();
++        // First read populates snapshot and reports changed.
++        assert!(unsafe { compare_and_update_rows(buf.as_ptr(), 8, 5, 3, &mut snap, false) });
++        assert_eq!(snap.len(), 15);
++        // Padding changes alone do not trigger a copy.
++        buf[5] = 0x11;
++        buf[14] = 0x22;
++        assert!(!unsafe { compare_and_update_rows(buf.as_ptr(), 8, 5, 3, &mut snap, true) });
++        // A single byte change inside row 2 triggers a copy and updates the snapshot.
++        buf[16 + 4] = 99;
++        assert!(unsafe { compare_and_update_rows(buf.as_ptr(), 8, 5, 3, &mut snap, true) });
++        assert!(!unsafe { compare_and_update_rows(buf.as_ptr(), 8, 5, 3, &mut snap, true) });
++        // Invalidated snapshot always forces a copy even with unchanged bytes.
++        assert!(unsafe { compare_and_update_rows(buf.as_ptr(), 8, 5, 3, &mut snap, false) });
++    }
++
++    #[test]
++    fn mapped_overs_tracks_gpu_writes_and_withdrawn_invalidation() {
++        let block_id = BlockId(1);
++        let span = Span {
++            block: block_id,
++            start: 64,
++            end: 64 + 128,
++        };
++        let other = Span {
++            block: block_id,
++            start: 512,
++            end: 640,
++        };
++        let img = vk::Image::from_raw(7);
++        let mut kept = MappedKept {
++            texture: Weak::new(),
++            memory: span,
++            block: Weak::new(),
++            row_bytes: 64,
++            height: 2,
++            stride: 64,
++            snapshot: Vec::new(),
++            snapshot_valid: true,
++            blocked_until: 0,
++            needs_settle: false,
++        };
++        let mut leans = Leans::default();
++        leans.wrote.insert(other);
++        assert!(!kept.written_by(img, &leans));
++
++        leans.wrote.insert(Span {
++            block: block_id,
++            start: 100,
++            end: 200,
++        });
++        assert!(kept.written_by(img, &leans));
++        kept.mark_written(12, true);
++        assert!(!kept.snapshot_valid);
++        assert_eq!(kept.blocked_until, 12);
++        assert!(kept.needs_settle);
++
++        let mut backed = Leans::default();
++        backed.backed.push((span, 1));
++        assert!(kept.written_by(img, &backed));
++
++        let mut whole = Leans::default();
++        whole.whole_first.push(img);
++        assert!(kept.written_by(img, &whole));
++
++        let mut unbound = Leans::default();
++        unbound.unbound = true;
++        assert!(kept.written_by(img, &unbound));
++
++        let mut state = MappedOvers::default();
++        state.kept.insert(
++            img,
++            MappedKept {
++                snapshot_valid: true,
++                ..kept
++            },
++        );
++        state.invalidate_all();
++        assert!(!state.kept[&img].snapshot_valid);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index beff058759ebbb829d3ad3285e028b93a807b502..dc663f33e70dbb8a5d4ecf397bbd39d7a78a86f3 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -85,7 +85,7 @@ use crate::fault::{self, Timed};
+ use crate::fill;
+ use crate::handed::{self, Hand, Handed, HandedList, Owed};
+ use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
+-use crate::over::{self, Leans, PrivateOvers};
++use crate::over::{self, Leans, MappedOvers, PrivateOvers};
+ use crate::queue::QueueInner;
+ use crate::record::{self, Reach, Recorder};
+ use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
+@@ -332,6 +332,7 @@ pub(crate) struct WorkState {
+     /// The textures over a buffer no host write reaches in an image of their own, and what each
+     /// owes its copy in.
+     private_overs: PrivateOvers,
++    mapped_overs: MappedOvers,
+     /// For the device tests: the progress value of the last submission when the first loss came
+     /// ([`Work::stall`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1118,6 +1119,7 @@ impl Work {
+                 dropped: false,
+                 holds: 0,
+                 private_overs: PrivateOvers::default(),
++                mapped_overs: MappedOvers::default(),
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 lost_at: 0,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1173,6 +1175,17 @@ impl Work {
+         self.lock().private_overs.add(texture, copy, block);
+     }
+ 
++    /// Tracks a small static texture over a mapped imported `Shared` block so unchanged upload
++    /// copies can be skipped after comparing rows on the CPU ([`MappedOvers`]).
++    pub(crate) fn mapped_over(
++        &self,
++        texture: &Arc<TextureInner>,
++        copy: &OverCopy,
++        block: &Arc<Block>,
++    ) {
++        self.lock().mapped_overs.add(texture, copy, block);
++    }
++
+     /// The bytes `range` of `block` changed ahead of every command buffer committed from now on,
+     /// by work recorded into the upload (a zero fill) or by the other API's writes, which
+     /// [`Block::external_writes_done`](crate::Block::external_writes_done) marks: the textures
+@@ -3125,6 +3138,9 @@ impl WorkState {
+         (batch.overs).retain(|copy| !copy.on_events || private.takes(copy, through));
+         let first = batch.leads.first().copied().unwrap_or(0);
+         self.private_overs.wrote(&batch.leans, first);
++        let completed = core.done.completed();
++        let mapped = &mut self.mapped_overs;
++        (batch.overs).retain(|copy| copy.on_events || mapped.takes(core, copy, completed));
+         // The copy-ins captured at or before the number of a command buffer that goes first in
+         // it, each ahead of the first such one, and the copies back owed to the textures over
+         // their ranges by writes submitted before, which its upload makes first
+@@ -3182,6 +3198,8 @@ impl WorkState {
+         let alone = self.awaited;
+         self.progress += parts + u64::from(alone);
+         let value = self.progress;
++        self.mapped_overs
++            .wrote(&batch.leans, value, core.coherence.is_some());
+         let first = value + 1 - parts;
+         let uploaded = match alone {
+             true => first - 1,
+@@ -3229,6 +3247,7 @@ impl WorkState {
+         if withdrawn.is_empty() {
+             return;
+         }
++        self.mapped_overs.invalidate_all();
+         for span in leans.backs() {
+             (self.private_overs).owe(span.block, (span.start, span.end), 0);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ed374cc13a79c2aea7b10c25ec4f1180e1600ed4..6d913146299f88d73f0d6f09d3ad3fcca33ff9a1 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3692,10 +3692,16 @@ impl Device {
+             core.work.list_over(buffer);
+         }
+         // Over a block whose writes are all known, the submissions keep what changes its bytes
+-        // (`crate::over::PrivateOvers`).
+-        if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.on_events) {
+-            core.work
+-                .private_over(&texture.inner, &copy, buffer.held().0);
++        // (`crate::over::PrivateOvers`). Over a mapped imported Shared block, track the texels'
++        // rows so unchanged static textures skip redundant upload copies
++        // (`crate::over::MappedOvers`).
++        if let Some((buffer, copy)) = texture.copied_over() {
++            let block = buffer.held().0;
++            if copy.on_events {
++                core.work.private_over(&texture.inner, &copy, block);
++            } else if copy.shared && copy.imported && block.memory.mapping.is_some() {
++                core.work.mapped_over(&texture.inner, &copy, block);
++            }
+         }
+         Ok(texture)
+     }
