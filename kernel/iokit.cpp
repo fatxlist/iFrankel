@@ -29,6 +29,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -163,8 +164,9 @@ struct DictEntry {
 };
 
 inline const Value* Value::get(const char* key) const {
+  const size_t len = __builtin_strlen(key);
   for (const auto& kv : dict)
-    if (kv.first == key) return &kv.second;
+    if (kv.first.size() == len && __builtin_memcmp(kv.first.data(), key, len) == 0) return &kv.second;
   return nullptr;
 }
 
@@ -542,6 +544,7 @@ struct Node {
   int gamepad = -1;
   bool car_touch = false;
   bool car_controls = false;
+  mutable int8_t motion_sensor_idx = -2;  // -2 unset, -1 none, >=0 index in kMotionSensors
   bool hotplug() const { return car_touch || car_controls || keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
   std::vector<int> children;
   std::string socket;  // a package's service (iokit_package.h): where its daemon listens
@@ -1926,8 +1929,7 @@ void input_properties(const Node& node, Value& props, const uint32_t* generation
   props.dict.emplace_back("HIDKeyboardSupportedModifiers", std::move(modifiers));
 }
 
-bool motion_sensor_rate_override(int node, uint32_t* out_us);
-bool motion_sensor_is_fastpath(int node);
+bool motion_sensor_props(int node, uint32_t* out_us, bool* has_rate, bool* is_fastpath);
 
 struct GpuBusyCache {
   shm::Lock lock;
@@ -2006,9 +2008,9 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     return snapshot;
   }
   uint32_t rate_us = 0;
-  const bool has_rate = motion_sensor_rate_override(node, &rate_us);
-  const bool is_fastpath = motion_sensor_is_fastpath(node);
-  if (has_rate || is_fastpath) {
+  bool has_rate = false;
+  bool is_fastpath = false;
+  if (motion_sensor_props(node, &rate_us, &has_rate, &is_fastpath)) {
     snapshot = props;
     if (has_rate) set_prop(snapshot, "ReportInterval", make_num(rate_us, 64));
     // Expose kHidQueueSize (0x10000 - 12 - 28 = 65496) so CoreMotion / locationd CLCompass7
@@ -2234,79 +2236,124 @@ bool prop_match(const Value& props, const Value& want) {
   return true;
 }
 
-bool matches(int i, const Value& m) {
+struct CompiledMatch {
+  const Value* provider_class = nullptr;
+  const Value* io_class = nullptr;
+  const Value* name_match = nullptr;
+  const Value* prop_match = nullptr;
+  const Value* prop_exists = nullptr;
+  int path_node = -1;
+  bool has_path = false;
+  const Value* reg_id = nullptr;
+  const Value* parent_match = nullptr;
+  bool resource_ok = true;
+  bool impossible = false;
+  bool needs_props = false;
+  std::vector<std::pair<const char*, const Value*>> extra;
+
+  explicit CompiledMatch(const Value& m) {
+    static constexpr std::string_view kSpecial[] = {
+        "IOProviderClass", "IOClass", "IONameMatch", "IOPropertyMatch", "IOPropertyExistsMatch",
+        "IOPathMatch", "IORegistryEntryID", "IOParentMatch", "IOResourceMatch", "IOMatchCategory",
+        "IOProbeScore", "IOKitDebug", "IOUserClientClass", "IOMatchedPersonality", "IONameMatched",
+        "IOMatchedAtBoot", "IOServiceMatchDeferred"};
+    for (const auto& kv : m.dict) {
+      std::string_view k = kv.first;
+      if (k == "IOProviderClass") { provider_class = &kv.second; continue; }
+      if (k == "IOClass") { io_class = &kv.second; continue; }
+      if (k == "IONameMatch") { name_match = &kv.second; continue; }
+      if (k == "IOPropertyMatch") { prop_match = &kv.second; needs_props = true; continue; }
+      if (k == "IOPropertyExistsMatch") { prop_exists = &kv.second; needs_props = true; continue; }
+      if (k == "IOPathMatch") { has_path = true; path_node = from_path(kv.second.s); continue; }
+      if (k == "IORegistryEntryID") { reg_id = &kv.second; continue; }
+      if (k == "IOParentMatch") { parent_match = &kv.second; continue; }
+      if (k == "IOResourceMatch") {
+        int res = -1;
+        for (size_t idx = 0; idx < g_nodes.size(); ++idx)
+          if (g_nodes[idx].cls == "IOResources") { res = static_cast<int>(idx); break; }
+        if (res < 0 || !g_nodes[res].props.get(kv.second.s.c_str())) resource_ok = false;
+        continue;
+      }
+      if (k == "IOLocationMatch") { impossible = true; return; }
+      bool special = false;
+      for (std::string_view s : kSpecial)
+        if (k == s) { special = true; break; }
+      if (special) continue;
+      needs_props = true;
+      extra.emplace_back(k == "IOBSDName" ? "BSD Name" : kv.first.c_str(), &kv.second);
+    }
+  }
+};
+
+bool matches_compiled(int i, const CompiledMatch& cm, bool gpu_kept) {
+  if (cm.impossible || !cm.resource_ok) return false;
+  if (cm.has_path && cm.path_node != i) return false;
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
-  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
+  if (gpu_kept && n.cls == "RgfxAccelerator") return false;
   if (!published(n)) return false;
-  if (const Value* v = m.get("IOProviderClass"))
-    if (!conforms(n, v->s)) return false;
-  if (const Value* v = m.get("IOClass"))
-    if (!conforms(n, v->s)) return false;
-  if (const Value* v = m.get("IONameMatch")) {
+  if (cm.provider_class && !conforms(n, cm.provider_class->s)) return false;
+  if (cm.io_class && !conforms(n, cm.io_class->s)) return false;
+  if (cm.name_match) {
     bool any = false;
-    if (v->t == Value::kString) any = name_matches(n, v->s);
-    for (const auto& x : v->arr) any = any || name_matches(n, x.s);
+    if (cm.name_match->t == Value::kString) any = name_matches(n, cm.name_match->s);
+    for (const auto& x : cm.name_match->arr) any = any || name_matches(n, x.s);
     if (!any) return false;
   }
+  if (cm.reg_id && cm.reg_id->num != registry_id(object_data(i))) return false;
+  if (cm.parent_match && (n.parent < 0 || !matches(n.parent, *cm.parent_match))) return false;
+  if (!cm.needs_props) return true;
   Value snapshot;
   const Value& props = node_properties(i, snapshot, nullptr, /*sample_gpu=*/false);
-  if (const Value* v = m.get("IOPropertyMatch")) {
-    if (v->t == Value::kDict && !prop_match(props, *v)) return false;
-    if (v->t == Value::kArray) {
+  if (cm.prop_match) {
+    if (cm.prop_match->t == Value::kDict && !prop_match(props, *cm.prop_match)) return false;
+    if (cm.prop_match->t == Value::kArray) {
       bool any = false;
-      for (const auto& x : v->arr) any = any || prop_match(props, x);
+      for (const auto& x : cm.prop_match->arr) any = any || prop_match(props, x);
       if (!any) return false;
     }
   }
-  if (const Value* v = m.get("IOPropertyExistsMatch")) {
-    if (v->t == Value::kString && !props.get(v->s.c_str())) return false;
-  }
-  if (const Value* v = m.get("IOPathMatch"))
-    if (from_path(v->s) != i) return false;
-  if (const Value* v = m.get("IORegistryEntryID"))
-    if (v->num != registry_id(object_data(i))) return false;
-  if (const Value* v = m.get("IOParentMatch"))
-    if (n.parent < 0 || !matches(n.parent, *v)) return false;
-  if (const Value* v = m.get("IOResourceMatch")) {
-    int res = -1;
-    for (size_t k = 0; k < g_nodes.size(); ++k)
-      if (g_nodes[k].cls == "IOResources") res = static_cast<int>(k);
-    if (res < 0 || !g_nodes[res].props.get(v->s.c_str())) return false;
-    // the resource itself is published on IOResources
-  }
-  // Any other key is a property the entry must have with the same value (IOBSDNameMatching
-  // gives {"BSD Name": ...}, IOServiceMatching plus property keys, ...).
-  static const char* const kSpecial[] = {
-      "IOProviderClass", "IOClass", "IONameMatch", "IOPropertyMatch", "IOPropertyExistsMatch",
-      "IOPathMatch", "IORegistryEntryID", "IOParentMatch", "IOResourceMatch", "IOMatchCategory",
-      "IOProbeScore", "IOKitDebug", "IOUserClientClass", "IOMatchedPersonality", "IONameMatched",
-      "IOMatchedAtBoot", "IOServiceMatchDeferred"};
-  for (const auto& kv : m.dict) {
-    bool special = false;
-    for (const char* k : kSpecial) special = special || kv.first == k;
-    if (special) continue;
-    if (kv.first == "IOLocationMatch") return false;
-    const char* key = kv.first == "IOBSDName" ? "BSD Name" : kv.first.c_str();
-    const Value* have = props.get(key);
-    if (!have || !equal(*have, kv.second)) return false;
+  if (cm.prop_exists && cm.prop_exists->t == Value::kString && !props.get(cm.prop_exists->s.c_str()))
+    return false;
+  for (const auto& kv : cm.extra) {
+    const Value* have = props.get(kv.first);
+    if (!have || !equal(*have, *kv.second)) return false;
   }
   return true;
+}
+
+bool matches(int i, const Value& m) {
+  CompiledMatch cm(m);
+  return matches_compiled(i, cm, gpu::kept_from_here());
 }
 
 // Whether entry i matches m, and the object it then is. A hotplug slot's generation is taken
 // before the filter reads its properties and must still be the published one after: a
 // controller replaced in between is not handed out under its replacement's generation.
-bool match_object(int i, const Value& m, uint64_t& data) {
+bool match_object_compiled(int i, const CompiledMatch& cm, bool gpu_kept, uint64_t& data) {
   data = object_data(i);
-  return matches(i, m) && current_input(g_nodes[i], static_cast<uint32_t>(data >> 32));
+  return matches_compiled(i, cm, gpu_kept) && current_input(g_nodes[i], static_cast<uint32_t>(data >> 32));
+}
+
+bool match_object(int i, const Value& m, uint64_t& data) {
+  CompiledMatch cm(m);
+  return match_object_compiled(i, cm, gpu::kept_from_here(), data);
 }
 
 std::vector<uint64_t> match_all(const Value& m) {
   std::vector<uint64_t> r;
+  CompiledMatch cm(m);
+  if (cm.impossible || !cm.resource_ok) return r;
+  const bool gpu_kept = gpu::kept_from_here();
   uint64_t data;
+  if (cm.has_path) {
+    if (cm.path_node >= 0 && static_cast<size_t>(cm.path_node) < g_nodes.size() &&
+        match_object_compiled(cm.path_node, cm, gpu_kept, data))
+      r.push_back(data);
+    return r;
+  }
   for (size_t i = 0; i < g_nodes.size(); ++i)
-    if (match_object(static_cast<int>(i), m, data)) r.push_back(data);
+    if (match_object_compiled(static_cast<int>(i), cm, gpu_kept, data)) r.push_back(data);
   return r;
 }
 
@@ -4549,10 +4596,19 @@ int hid_node_of(uint32_t page, uint32_t usage) {
 }
 
 const MotionSensor* motion_sensor_of(int node) {
-  const Value* page = g_nodes[node].props.get("PrimaryUsagePage");
-  const Value* usage = g_nodes[node].props.get("PrimaryUsage");
-  if (!page || !usage) return nullptr;
-  return motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
+  const Node& n = g_nodes[node];
+  int8_t idx = __atomic_load_n(&n.motion_sensor_idx, __ATOMIC_RELAXED);
+  if (idx != -2) return idx >= 0 ? &kMotionSensors[idx] : nullptr;
+  idx = -1;
+  const Value* page = n.props.get("PrimaryUsagePage");
+  const Value* usage = n.props.get("PrimaryUsage");
+  if (page && usage) {
+    const MotionSensor* m =
+        motion_sensor_of(static_cast<uint32_t>(page->num), static_cast<uint32_t>(usage->num));
+    if (m) idx = static_cast<int8_t>(m - kMotionSensors);
+  }
+  __atomic_store_n(&n.motion_sensor_idx, idx, __ATOMIC_RELAXED);
+  return idx >= 0 ? &kMotionSensors[idx] : nullptr;
 }
 
 bool decode_hid_fixed(const Value& val, int64_t* out) {
@@ -4707,9 +4763,11 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
 // backboardd keeps the first value it reads as the service's own, and sets it again when a client
 // goes without giving its rate back, as locationd does when it is killed. The registry's 8333
 // would then turn on a sensor nobody asked for, and leave it on.
-bool motion_sensor_rate_override(int node, uint32_t* out_us) {
+bool motion_sensor_props(int node, uint32_t* out_us, bool* has_rate, bool* is_fastpath) {
   const MotionSensor* m = motion_sensor_of(node);
   if (!m) return false;
+  *is_fastpath = (m->sensor == hostlink::kDeviceMotion || m->sensor == hostlink::kCompassMotion);
+  *has_rate = true;
   if (m->sensor == hostlink::kCompassMotion && g_latest_compass_motion) {
     const int idx = m->usage == kUsageCompassMotionAccessory ? 1 : 0;
     shm::Hold hold(g_latest_compass_motion->lock);
@@ -4721,11 +4779,6 @@ bool motion_sensor_rate_override(int node, uint32_t* out_us) {
   hostlink::sensor_interval_of(m->sensor, &us);
   if (out_us) *out_us = us;
   return true;
-}
-
-bool motion_sensor_is_fastpath(int node) {
-  const MotionSensor* m = motion_sensor_of(node);
-  return m && (m->sensor == hostlink::kDeviceMotion || m->sensor == hostlink::kCompassMotion);
 }
 
 void reset_hid_after_fork() {
