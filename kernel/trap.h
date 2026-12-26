@@ -15,6 +15,7 @@
 #include "fsevents.h"
 
 namespace idroid {
+class Lock;
 struct ThreadHost;
 }
 
@@ -96,6 +97,8 @@ void open_after_fork(bool child);
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
+// Held, the number is neither closed nor replaced: for steps that do not block.
+Lock& guest_slot(int fd);
 int close_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
 

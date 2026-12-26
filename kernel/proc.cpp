@@ -910,7 +910,7 @@ void init_first(int32_t pid) {
   g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
   shared_slot("audit", 16 * 1024);
-  shared_slot("loopback", sizeof(shm::Lock));
+  shared_slot("loopback", kLoopbackSlot);
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
   Proc& p = g->procs[0];

@@ -44,6 +44,7 @@
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
+#include "lock.h"
 #include "log.h"
 #include "proc.h"
 #include "threads.h"
@@ -1703,9 +1704,16 @@ bool inet_udp(int fd) {
 
 // A stale probe describes the name only until the next bind. Keep the probe
 // and unlink together with respect to binders and other closers across fork.
-shm::Lock& lo_lock() {
-  return *static_cast<shm::Lock*>(proc::shared_slot("loopback", sizeof(shm::Lock)));
-}
+struct LoShared {
+  shm::Lock lock;
+  // A private port has one bound socket, even across dup and fork. Linux forgets a connected
+  // Unix datagram peer when it closes. Keep the destination by local port for the next send;
+  // whoever holds the socket may dissolve that (dissolve), so it is every process's.
+  std::atomic<uint16_t> peers[65536];
+};
+static_assert(sizeof(LoShared) <= proc::kLoopbackSlot);
+LoShared& lo_shared() { return *static_cast<LoShared*>(proc::shared_slot("loopback", proc::kLoopbackSlot)); }
+shm::Lock& lo_lock() { return lo_shared().lock; }
 
 // A name left by a socket that is gone: nothing answers a connect to it.
 bool lo_stale(const sockaddr_un& un, socklen_t len) {
@@ -1716,10 +1724,6 @@ bool lo_stale(const sockaddr_un& un, socklen_t len) {
   return stale;
 }
 
-// A private port has one bound socket, even across dup. Linux forgets a connected
-// Unix datagram peer when it closes. Keep the destination by local port for the
-// next send (inherited on fork, with no lock to inherit from another thread).
-std::atomic<uint16_t> g_lo_peers[65536]{};
 std::atomic<bool> g_has_loopback{false};
 
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
@@ -1733,6 +1737,8 @@ int lo_convert(int fd, uint32_t port) {
     socklen_t n = sizeof limit;
     if (getsockopt(fd, SOL_SOCKET, opt, &limit, &n) == 0) setsockopt(s, SOL_SOCKET, opt, &limit, n);
   }
+  f_owner_ex owner{};  // F_SETOWN's
+  if (fcntl(fd, F_GETOWN_EX, &owner) == 0 && owner.pid) fcntl(s, F_SETOWN_EX, &owner);
   LoDir dir;
   sockaddr_un un{};
   socklen_t len = 0;
@@ -1789,7 +1795,7 @@ int lo_convert(int fd, uint32_t port) {
     close(s);
     return d::err(e);
   }
-  g_lo_peers[bound] = 0;
+  lo_shared().peers[bound] = 0;
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
   for (size_t i = 0; i < aliases.size(); ++i) {
@@ -2058,7 +2064,7 @@ Sys lo_connected(int fd, const Address& dst, Sys r) {
   if (!lo_routed(dst)) return r;
   int own = lo_bound_port(fd);
   int port = lo_port(reinterpret_cast<const sockaddr_un&>(dst.storage).sun_path, sizeof(sockaddr_un::sun_path));
-  if (own >= 0 && port > 0) g_lo_peers[own] = static_cast<uint16_t>(port);
+  if (own >= 0 && port > 0) lo_shared().peers[own] = static_cast<uint16_t>(port);
   if (r.err == d::err(ENOENT)) return Sys::fail(d::err(ECONNREFUSED));
   return r;
 }
@@ -3402,6 +3408,10 @@ bool loopback(const sockaddr_storage& ss) {
 // (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
 // turns away what arrives where it does not.
 Sys listen_socket(int fd, int backlog) {
+  // XNU takes a queue of none, or less, for the longest (kern.ipc.somaxconn, 128). Linux keeps
+  // one connection then: a local socket's next connect waits for an accept, a TCP one's is
+  // dropped and tried again a second later.
+  if (backlog <= 0) backlog = 128;
   int domain = 0;
   socklen_t len = sizeof domain;
   if (auto link = wifi::carplay_link(); link && is_carplay_media_daemon(g_exe_path)) {
@@ -3491,6 +3501,85 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
              (errno == ENETUNREACH || errno == EHOSTUNREACH || errno == EADDRNOTAVAIL || errno == EACCES);
   close(p);
   return bad;
+}
+
+// Dissolves a datagram socket's association, as XNU's connect does before it looks at the new
+// address, and disconnectx. The socket keeps its port, which Linux drops where the connect or a
+// send had chosen it. Returns 0 or a Darwin errno.
+int dissolve(int fd) {
+  sockaddr_storage none{};
+  none.ss_family = AF_UNSPEC;
+  if (const int own = g_has_loopback ? lo_bound_port(fd) : -1; own >= 0) {
+    shm::Hold hold(lo_lock());
+    if (!lo_shared().peers[own].exchange(0)) return d::err(ENOTCONN);
+    return connect(fd, reinterpret_cast<const sockaddr*>(&none), sizeof(sockaddr_in)) == 0 ? 0 : d::err(errno);
+  }
+  sockaddr_storage peer{}, self{};
+  socklen_t peer_len = sizeof peer, self_len = sizeof self;
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0) return d::err(errno);
+  const bool named = getsockname(fd, reinterpret_cast<sockaddr*>(&self), &self_len) == 0;
+  if (connect(fd, reinterpret_cast<const sockaddr*>(&none), sizeof(sockaddr_in)) != 0) return d::err(errno);
+  // The port is at the same place in both families' addresses.
+  const auto& in = reinterpret_cast<const sockaddr_in&>(self);
+  auto kept = [&] {
+    sockaddr_in now{};
+    socklen_t now_len = sizeof now;
+    return getsockname(fd, reinterpret_cast<sockaddr*>(&now), &now_len) == 0 && now.sin_port == in.sin_port;
+  };
+  if (named && (self.ss_family == AF_INET || self.ss_family == AF_INET6) && in.sin_port && !kept()) {
+    // XNU leaves the port at any address, one the program had bound it to included. Where
+    // another socket has the port at some address by now, the one it had may still be free.
+    sockaddr_storage any = self;
+    if (self.ss_family == AF_INET) reinterpret_cast<sockaddr_in&>(any).sin_addr.s_addr = INADDR_ANY;
+    else reinterpret_cast<sockaddr_in6&>(any).sin6_addr = in6addr_any;
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&any), self_len) != 0 &&
+        bind(fd, reinterpret_cast<const sockaddr*>(&self), self_len) != 0) {
+      const int error = errno;
+      // Another holder of the socket that dissolves it too may have bound it again already.
+      if (!kept()) return d::err(error);  // the association is gone, and the port with it
+    }
+  }
+  return 0;
+}
+
+// The type of an Internet socket (one made private for a loopback port included), or -1.
+int inet_type(int fd) {
+  int domain = 0, type = 0;
+  socklen_t n = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &n) != 0) return -1;
+  n = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) != 0) return -1;
+  if (domain == AF_INET || domain == AF_INET6 || (g_has_loopback && lo_bound_port(fd) >= 0)) return type;
+  errno = EOPNOTSUPP;
+  return -1;
+}
+
+// connect(2) of a datagram socket to "an invalid address, such as a null address or an address
+// with the address family set to AF_UNSPEC" is how a Darwin program dissolves the association:
+// it is gone, and the error is answered all the same. 0: not such an address.
+int connect_nowhere(int fd, uint64_t addr, uint32_t size) {
+  uint8_t sa[28] = {};
+  if (size < 2 || !copy_in(sa, addr, std::min<size_t>(size, sizeof sa))) return 0;
+  const uint8_t family = sa[1];
+  const size_t used = family == 2 ? 8 : family == 30 ? sizeof sa : 0;  // up to the address's end
+  if (family && (!used || size < (family == 2 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) ||
+                 std::any_of(sa + 2, sa + used, [](uint8_t b) { return b != 0; })))
+    return 0;
+  Hold slot(guest_slot(fd));  // one socket from the first look to the last step
+  if (inet_type(fd) != SOCK_DGRAM) return 0;
+  (void)dissolve(fd);
+  return family ? d::EADDRNOTAVAIL_ : d::EAFNOSUPPORT_;
+}
+
+// (fd, association, connection): an association is none in particular (0) or all (-1).
+Sys disconnect_socket(int fd, uint32_t association) {
+  Hold slot(guest_slot(fd));  // as in connect_nowhere
+  const int type = inet_type(fd);
+  if (type < 0) return Sys::fail(errno == EOPNOTSUPP ? d::EOPNOTSUPP_ : d::err(errno));
+  if (association && association != ~0u) return Sys::fail(d::EINVAL_);
+  if (type == SOCK_STREAM) return host(shutdown(fd, SHUT_RDWR));
+  const int e = dissolve(fd);
+  return e ? Sys::fail(e) : Sys::ok();
 }
 
 Sys connect_socket(int fd, Address& dst) {
@@ -5582,7 +5671,12 @@ bool net_lo_reconnect(int fd) {
   int error = errno;
   if (error != ECONNREFUSED && error != ENOTCONN) return false;
   int own = g_has_loopback ? lo_bound_port(fd) : -1;
-  int port = own < 0 ? 0 : g_lo_peers[own].load();
+  if (own < 0) {
+    errno = error;
+    return false;
+  }
+  shm::Hold hold(lo_lock());  // a peer dissolved meanwhile is not to come back
+  int port = lo_shared().peers[own].load();
   if (!port) {
     errno = error;
     return false;
@@ -5820,6 +5914,12 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
+      if (n != B_bind) {
+        if (int e = connect_nowhere(fd, a[1], static_cast<uint32_t>(a[2]))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+      }
       Address addr;
       int e = addr.read(a[1], a[2], n == B_bind);
       uint8_t fam = 0;
@@ -6062,6 +6162,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
+    case B_disconnectx: *out = disconnect_socket(fd, static_cast<uint32_t>(a[1])); return true;
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;

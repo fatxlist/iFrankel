@@ -28,6 +28,7 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
+inline constexpr size_t kLoopbackSlot = 132 * 1024;  // bsd_net.cpp's LoShared
 // The owner of a pseudo-terminal's far end (/dev/ttysNNN, the host's /dev/pts/N): XNU's
 // grantpt (TIOCPTYGRANT) gives it to the caller's real user, with the group tty. Terminals
 // numbered kMaxPtys and above, and one not granted, are the caller's own.

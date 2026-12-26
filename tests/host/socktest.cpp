@@ -43,6 +43,7 @@
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/lock.h"
 #include "../../kernel/path.h"
 #include "../../kernel/network_route.h"
 #include "../../kernel/proc.h"
@@ -258,11 +259,11 @@ bool ios() { return false; }
 namespace proc {
 void* shared_slot(const char* name, size_t size) {
   // The first listener binds before fork, as the kernel creates its shared slots before fork.
-  static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  static void* slot = mmap(nullptr, kLoopbackSlot, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   // NECP clients handed to another process (none here).
   static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
-  if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
+  if (slot == MAP_FAILED || strcmp(name, "loopback") || size != kLoopbackSlot) abort();
   return slot;
 }
 Cred& cred() {
@@ -295,6 +296,10 @@ bool stale_carplay_socket(int fd);
 int carplay_socket_alias(int closing, dev_t dev, ino_t ino);
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
+Lock& guest_slot(int) {  // bsd.cpp's
+  static Lock lock;
+  return lock;
+}
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
