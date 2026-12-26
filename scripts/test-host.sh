@@ -35,6 +35,7 @@ PREBUILT_TESTS="
   locktest
   logtest
   memwarmtest
+  mutexslottest
   objectlisttest
   pathtest
   protectedreadtest
@@ -103,6 +104,7 @@ HOST_TESTS="
   signtest
   sigpendingtest
   semtest
+  mutexslottest
   sysvsemtest
   sysvshmtest
   codesigntest
@@ -265,6 +267,7 @@ if [ -x "$CXX" ]; then
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test rlimittest     tests/host/rlimittest.cpp "$OBJ/rlimit.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
+  link_syscall_test mutexslottest
   link_test sysvsemtest    tests/host/sysvsemtest.cpp "$OBJ/sysv_sem.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test sysvshmtest    tests/host/sysvshmtest.cpp "$OBJ/sysv_shm.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test bsdproctest    tests/host/bsdproctest.cpp "$OBJ/bsd_proc.o"
