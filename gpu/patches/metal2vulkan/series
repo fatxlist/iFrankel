@@ -101,3 +101,4 @@ Runtime-record-the-Vulkan-failure-before-querying-de.patch
 Runtime-choose-the-zero-source-memory-type-from-its-.patch
 Runtime-make-a-heap-texture-an-image-of-its-own-wher.patch
 Runtime-select-the-last-provoking-vertex-per-pipelin.patch
+Note-a-pass-s-form-where-it-takes-its-inputs.patch
