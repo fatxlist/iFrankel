@@ -54,3 +54,4 @@ gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
 graphics-the-precompile-replay-s-marker-covers-its-l.patch
 guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 Allow-registering-external-dma-bufs-and-track-non-co.patch
+Vulkan-forward-the-GL-provoking-vertex-mode.patch
