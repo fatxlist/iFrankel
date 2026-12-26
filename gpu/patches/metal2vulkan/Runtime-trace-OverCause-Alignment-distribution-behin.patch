@@ -1,0 +1,502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 02:35:35 +0400
+Subject: [PATCH] Runtime: trace OverCause::Alignment distribution behind
+ M2V_TRACE_ALIGN
+
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |   6 +
+ .../src/tests/one_path.rs                     |   5 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 402 ++++++++++++++++++
+ 3 files changed, 413 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 2bd3014358bcf96e270812a8cb2873a07baf0608..638073474eda52b45e3740074d42f3fc3e586e1d 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -2446,6 +2446,9 @@ impl Counters {
+         let [copies, copy_bytes] = &a.over_by_cause[kind.cause.index()];
+         copies.fetch_add(1, Relaxed);
+         copy_bytes.fetch_add(bytes, Relaxed);
++        if kind.cause == OverCause::Alignment && crate::texture::align_trace::enabled() {
++            crate::texture::align_trace::record_copy(image, bytes, &kind);
++        }
+         let mut kinds = (a.over_kinds.lock()).unwrap_or_else(PoisonError::into_inner);
+         if kinds.contains(&kind) {
+             return;
+@@ -2479,6 +2482,9 @@ impl Counters {
+     /// `image`, of [`copied_over_made`](Self::copied_over_made), gone: counted by its copies
+     /// ([`Metrics::textures_copied_over_gone_copied_at_most_once`] and the two beside it).
+     pub(crate) fn copied_over_gone(&self, image: vk::Image) {
++        if crate::texture::align_trace::enabled() {
++            crate::texture::align_trace::remove_image(image);
++        }
+         let a = &self.atomics;
+         let copies = lock_images(a).remove(&image).unwrap_or(0);
+         let bucket = match copies {
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 19f3de36c7e98a5a9926e50357e86a3e6e440621..6c7592949e50912352ea290afa8afa3fcb85cec2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -94,6 +94,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/pass_trace.rs",
+         "std::env::var(\"M2V_TRACE_PASSES\")",
+     ),
++    // Diagnostics only: logs OverCause::Alignment distribution without choosing a rendering path.
++    (
++        "metal2vulkan-runtime/src/texture.rs",
++        "*ENABLED.get_or_init(|| std::env::var_os(\"M2V_TRACE_ALIGN\").is_some())",
++    ),
+     // Unified memory, decided by Vulkan's device type alone (rule 2).
+     (
+         "metal2vulkan-runtime/src/device.rs",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ed374cc13a79c2aea7b10c25ec4f1180e1600ed4..a4c16db47bfa7d3b75f4448f347e4e9c8f9eee9a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3275,10 +3275,40 @@ impl Device {
+         };
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back, or, asked in place alone, none.
++        let mut align_hit = None;
+         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
+             if let Unplaced::Refuse = unplaced {
+                 return Err(Error::Refused(Refusal::TextureNotInPlace { cause: *cause }));
+             }
++            if *cause == OverCause::Alignment && align_trace::enabled() {
++                if let Bind::InPlace {
++                    base,
++                    block_len,
++                    at,
++                    bytes_per_row,
++                    handle,
++                    explicit,
++                    ..
++                } = bind
++                {
++                    let (align, req_size) = align_trace::take_requirements();
++                    align_hit = Some(align_trace::AlignHit {
++                        pixel_format: d.pixel_format,
++                        width: d.width,
++                        height: d.height,
++                        bytes_per_row,
++                        usage: d.usage,
++                        align,
++                        base,
++                        at,
++                        tex_off: named.place.offset,
++                        req_size,
++                        block_len,
++                        in_block: matches!(explicit, Explicit::InBlock),
++                        imported: handle.is_some(),
++                    });
++                }
++            }
+             named.form = Form::Copied(*cause);
+             // A copied colour render target over a buffer on a tile-only device without the
+             // feedback loop or unified layouts keeps a sampleable GENERAL home layout (matching
+@@ -3418,6 +3448,9 @@ impl Device {
+         });
+         if image.copied_over {
+             core.counters.copied_over_made(image.image);
++            if let Some(hit) = align_hit {
++                align_trace::record_made(image.image, hit);
++            }
+         }
+         // In place over host memory's import, the block its move home saves the bytes under it
+         // in: taken here, on the making's thread, rather than where the upload records the move,
+@@ -6640,6 +6673,9 @@ unsafe fn unfit(
+     } else if !in_reach(&layout, requirements.size, reach) {
+         Some(OverCause::RenderReach)
+     } else if !(base + at).is_multiple_of(requirements.alignment) {
++        if align_trace::enabled() {
++            align_trace::note_requirements(requirements.alignment, requirements.size);
++        }
+         Some(OverCause::Alignment)
+     } else if !memory_fits {
+         Some(OverCause::ImageMemory)
+@@ -6770,6 +6806,9 @@ fn unfit_explicit_in_block(
+     if explicit_past_reach(laid, requirements.size, bind) {
+         Some(OverCause::RenderReach)
+     } else if !(base + at).is_multiple_of(requirements.alignment) {
++        if align_trace::enabled() {
++            align_trace::note_requirements(requirements.alignment, requirements.size);
++        }
+         Some(OverCause::Alignment)
+     } else if !memory_fits {
+         Some(OverCause::ImageMemory)
+@@ -13443,6 +13482,303 @@ impl Texture {
+     }
+ }
+ 
++/// Opt-in diagnostics for `OverCause::Alignment`, enabled with `M2V_TRACE_ALIGN`.
++pub(crate) mod align_trace {
++    use crate::counters::OverCopyKind;
++    use ash::vk;
++    use super::{PixelFormat, TextureUsage};
++    use std::cell::Cell;
++    use std::collections::HashMap;
++    use std::fmt::Write as _;
++    use std::sync::{Mutex, OnceLock, PoisonError};
++    use std::time::{Duration, Instant};
++
++    const DUMP_INTERVAL: Duration = Duration::from_secs(5);
++
++    thread_local! {
++        static LAST_ALIGN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
++    }
++
++    pub(crate) fn enabled() -> bool {
++        static ENABLED: OnceLock<bool> = OnceLock::new();
++        *ENABLED.get_or_init(|| std::env::var_os("M2V_TRACE_ALIGN").is_some())
++    }
++
++    pub(crate) fn note_requirements(align: u64, req_size: u64) {
++        LAST_ALIGN.with(|cell| cell.set((align, req_size)));
++    }
++
++    pub(crate) fn take_requirements() -> (u64, u64) {
++        LAST_ALIGN.with(|cell| cell.replace((0, 0)))
++    }
++
++    pub(crate) struct AlignHit {
++        pub(crate) pixel_format: PixelFormat,
++        pub(crate) width: u32,
++        pub(crate) height: u32,
++        pub(crate) bytes_per_row: u64,
++        pub(crate) usage: TextureUsage,
++        pub(crate) align: u64,
++        pub(crate) base: u64,
++        pub(crate) at: u64,
++        pub(crate) tex_off: u64,
++        pub(crate) req_size: u64,
++        pub(crate) block_len: u64,
++        pub(crate) in_block: bool,
++        pub(crate) imported: bool,
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++    pub(crate) struct AlignKey {
++        pixel_format: u64,
++        width: u32,
++        height: u32,
++        bytes_per_row: u64,
++        usage: u64,
++        align: u64,
++        rem: u64,
++        tex_off_nz: bool,
++        buf_off_nz: bool,
++        in_block: bool,
++        imported: bool,
++    }
++
++    struct AlignBucket {
++        fmt_name: &'static str,
++        made: u64,
++        copies: u64,
++        copy_bytes: u64,
++        sample_base: u64,
++        sample_at: u64,
++        sample_tex_off: u64,
++        sample_req_size: u64,
++        sample_block_len: u64,
++    }
++
++    #[derive(Default)]
++    pub(crate) struct AlignState {
++        pub(crate) images: HashMap<vk::Image, AlignKey>,
++        buckets: HashMap<AlignKey, AlignBucket>,
++        total_made: u64,
++        total_copies: u64,
++        total_bytes: u64,
++        last_dump: Option<Instant>,
++        last_dump_total: (u64, u64),
++    }
++
++    impl AlignState {
++        pub(crate) fn record_made(&mut self, image: vk::Image, hit: AlignHit) {
++            let rem = if hit.align > 0 {
++                (hit.base + hit.at) % hit.align
++            } else {
++                0
++            };
++            let tex_off_nz = hit.tex_off != 0;
++            let buf_at = hit.at.saturating_sub(hit.tex_off);
++            let buf_off_nz = hit.align > 0 && !(hit.base + buf_at).is_multiple_of(hit.align);
++            let key = AlignKey {
++                pixel_format: hit.pixel_format.as_raw() as u64,
++                width: hit.width,
++                height: hit.height,
++                bytes_per_row: hit.bytes_per_row,
++                usage: hit.usage.as_raw() as u64,
++                align: hit.align,
++                rem,
++                tex_off_nz,
++                buf_off_nz,
++                in_block: hit.in_block,
++                imported: hit.imported,
++            };
++            let bucket = self.buckets.entry(key).or_insert_with(|| AlignBucket {
++                fmt_name: hit.pixel_format.name(),
++                made: 0,
++                copies: 0,
++                copy_bytes: 0,
++                sample_base: hit.base,
++                sample_at: hit.at,
++                sample_tex_off: hit.tex_off,
++                sample_req_size: hit.req_size,
++                sample_block_len: hit.block_len,
++            });
++            bucket.made += 1;
++            self.total_made += 1;
++            self.images.insert(image, key);
++        }
++
++        pub(crate) fn record_copy(
++            &mut self,
++            image: Option<vk::Image>,
++            bytes: u64,
++            kind: &OverCopyKind,
++        ) -> Option<String> {
++            let key = image
++                .and_then(|img| self.images.get(&img).copied())
++                .unwrap_or(AlignKey {
++                    pixel_format: kind.pixel_format.as_raw() as u64,
++                    width: kind.width,
++                    height: kind.height,
++                    bytes_per_row: kind.bytes_per_row,
++                    usage: kind.usage.as_raw() as u64,
++                    align: 0,
++                    rem: 0,
++                    tex_off_nz: false,
++                    buf_off_nz: false,
++                    in_block: false,
++                    imported: false,
++                });
++            let bucket = self.buckets.entry(key).or_insert_with(|| AlignBucket {
++                fmt_name: kind.pixel_format.name(),
++                made: 0,
++                copies: 0,
++                copy_bytes: 0,
++                sample_base: 0,
++                sample_at: 0,
++                sample_tex_off: 0,
++                sample_req_size: 0,
++                sample_block_len: 0,
++            });
++            bucket.copies += 1;
++            bucket.copy_bytes += bytes;
++            self.total_copies += 1;
++            self.total_bytes += bytes;
++
++            let now = Instant::now();
++            let count_hit = matches!(self.total_copies, 1 | 64 | 256 | 1024)
++                || self.total_copies.is_multiple_of(1024);
++            let time_hit = self
++                .last_dump
++                .is_none_or(|t| now.duration_since(t) >= DUMP_INTERVAL)
++                && (self.total_made, self.total_copies) != self.last_dump_total;
++            if count_hit || time_hit {
++                self.last_dump = Some(now);
++                self.last_dump_total = (self.total_made, self.total_copies);
++                Some(self.format_summary())
++            } else {
++                None
++            }
++        }
++
++        pub(crate) fn remove_image(&mut self, image: vk::Image) {
++            self.images.remove(&image);
++        }
++
++        pub(crate) fn format_summary(&self) -> String {
++            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
++            let mut tex_only = (0u64, 0u64);
++            let mut buf_only = (0u64, 0u64);
++            let mut both = (0u64, 0u64);
++            let mut by_rem: HashMap<(u64, u64), (u64, u64, u64)> = HashMap::new();
++            for (k, b) in &self.buckets {
++                match (k.tex_off_nz, k.buf_off_nz) {
++                    (true, false) => {
++                        tex_only.0 += b.copies;
++                        tex_only.1 += b.copy_bytes;
++                    }
++                    (false, true) => {
++                        buf_only.0 += b.copies;
++                        buf_only.1 += b.copy_bytes;
++                    }
++                    (true, true) => {
++                        both.0 += b.copies;
++                        both.1 += b.copy_bytes;
++                    }
++                    (false, false) => {}
++                }
++                let entry = by_rem.entry((k.align, k.rem)).or_insert((0, 0, 0));
++                entry.0 += b.copies;
++                entry.1 += b.copy_bytes;
++                entry.2 += b.made;
++            }
++            let mut out = String::new();
++            let _ = writeln!(
++                out,
++                "m2v-align: summary made={} copies={} bytes={:.1}MB buckets={} origin(tex_only={}/{:.1}MB buf_only={}/{:.1}MB both={}/{:.1}MB)",
++                self.total_made,
++                self.total_copies,
++                mb(self.total_bytes),
++                self.buckets.len(),
++                tex_only.0,
++                mb(tex_only.1),
++                buf_only.0,
++                mb(buf_only.1),
++                both.0,
++                mb(both.1),
++            );
++            let mut rems: Vec<_> = by_rem.into_iter().collect();
++            rems.sort_by(|a, b| {
++                b.1 .1
++                    .cmp(&a.1 .1)
++                    .then_with(|| b.1 .0.cmp(&a.1 .0))
++                    .then_with(|| b.1 .2.cmp(&a.1 .2))
++            });
++            for ((align, rem), (copies, bytes, made)) in rems.into_iter().take(12) {
++                let _ = writeln!(
++                    out,
++                    "m2v-align:  rem align={align} rem={rem} copies={copies} bytes={:.1}MB made={made}",
++                    mb(bytes),
++                );
++            }
++            let mut buckets: Vec<_> = self.buckets.iter().collect();
++            buckets.sort_by(|a, b| {
++                b.1.copy_bytes
++                    .cmp(&a.1.copy_bytes)
++                    .then_with(|| b.1.copies.cmp(&a.1.copies))
++                    .then_with(|| b.1.made.cmp(&a.1.made))
++            });
++            for (k, b) in buckets.into_iter().take(25) {
++                let _ = writeln!(
++                    out,
++                    "m2v-align:  copies={} bytes={:.1}MB made={} fmt={}({}) {}x{} bpr={} usage={:#x} align={} rem={} tex_off={} base={} at={} req={} blk={} in_block={} imp={}",
++                    b.copies,
++                    mb(b.copy_bytes),
++                    b.made,
++                    b.fmt_name,
++                    k.pixel_format,
++                    k.width,
++                    k.height,
++                    k.bytes_per_row,
++                    k.usage,
++                    k.align,
++                    k.rem,
++                    b.sample_tex_off,
++                    b.sample_base,
++                    b.sample_at,
++                    b.sample_req_size,
++                    b.sample_block_len,
++                    u8::from(k.in_block),
++                    u8::from(k.imported),
++                );
++            }
++            out
++        }
++    }
++
++    fn state() -> &'static Mutex<AlignState> {
++        static STATE: OnceLock<Mutex<AlignState>> = OnceLock::new();
++        STATE.get_or_init(|| Mutex::new(AlignState::default()))
++    }
++
++    pub(crate) fn record_made(image: vk::Image, hit: AlignHit) {
++        let mut s = state().lock().unwrap_or_else(PoisonError::into_inner);
++        s.record_made(image, hit);
++    }
++
++    pub(crate) fn record_copy(image: Option<vk::Image>, bytes: u64, kind: &OverCopyKind) {
++        let summary = {
++            let mut s = state().lock().unwrap_or_else(PoisonError::into_inner);
++            s.record_copy(image, bytes, kind)
++        };
++        if let Some(summary) = summary {
++            eprint!("{summary}");
++        }
++    }
++
++    pub(crate) fn remove_image(image: vk::Image) {
++        let mut s = state().lock().unwrap_or_else(PoisonError::into_inner);
++        s.remove_image(image);
++    }
++}
++
+ #[cfg(test)]
+ #[path = "tests/over_listed.rs"]
+ mod listed_tests;
+@@ -13629,4 +13965,70 @@ mod explicit_in_block_tests {
+             Some((8192, 8192, 1, ded.as_raw()))
+         );
+     }
++
++    #[test]
++    fn align_trace_aggregates_origin_rem_and_cleans_up_images() {
++        use ash::vk::Handle;
++        let mut state = align_trace::AlignState::default();
++        let img1 = vk::Image::from_raw(1);
++        let img2 = vk::Image::from_raw(2);
++        state.record_made(
++            img1,
++            align_trace::AlignHit {
++                pixel_format: PixelFormat::RGBA8Unorm,
++                width: 64,
++                height: 64,
++                bytes_per_row: 256,
++                usage: TextureUsage::SHADER_READ,
++                align: 4096,
++                base: 0,
++                at: 256,
++                tex_off: 256,
++                req_size: 16384,
++                block_len: 65536,
++                in_block: true,
++                imported: true,
++            },
++        );
++        state.record_made(
++            img2,
++            align_trace::AlignHit {
++                pixel_format: PixelFormat::RGBA8Unorm,
++                width: 32,
++                height: 32,
++                bytes_per_row: 128,
++                usage: TextureUsage::SHADER_READ,
++                align: 4096,
++                base: 0,
++                at: 64,
++                tex_off: 0,
++                req_size: 4096,
++                block_len: 65536,
++                in_block: true,
++                imported: true,
++            },
++        );
++        let kind = OverCopyKind {
++            cause: OverCause::Alignment,
++            pixel_format: PixelFormat::RGBA8Unorm,
++            width: 64,
++            height: 64,
++            usage: TextureUsage::SHADER_READ,
++            bytes_per_row: 256,
++        };
++        let _ = state.record_copy(Some(img1), 16384, &kind);
++        let _ = state.record_copy(Some(img1), 16384, &kind);
++        let _ = state.record_copy(Some(img2), 4096, &kind);
++        let summary = state.format_summary();
++        assert!(summary.contains("made=2 copies=3 "), "{summary}");
++        assert!(
++            summary.contains("origin(tex_only=2/0.0MB buf_only=1/0.0MB both=0/0.0MB)"),
++            "{summary}"
++        );
++        assert!(summary.contains("rem align=4096 rem=256 "), "{summary}");
++        assert!(summary.contains("rem align=4096 rem=64 "), "{summary}");
++        state.remove_image(img1);
++        state.remove_image(img2);
++        assert!(state.images.is_empty());
++    }
+ }
