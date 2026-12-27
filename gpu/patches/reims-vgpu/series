@@ -62,3 +62,4 @@ guest-rotate-late-resolves-that-need-a-conversion-pa.patch
 rt_platform-expose-per-source-Shared-reach-byte-brea.patch
 os-linux-record-external-dma-bufs-in-files-table-for.patch
 E3-F3-pass-tail_unobserved-for-single-plane-shapes-a.patch
+Revert-E3-tail_unobserved-plumbing-while-keeping-F3-.patch

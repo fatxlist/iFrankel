@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:40:41 +0400
+Subject: [PATCH] Revert E3 tail_unobserved plumbing while keeping F3 texture
+ reach counters
+
+---
+ .../src/rt_platform/buffer.rs                 | 18 ++------
+ crates/reims-vgpu/src/graphics.rs             | 10 +----
+ .../src/graphics/decode/surface_cache.rs      | 44 +++----------------
+ crates/reims-vgpu/src/platform.rs             | 11 +----
+ crates/reims-vgpu/src/platform/rt.rs          | 11 +----
+ 5 files changed, 13 insertions(+), 81 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 278024f3d7ab43e878c53dac1bd10bf720ceb7e3..f27a65f5e631aae85a5425a418dfaedf17cf4cb7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -3411,7 +3411,6 @@ impl RtObj<RtBuffer> {
+         desc: &TextureDesc,
+         offset: u64,
+         bytes_per_row: u64,
+-        tail_unobserved: bool,
+         fence: &mut dyn RestoreFence,
+     ) -> Result<RtObj<RtTexture>, &'static str> {
+         if crate::recorder::on() {
+@@ -3423,17 +3422,7 @@ impl RtObj<RtBuffer> {
+         let sel = "newTextureWithDescriptor:offset:bytesPerRow:";
+         let d = rt_texture_descriptor(desc).map_err(|_| "descriptor")?;
+         let made = self.made(Some(MemoryFor::Texture)).ok_or("memory")?;
+-        let answer = if tail_unobserved {
+-            made.new_texture_in_place_fenced_tail_unobserved(
+-                &d,
+-                None,
+-                offset,
+-                bytes_per_row,
+-                fence,
+-            )
+-        } else {
+-            made.new_texture_in_place_fenced(&d, None, offset, bytes_per_row, fence)
+-        };
++        let answer = made.new_texture_in_place_fenced(&d, None, offset, bytes_per_row, fence);
+         if let Err(rt::Error::Refused(rt::Refusal::RestoreFenceRefused { reason })) = &answer {
+             return Err(*reason);
+         }
+@@ -8316,7 +8305,7 @@ mod tests {
+             ..TextureDesc::default()
+         };
+         let mut fence = Unasked;
+-        let made = (c.buffer).new_texture_in_place_for_views(&desc, 0, pitch, false, &mut fence);
++        let made = (c.buffer).new_texture_in_place_for_views(&desc, 0, pitch, &mut fence);
+         assert_eq!(
+             made.err(),
+             Some("copied"),
+@@ -8382,8 +8371,7 @@ mod tests {
+         });
+         let buffer = buffer.expect("never a raise").expect("a no-copy buffer");
+         for ((desc, offset, pitch), ahead) in rows.iter().zip(ahead) {
+-            let made =
+-                buffer.new_texture_in_place_for_views(desc, *offset, *pitch, false, &mut Open);
++            let made = buffer.new_texture_in_place_for_views(desc, *offset, *pitch, &mut Open);
+             let refused = made.err().map(|why| (why, buffer.kept_memory(why)));
+             assert_eq!(ahead, refused, "{desc:?} at {offset}, rows of {pitch}");
+         }
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 7397f1722f60c21116e45f3cfec286bc5d94d701..eca426f61d6d63918e0b0c186075dd43b389d4cd 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1423,16 +1423,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                                   over: &P::Buffer,
+                                   desc: &TextureDesc,
+                                   rows: (u64, u64),
+-                                  tail_unobserved: bool,
+                                   fence: &mut dyn RestoreFence| {
+-                                platform.shape_image_in_place(
+-                                    device,
+-                                    over,
+-                                    desc,
+-                                    rows,
+-                                    tail_unobserved,
+-                                    fence,
+-                                )
++                                platform.shape_image_in_place(device, over, desc, rows, fence)
+                             },
+                         ),
+                         memory,
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 29be76a9918ed873c031bbd61e5c108f5b383e8c..a70b5a1ddefad5a08777044e241e4f545e393a81 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -1024,7 +1024,6 @@ struct Moving<P: Platform> {
+     key: ShapeKey,
+     from: P::Texture,
+     usage: u64,
+-    tail_unobserved: bool,
+     source: Result<P::Buffer, Arc<Unmade<P>>>,
+ }
+ 
+@@ -7177,15 +7176,12 @@ impl<P: Platform> SurfaceCaches<P> {
+         let fits =
+             |key: &ShapeKey| (cache.not_in_place(key, Some(generation), dirty_since)).is_none();
+         let (id, key, from, usage) = cache.shapes.movable(fits)?;
+-        let rows = u64::from(from.height()).saturating_mul(key.bytes_per_row);
+-        let tail_unobserved = shape_tail_unobserved(cache.planes, cache.length, key.offset, rows);
+         Some(Moving {
+             id,
+             _hold: cache.shapes.hold(id)?,
+             key,
+             from: from.clone_ref(),
+             usage,
+-            tail_unobserved,
+             source: cache.in_place.source()?,
+         })
+     }
+@@ -10363,19 +10359,12 @@ pub(crate) type InPlaceMaker<P> = Arc<
+             &<P as Platform>::Buffer,
+             &TextureDesc,
+             (u64, u64),
+-            bool,
+             &mut dyn RestoreFence,
+         ) -> Result<<P as Platform>::Texture, InPlaceRefused>
+         + Send
+         + Sync,
+ >;
+ 
+-/// Whether the tail bytes past a shape's rows are unobserved by any other plane of the surface.
+-fn shape_tail_unobserved(planes: usize, length: u64, offset: u64, rows: u64) -> bool {
+-    planes == 1
+-        || (planes == 0 && offset == 0 && rows > 0 && rows.next_multiple_of(16384) >= length)
+-}
+-
+ /// Why the platform would refuse a shape's image in place, asked before its surface's pages are
+ /// imported ([`shapes`]' "In place"; `ApiPlatform::shape_image_refused`): one of the descriptor
+ /// over a buffer over the import of the pages, of the length in bytes given, its texels from the
+@@ -11639,7 +11628,7 @@ impl<P: Platform> Caches<P> {
+             usage: ask.usage,
+             ..*desc
+         };
+-        let (source, pages, tail_unobserved) = {
++        let (source, pages) = {
+             let mut st = self.lock();
+             let refused = st.not_in_place(block, &key, ask.generation);
+             let refused = refused.or_else(|| self.locked_still(&st, block, ask.generation));
+@@ -11649,25 +11638,14 @@ impl<P: Platform> Caches<P> {
+             }
+             let cache = st.by_block.get(&block)?;
+             let (source, pages) = (cache.in_place.source()?, cache.in_place.unmade.clone());
+-            let rows = u64::from(narrowed.height).saturating_mul(key.bytes_per_row);
+-            let tail_unobserved =
+-                shape_tail_unobserved(cache.planes, cache.length, key.offset, rows);
+             if let Some(why) = st.known_refusal(&narrowed, key.bytes_per_row) {
+                 st.refuse_in_place(block, &narrowed, why);
+                 return Some(Err(why));
+             }
+-            (source, pages, tail_unobserved)
++            (source, pages)
+         };
+         let made = (block, ask.generation, pages.as_ref());
+-        let (image, import) = match self.make_in_place(
+-            maker,
+-            device,
+-            made,
+-            source,
+-            &narrowed,
+-            &key,
+-            tail_unobserved,
+-        )
++        let (image, import) = match self.make_in_place(maker, device, made, source, &narrowed, &key)
+         {
+             Ok(made) => made,
+             Err(why) => {
+@@ -11756,7 +11734,6 @@ impl<P: Platform> Caches<P> {
+         source: Result<P::Buffer, Arc<Unmade<P>>>,
+         desc: &TextureDesc,
+         key: &ShapeKey,
+-        tail_unobserved: bool,
+     ) -> Result<(P::Texture, P::Buffer), &'static str> {
+         let rows = (key.offset, key.bytes_per_row);
+         let now = self.lock().shape_now.clone();
+@@ -11785,7 +11762,7 @@ impl<P: Platform> Caches<P> {
+             }
+         };
+         let start = now.as_ref().map(|now| now());
+-        let made = maker(device, &import, desc, rows, tail_unobserved, &mut fence);
++        let made = maker(device, &import, desc, rows, &mut fence);
+         let ns = match (now, start) {
+             (Some(now), Some(start)) => now().saturating_duration_since(start).as_nanos(),
+             _ => 0,
+@@ -11912,17 +11889,8 @@ impl<P: Platform> Caches<P> {
+             };
+             let pages = (state.by_block.get(&block)).and_then(|c| c.in_place.unmade.clone());
+             let at = (block, Some(u.cpu_gen), pages.as_ref());
+-            let made = state.unlocked(|| {
+-                self.make_in_place(
+-                    maker,
+-                    device,
+-                    at,
+-                    source,
+-                    &desc,
+-                    &moving.key,
+-                    moving.tail_unobserved,
+-                )
+-            });
++            let made = state
++                .unlocked(|| self.make_in_place(maker, device, at, source, &desc, &moving.key));
+             let image = match made {
+                 Ok((image, import)) => {
+                     match state.same_pages(block, pages.as_ref()) {
+diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+index 1394a9751f8395c5d664bbee00092c6c08f7ac9d..2fcf88c98650f1abe082f887acb69ee5e93c3e06 100644
+--- a/crates/reims-vgpu/src/platform.rs
++++ b/crates/reims-vgpu/src/platform.rs
+@@ -267,18 +267,9 @@ pub trait ApiPlatform: Platform {
+         over: &Self::Buffer,
+         desc: &TextureDesc,
+         (offset, bytes_per_row): (u64, u64),
+-        tail_unobserved: bool,
+         fence: &mut dyn RestoreFence,
+     ) -> Result<Self::Texture, InPlaceRefused> {
+-        let _ = (
+-            device,
+-            over,
+-            desc,
+-            offset,
+-            bytes_per_row,
+-            tail_unobserved,
+-            fence,
+-        );
++        let _ = (device, over, desc, offset, bytes_per_row, fence);
+         Err(InPlaceRefused::UNBUILT)
+     }
+ 
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index 195ae06506274773a6b761bb53eabace3698316f..6deb708c3ff3567278f2052572e3b987a89a3a6b 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -226,18 +226,11 @@ impl ApiPlatform for RtPlatform {
+         over: &<Self as Platform>::Buffer,
+         desc: &TextureDesc,
+         (offset, bytes_per_row): (u64, u64),
+-        tail_unobserved: bool,
+         fence: &mut dyn RestoreFence,
+     ) -> Result<<Self as Platform>::Texture, InPlaceRefused> {
+         let _ = device;
+-        (over.new_texture_in_place_for_views(
+-            desc,
+-            offset,
+-            bytes_per_row,
+-            tail_unobserved,
+-            fence,
+-        ))
+-        .map_err(|why| in_place_refused(why, over.kept_memory(why), bytes_per_row))
++        (over.new_texture_in_place_for_views(desc, offset, bytes_per_row, fence))
++            .map_err(|why| in_place_refused(why, over.kept_memory(why), bytes_per_row))
+     }
+ 
+     /// rt's answer for a buffer over the import it has not made

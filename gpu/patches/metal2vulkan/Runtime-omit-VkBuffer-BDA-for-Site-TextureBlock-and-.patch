@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:40:40 +0400
+Subject: [PATCH] Runtime: omit VkBuffer/BDA for Site::TextureBlock and soften
+ D3 Private pool tier
+
+---
+ crates/metal2vulkan-runtime/src/device.rs |   6 +
+ crates/metal2vulkan-runtime/src/floor.rs  |  34 +++++
+ crates/metal2vulkan-runtime/src/memory.rs | 163 ++++++++++++++++++----
+ 3 files changed, 178 insertions(+), 25 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index d3dc7eeaa4f9b4f890c05e9b82d5fc0d4aa5f7ee..8f829175d84df0e59471465b72c85e809667157e 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -274,6 +274,9 @@ pub(crate) struct Core {
+     /// so presenting does not hold the runtime's submission lock (`queue`).
+     present_queue: Option<Mutex<vk::Queue>>,
+     pub(crate) memory_types: floor::MemoryTypes,
++    /// Memory types allowed for standard 2D `OPTIMAL` images, used when allocating bufferless
++    /// `Site::TextureBlock` Private memory.
++    pub(crate) image_memory_bits: u32,
+     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
+     /// device's atom, and the command buffers in flight that may write Shared memory
+     /// (`crate::coherence`). `None` where the Shared type is host-coherent, decided at the make:
+@@ -1343,6 +1346,8 @@ impl Device {
+                 return Err(error);
+             }
+         };
++        // SAFETY: `device` was created with the floor's features.
++        let image_memory_bits = unsafe { floor::image_memory_bits(&device) };
+ 
+         // SAFETY: the device was made with `queue_count` queues of `family` (1 or 2).
+         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
+@@ -1595,6 +1600,7 @@ impl Device {
+             queue,
+             present_queue,
+             memory_types,
++            image_memory_bits,
+             coherence,
+             device_local,
+             lazily_allocated,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 33d30010bd1ec4f5f04144da8067a3ba8b363969..228b22596c6b133a2b7d877ba780e156754cdcb8 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -2550,6 +2550,40 @@ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
+     answer.memory_requirements.memory_type_bits
+ }
+ 
++/// The memory types a standard 2D `OPTIMAL` color-attachment/sampled/transfer image can use on
++/// `device`, as its `memoryTypeBits`.
++///
++/// # Safety
++///
++/// `device` was created with the floor's features.
++pub(crate) unsafe fn image_memory_bits(device: &ash::Device) -> u32 {
++    let image = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::B8G8R8A8_UNORM)
++        .extent(vk::Extent3D {
++            width: 64,
++            height: 64,
++            depth: 1,
++        })
++        .mip_levels(1)
++        .array_layers(1)
++        .samples(vk::SampleCountFlags::TYPE_1)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(
++            vk::ImageUsageFlags::COLOR_ATTACHMENT
++                | vk::ImageUsageFlags::SAMPLED
++                | vk::ImageUsageFlags::TRANSFER_SRC
++                | vk::ImageUsageFlags::TRANSFER_DST,
++        )
++        .sharing_mode(vk::SharingMode::EXCLUSIVE)
++        .initial_layout(vk::ImageLayout::UNDEFINED);
++    let question = vk::DeviceImageMemoryRequirements::default().create_info(&image);
++    let mut answer = vk::MemoryRequirements2::default();
++    // SAFETY: the caller's contract.
++    unsafe { device.get_device_image_memory_requirements(&question, &mut answer) };
++    answer.memory_requirements.memory_type_bits
++}
++
+ /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+ /// Shared storage's the first of them that is host-coherent too where one is, or a
+ /// [`Missing::MemoryType`] for each that has none.
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 8e4e656aece58c5eda8105db6758a254dcfee386..82be653cdc34603da9f5535d00e143ad91df1481 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -132,7 +132,8 @@ const MEMINFO_CACHE_NANOS: u64 = 250_000_000;
+ /// stalls on `vkQueueSubmit`.
+ const POOL_SOFT_MODERATE_BYTES: u64 = 640 << 20;
+ const POOL_SOFT_HIGH_BYTES: u64 = 768 << 20;
+-const POOL_SOFT_CRITICAL_BYTES: u64 = 800 << 20;
++const POOL_SOFT_CRITICAL_BYTES: u64 = 880 << 20;
++const POOL_CRITICAL_MIN_IDLE_NANOS: u64 = 100_000_000;
+ 
+ /// Parses `MemAvailable: <KiB> kB` from `/proc/meminfo` content, returning bytes.
+ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+@@ -163,7 +164,7 @@ fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool, Option<u64>) {
+ /// pool total allocated bytes (`None` when no pressure tier is active).
+ fn private_pool_pressure_policy(private_bytes: u64) -> (u64, bool, Option<u64>) {
+     if private_bytes >= POOL_SOFT_CRITICAL_BYTES {
+-        (0, true, Some(0))
++        (IDLE_LONG_BYTES_HIGH, true, Some(POOL_CRITICAL_MIN_IDLE_NANOS))
+     } else if private_bytes >= POOL_SOFT_HIGH_BYTES {
+         (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
+     } else if private_bytes >= POOL_SOFT_MODERATE_BYTES {
+@@ -1210,6 +1211,12 @@ struct Allocation {
+ }
+ 
+ impl Allocation {
++    /// Whether this allocation has a backing `VkBuffer` (false for image-only `TextureBlock`
++    /// Private allocations that skip BDA buffer reservation).
++    fn has_buffer(&self) -> bool {
++        self.buffer != vk::Buffer::null()
++    }
++
+     /// Whether it is a unit allocation, of its class's [`MemoryClass::block_len`], which any take
+     /// that fits shares, where a long one, made for a take longer than the unit, serves only a
+     /// take of its own length.
+@@ -2767,7 +2774,7 @@ impl Pool {
+         started: u64,
+         need_dmabuf: bool,
+     ) -> Result<Option<Memory>, Error> {
+-        if len > class.block_len() || on_maker() {
++        if len > class.block_len() || on_maker() || matches!(site, Site::TextureBlock) {
+             return Ok(None);
+         }
+         let texture = matches!(site, Site::TextureBlock);
+@@ -3139,6 +3146,11 @@ impl Pool {
+         }
+         let mut state = self.lock();
+         let allocation = (state.find(memory.class, memory.memory)).ok_or(Error::Quiesced)?;
++        if !allocation.has_buffer() {
++            return Err(Error::Refused(Refusal::Unreplayable {
++                cause: Unreplayable::Imported,
++            }));
++        }
+         Ok(BlockCaptureInfo {
+             class: memory.class,
+             alloc_len: allocation.len,
+@@ -3635,8 +3647,9 @@ impl State {
+     /// unit, the 16 MiB ones among them, lands in memory made ahead once the block-maker thread
+     /// has made it, the take that ends a quiet second among them.
+     fn whole(&self, class: MemoryClass) -> bool {
+-        (self.allocations[class.index()].iter())
+-            .any(|allocation| allocation.unit() && !allocation.retiring && allocation.live == 0)
++        (self.allocations[class.index()].iter()).any(|allocation| {
++            allocation.unit() && allocation.has_buffer() && !allocation.retiring && allocation.live == 0
++        })
+     }
+ 
+     /// Whether the block-maker thread is making a unit of `class`, or is about to begin a pass,
+@@ -3691,6 +3704,7 @@ impl State {
+         let (allocation, base) = (self.allocations[index].iter_mut())
+             .filter(|allocation| {
+                 allocation.serves(len)
++                    && (class == MemoryClass::Shared || allocation.has_buffer() == !texture)
+                     && (!need_dmabuf || {
+                         #[cfg(unix)]
+                         {
+@@ -3735,7 +3749,7 @@ impl State {
+     ) -> Option<Carve> {
+         let index = class.index();
+         let allocation = (self.allocations[index].iter_mut())
+-            .find(|a| a.address == address && a.len == alloc_len && !a.retiring)?;
++            .find(|a| a.address == address && a.len == alloc_len && !a.retiring && a.has_buffer())?;
+         if !allocation.free.take_at(offset, len) {
+             return None;
+         }
+@@ -3769,7 +3783,9 @@ impl State {
+         let idle = (self.allocations[index].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+         let in_use = self.shares[index].in_use > 0;
+-        let mut units = idle.clone().filter(|allocation| allocation.unit());
++        let mut units = idle
++            .clone()
++            .filter(|allocation| allocation.unit() && allocation.has_buffer());
+         let own = (units.clone()).rfind(|allocation| !allocation.spilled || pass == Pass::Short);
+         let reserve = (own.or_else(|| units.next_back())).filter(|_| pass != Pass::Quiet || in_use);
+         let oldest = idle
+@@ -4873,6 +4889,56 @@ fn make_allocation(
+     replay: Option<Opaque>,
+ ) -> Result<Allocation, Error> {
+     let device = &core.device;
++    let image_only = class == MemoryClass::Private
++        && matches!(site, Some(Site::TextureBlock))
++        && replay.is_none();
++    if image_only {
++        let memory_type_index = core.memory_type(class);
++        let bits = core.image_memory_bits | (1u32 << memory_type_index);
++        let allocate_info = vk::MemoryAllocateInfo::default()
++            .allocation_size(len)
++            .memory_type_index(memory_type_index);
++        // SAFETY: `memory_type_index` is valid for standard OPTIMAL images and no BDA flag is set.
++        let (memory, spilled) =
++            unsafe { allocate_spilling(core, class, bits, &allocate_info, len, site) }?;
++        let allocation = Allocation {
++            id,
++            class,
++            memory,
++            buffer: vk::Buffer::null(),
++            address: 0,
++            opaque: Opaque::default(),
++            len,
++            mapping: None,
++            #[cfg(unix)]
++            dmabuf: None,
++            device_local: !spilled && core.device_local & (1 << memory_type_index) != 0,
++            memory_type: memory_type_index,
++            exported_dmabuf: false,
++            spilled,
++            free: Ranges::new(len),
++            live: 0,
++            placed: 0,
++            texture: false,
++            idle_since: core.pool.stamp(),
++            made: (0, 0),
++            wait: Wait::Progress(0),
++            retiring: false,
++            reused: false,
++            ahead: false,
++        };
++        core.counters.count(Metric::BlocksMade);
++        core.counters.allocated(len);
++        core.counters.made_private(len);
++        if core.pool.lock().freed[class.index()].remade(len, crate::host_time()) {
++            (core.counters).remade_after_free(false);
++        }
++        core.counters.rise_by(class.allocation_gauge(), len);
++        if spilled {
++            core.counters.rise_by(Gauge::SpilledBytes, len);
++        }
++        return Ok(allocation);
++    }
+     let asked = replay.unwrap_or_default();
+     let mut buffer_at =
+         vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(asked.buffer);
+@@ -5926,14 +5992,15 @@ fn free_idle(core: &Core, allocation: Allocation, cause: Cause) {
+ /// Frees an allocation and its buffer, whose blocks are all given back or gone with the device,
+ /// and whose unmap has run. Freeing the memory also unmaps the runtime's own mapping of it.
+ fn free_allocation(core: &Core, allocation: Allocation) {
+-    let in_flight = core.pool.in_flight();
+-    (core.spans).freed(allocation.buffer, in_flight, allocation.wait.progress());
+-    // SAFETY: no GPU work uses the buffer or the memory: a command buffer or upload that uses a
+-    // block holds it until it retires.
+-    unsafe {
+-        core.device.destroy_buffer(allocation.buffer, None);
+-        free(&core.device, allocation.memory);
+-    }
++    if allocation.has_buffer() {
++        let in_flight = core.pool.in_flight();
++        (core.spans).freed(allocation.buffer, in_flight, allocation.wait.progress());
++        // SAFETY: no GPU work uses the buffer: a command buffer or upload that uses a
++        // block holds it until it retires.
++        unsafe { core.device.destroy_buffer(allocation.buffer, None) };
++    }
++    // SAFETY: no GPU work uses the memory.
++    unsafe { free(&core.device, allocation.memory) };
+     core.counters.fall(Gauge::Blocks);
+     (core.counters).fall_by(allocation.class.allocation_gauge(), allocation.len);
+     if allocation.spilled {
+@@ -6111,7 +6178,7 @@ mod pressure_tests {
+         );
+         assert_eq!(
+             private_pool_pressure_policy(POOL_SOFT_CRITICAL_BYTES),
+-            (0, true, Some(0))
++            (IDLE_LONG_BYTES_HIGH, true, Some(POOL_CRITICAL_MIN_IDLE_NANOS))
+         );
+         assert_eq!(
+             combine_pressure_policies(
+@@ -6201,7 +6268,7 @@ mod dmabuf_fit_tests {
+ 
+         let pool = Pool::new(None, Counters::new(), 64 << 10, 64 << 10);
+         let mut state = pool.lock();
+-        let private_unit = Allocation {
++        let buffer_unit = Allocation {
+             id: AllocationId(10),
+             class: MemoryClass::Private,
+             memory: vk::DeviceMemory::from_raw(10),
+@@ -6219,25 +6286,71 @@ mod dmabuf_fit_tests {
+             live: 0,
+             placed: 0,
+             texture: false,
+-            idle_since: Stamp::default(),
++            idle_since: Stamp { at: 1, events: 1 },
+             wait: Wait::Progress(0),
+             made: (0, 0),
+             retiring: false,
+             reused: false,
+             ahead: false,
+         };
+-        assert!(private_unit.unit());
+-        state.push(private_unit);
++        assert!(buffer_unit.unit());
++        assert!(buffer_unit.has_buffer());
++        state.push(buffer_unit);
+         assert!(state.whole(MemoryClass::Private));
+-
+-        // 23.25 MiB (1170x2550 64-bpp HDR render target) carves from the 32 MiB Private unit
+-        // with remaining room for smaller textures.
++        // Buffer-backed Private unit must not serve TextureBlock takes.
+         let hdr_len = 24_379_392_u64.next_multiple_of(64 << 10);
++        assert!(
++            state
++                .fit(MemoryClass::Private, hdr_len, 2 << 20, true, false)
++                .is_none()
++        );
++
++        let image_unit = Allocation {
++            id: AllocationId(11),
++            class: MemoryClass::Private,
++            memory: vk::DeviceMemory::from_raw(11),
++            buffer: vk::Buffer::null(),
++            address: 0,
++            opaque: Opaque::default(),
++            len: PRIVATE_ALLOCATION_LEN,
++            mapping: None,
++            dmabuf: None,
++            device_local: true,
++            memory_type: 0,
++            exported_dmabuf: false,
++            spilled: false,
++            free: Ranges::new(PRIVATE_ALLOCATION_LEN),
++            live: 0,
++            placed: 0,
++            texture: false,
++            idle_since: Stamp { at: 2, events: 2 },
++            wait: Wait::Progress(0),
++            made: (0, 0),
++            retiring: false,
++            reused: false,
++            ahead: false,
++        };
++        assert!(image_unit.unit());
++        assert!(!image_unit.has_buffer());
++        state.push(image_unit);
++        // Aging keeps the buffer-backed unit as reserve and picks the image-only unit to free.
++        let (oldest, reserve_bytes) = state.aging(MemoryClass::Private, Pass::At(Stamp::default()));
++        assert_eq!(reserve_bytes, PRIVATE_ALLOCATION_LEN);
++        assert_eq!(
++            oldest.map(|(_, mem)| mem),
++            Some(vk::DeviceMemory::from_raw(11))
++        );
++        // Image-only Private unit must not serve buffer takes.
+         let (carve, _, long, _) = state
+             .fit(MemoryClass::Private, hdr_len, 2 << 20, true, false)
+-            .expect("23.25 MiB Private texture should carve from 32 MiB unit");
+-        assert_eq!(carve.allocation, AllocationId(10));
++            .expect("23.25 MiB Private texture should carve from 32 MiB image-only unit");
++        assert_eq!(carve.allocation, AllocationId(11));
+         assert!(!long);
++        assert!(state.whole(MemoryClass::Private));
++        let (buf_carve, ..) = state
++            .fit(MemoryClass::Private, 64 << 10, 64 << 10, false, false)
++            .expect("buffer take should carve from buffer-backed unit");
++        assert_eq!(buf_carve.allocation, AllocationId(10));
+         assert!(!state.whole(MemoryClass::Private));
+     }
+ }

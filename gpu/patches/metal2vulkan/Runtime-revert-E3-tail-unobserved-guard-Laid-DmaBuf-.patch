@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:54:53 +0400
+Subject: [PATCH] Runtime: revert E3 tail-unobserved, guard Laid::DmaBuf render
+ targets, and copy small non-coherent dma-buf textures
+
+---
+ crates/metal2vulkan-runtime/src/over.rs    |   4 +-
+ crates/metal2vulkan-runtime/src/texture.rs | 229 +++++++++++----------
+ 2 files changed, 126 insertions(+), 107 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 4c95a7d53f998544ce5502fe24f1381150a9042c..b7a0bf9c0b643b8c7428af73ae89eacef5da364b 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -969,8 +969,8 @@ impl Drop for ManagedOvers {
+     }
+ }
+ 
+-const MAPPED_OVER_MAX_ENTRY_BYTES: usize = 256 * 1024;
+-const MAPPED_OVER_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
++pub(crate) const MAPPED_OVER_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
++const MAPPED_OVER_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+ 
+ /// Compares `height` rows of `row_bytes` (spaced `stride` bytes apart at `src`) against
+ /// `snapshot`. Returns `false` when `valid` and all rows match byte-for-byte; otherwise updates
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c023fc3de244e74bb61ffec836930bc494f13261..be97a136314fd29b99464429cab22c388b568211 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3086,20 +3086,15 @@ impl Device {
+         }
+         let (shape, mut plan, usage) = self.prepare(d)?;
+         let core = self.core();
++        if prefer_copied_over_non_coherent_dmabuf(d, &plan, ground) {
++            over_rows(d, &plan, ground, rows)?;
++            return Ok(Some(OverCause::DmaBuf));
++        }
+         let laid = match check_over(core, d, &shape, &mut plan, ground, rows)? {
+             Ok(laid) => laid,
+             Err(cause) => return Ok(Some(cause)),
+         };
+-        let over = over_bind(
+-            d,
+-            usage,
+-            &plan,
+-            ground,
+-            rows,
+-            laid,
+-            core.dma_buf_external_query,
+-            false,
+-        );
++        let over = over_bind(d, usage, &plan, ground, rows, laid, core.dma_buf_external_query);
+         let fit = fit_linear(&mut plan, over.bind, |plan, bind| {
+             // SAFETY: the device is live, and `plan` was checked against its image format query;
+             // no image is bound.
+@@ -3231,16 +3226,23 @@ impl Device {
+                         over_rows(&d, &plan, &ground, (*offset, *bytes_per_row))?;
+                         Form::Copied(OverCause::LinearFeatures)
+                     }
+-                    Unplaced::Copy | Unplaced::Refuse { .. } => {
++                    Unplaced::Copy | Unplaced::Refuse => {
+                         let (ground, rows) = (Ground::of(core, buffer), (*offset, *bytes_per_row));
+-                        let checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
+-                        if let (Err(cause), Unplaced::Refuse { .. }) = (checked, unplaced) {
+-                            return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
+-                        }
+-                        laid = checked.ok();
+-                        match checked {
+-                            Ok(_) => Form::InPlace,
+-                            Err(cause) => Form::Copied(cause),
++                        if matches!(unplaced, Unplaced::Copy)
++                            && prefer_copied_over_non_coherent_dmabuf(&d, &plan, &ground)
++                        {
++                            over_rows(&d, &plan, &ground, rows)?;
++                            Form::Copied(OverCause::DmaBuf)
++                        } else {
++                            let checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
++                            if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
++                                return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
++                            }
++                            laid = checked.ok();
++                            match checked {
++                                Ok(_) => Form::InPlace,
++                                Err(cause) => Form::Copied(cause),
++                            }
+                         }
+                     }
+                 };
+@@ -3296,12 +3298,6 @@ impl Device {
+             (Source::Over(..), None) => (Bind::Pooled, None),
+             (Source::Over(buffer, offset, bytes_per_row, _), Some(laid)) => {
+                 let ground = Ground::of(core, buffer);
+-                let tail_unobserved = matches!(
+-                    unplaced,
+-                    Unplaced::Refuse {
+-                        tail_unobserved: true
+-                    }
+-                );
+                 let over = over_bind(
+                     &d,
+                     usage,
+@@ -3310,7 +3306,6 @@ impl Device {
+                     (offset, bytes_per_row),
+                     laid,
+                     core.dma_buf_external_query,
+-                    tail_unobserved,
+                 );
+                 // The host reaches the image's memory too: general, from preinitialized, the
+                 // layout of bytes the host wrote. Over an import the image is made with the
+@@ -3361,7 +3356,7 @@ impl Device {
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back, or, asked in place alone, none.
+         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
+-            if let Unplaced::Refuse { .. } = unplaced {
++            if let Unplaced::Refuse = unplaced {
+                 return Err(Error::Refused(Refusal::TextureNotInPlace { cause: *cause }));
+             }
+             named.form = Form::Copied(*cause);
+@@ -4396,7 +4391,11 @@ fn check_over(
+         }
+         let (extent, features) = held(plan, base);
+         let explicit = match base {
+-            Laid::DmaBuf { explicit: false } => Some(Laid::DmaBuf { explicit: true }),
++            Laid::DmaBuf { explicit: false }
++                if explicit_host_usage_allowed(plan.linear_usage()) =>
++            {
++                Some(Laid::DmaBuf { explicit: true })
++            }
+             Laid::HostMemory { explicit: false }
+                 if explicit_host_usage_allowed(plan.linear_usage()) =>
+             {
+@@ -4744,6 +4743,8 @@ struct Ground {
+     memory_types: u32,
+     /// The fd the block holds of its dma-buf ([`dma_buf_fd`]).
+     dma_buf: Option<i32>,
++    /// True when the backing is a `vk_mapped` dma-buf import on a non-coherent `Shared` device.
++    non_coherent_dmabuf: bool,
+ }
+ 
+ impl Ground {
+@@ -4778,6 +4779,15 @@ impl Ground {
+             bytes: memory.bytes(),
+             memory_types: 1 << memory_type,
+             dma_buf: dma_buf_fd(block),
++            non_coherent_dmabuf: core.coherence.is_some()
++                && matches!(
++                    own,
++                    Some(Own::Import {
++                        handle: crate::ImportHandle::DmaBuf,
++                        vk_mapped: true,
++                        ..
++                    })
++                ),
+         }
+     }
+ 
+@@ -4802,10 +4812,47 @@ impl Ground {
+             bytes: len,
+             memory_types,
+             dma_buf: None,
++            non_coherent_dmabuf: false,
+         })
+     }
+ }
+ 
++/// Whether a read-only `Unplaced::Copy` texture over a non-coherent `vk_mapped` dma-buf should
++/// copy into an `OPTIMAL` `Private` image (where `MappedOvers` deduplicates static uploads)
++/// instead of binding `Form::InPlace` and paying per-submit non-coherent flushes.
++fn prefer_copied_dmabuf_layout(
++    non_coherent_dmabuf: bool,
++    usage: TextureUsage,
++    width: u32,
++    height: u32,
++    unit: Option<CopyUnit>,
++) -> bool {
++    let Some(unit) = unit else {
++        return false;
++    };
++    non_coherent_dmabuf
++        && !usage.intersects(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE)
++        && unit.block == [1, 1]
++        && u64::from(width)
++            .checked_mul(u64::from(height))
++            .and_then(|n| n.checked_mul(u64::from(unit.bytes)))
++            .is_some_and(|bytes| bytes <= crate::over::MAPPED_OVER_MAX_ENTRY_BYTES as u64)
++}
++
++fn prefer_copied_over_non_coherent_dmabuf(
++    d: &TextureDescriptor,
++    plan: &Plan,
++    ground: &Ground,
++) -> bool {
++    prefer_copied_dmabuf_layout(
++        ground.non_coherent_dmabuf,
++        usage_taken(d),
++        d.width,
++        d.height,
++        plan.unit,
++    )
++}
++
+ /// The format features of `format` in the tiling of the image `laid` makes, and in the optimal
+ /// tiling: the linear tiling's (`VkFormatProperties3::linearTilingFeatures`), or, for an explicit
+ /// `DRM_FORMAT_MOD_LINEAR` image, that modifier's tiling features with one memory plane, none
+@@ -7379,19 +7426,10 @@ fn over_bind(
+     (offset, bytes_per_row): (u64, u64),
+     laid: Laid,
+     dma_buf_in_block: bool,
+-    tail_unobserved: bool,
+ ) -> OverBind {
+     let at = ground.at + offset;
+     let rows = u64::from(d.height) * bytes_per_row;
+-    let rest = ground.length - offset;
+-    // A caller that guarantees nothing else observes the buffer's tail past the texture's rows
+-    // (a single-plane IOSurface allocation) lets a render target use the full remaining span so
+-    // driver alignment padding does not force a copy.
+-    let reach = if tail_unobserved {
+-        rest
+-    } else {
+-        render_reach(rows, rest)
+-    };
++    let reach = render_reach(rows, ground.length - offset);
+     let dma_buf = (ground.dma_buf)
+         .filter(|_| !dma_buf_in_block && matches!(laid, Laid::DmaBuf { explicit: true }));
+     let restore_limit = matches!(laid, Laid::HostMemory { .. }).then_some(ground.length - offset);
+@@ -7450,10 +7488,8 @@ enum Unplaced {
+     /// It makes the counted copy, an image of its own ([`Form::Copied`]):
+     /// [`Buffer::new_texture`].
+     Copy,
+-    /// It refuses ([`Refusal::TextureNotInPlace`]): [`Buffer::new_texture_in_place`]. When
+-    /// `tail_unobserved` is true, a render target's reach is the buffer's remaining bytes from
+-    /// `offset` rather than `height * bytes_per_row`.
+-    Refuse { tail_unobserved: bool },
++    /// It refuses ([`Refusal::TextureNotInPlace`]): [`Buffer::new_texture_in_place`].
++    Refuse,
+     /// It makes none in place: a tiled texture is an image of its own whatever the linear image
+     /// would take ([`Form::Tiled`]): [`Buffer::new_tiled_texture`].
+     Tiled,
+@@ -12215,9 +12251,7 @@ impl Buffer {
+             descriptor,
+             reach,
+             (offset, bytes_per_row),
+-            Unplaced::Refuse {
+-                tail_unobserved: false,
+-            },
++            Unplaced::Refuse,
+             None,
+         )
+     }
+@@ -12244,42 +12278,7 @@ impl Buffer {
+             None => Reach::Views,
+         };
+         let rows = (offset, bytes_per_row);
+-        self.texture_over(
+-            descriptor,
+-            reach,
+-            rows,
+-            Unplaced::Refuse {
+-                tail_unobserved: false,
+-            },
+-            Some(fence),
+-        )
+-    }
+-
+-    /// As [`Buffer::new_texture_in_place_fenced`], for a single-plane backing whose trailing bytes
+-    /// past `height * bytes_per_row` are unobserved by anything else: a render target may span up
+-    /// to the buffer's remaining bytes from `offset` (still bounded by `block_len`).
+-    pub fn new_texture_in_place_fenced_tail_unobserved(
+-        &self,
+-        descriptor: &TextureDescriptor,
+-        index: Option<u32>,
+-        offset: u64,
+-        bytes_per_row: u64,
+-        fence: &mut dyn RestoreFence,
+-    ) -> Result<Texture, Error> {
+-        let reach = match index {
+-            Some(_) => Reach::Index(index),
+-            None => Reach::Views,
+-        };
+-        let rows = (offset, bytes_per_row);
+-        self.texture_over(
+-            descriptor,
+-            reach,
+-            rows,
+-            Unplaced::Refuse {
+-                tail_unobserved: true,
+-            },
+-            Some(fence),
+-        )
++        self.texture_over(descriptor, reach, rows, Unplaced::Refuse, Some(fence))
+     }
+ 
+     /// `newTiledTextureWithDescriptor:offset:bytesPerRow:`, a form of Metal's buffer that is not
+@@ -13810,30 +13809,50 @@ mod explicit_in_block_tests {
+     }
+ 
+     #[test]
+-    fn unfit_explicit_in_block_allows_tail_unobserved_within_rest() {
+-        let laid = vk::SubresourceLayout {
+-            offset: 0,
+-            size: 294_912,
+-            row_pitch: 1536,
+-            array_pitch: 0,
+-            depth_pitch: 0,
+-        };
+-        let padded = vk::MemoryRequirements {
+-            size: 294_912 + 4096,
+-            alignment: 64,
+-            memory_type_bits: 0b11,
+-        };
+-        let rest = 294_912 + 16384;
+-        let with_tail = bind_in_block(0x10000, 0x200000, Some(rest), Some(rest));
+-        assert_eq!(unfit_explicit_in_block(&laid, &padded, false, with_tail), None);
+-
+-        let too_small_rest = 294_912 + 2048;
+-        let short_tail =
+-            bind_in_block(0x10000, 0x200000, Some(too_small_rest), Some(too_small_rest));
+-        assert_eq!(
+-            unfit_explicit_in_block(&laid, &padded, false, short_tail),
+-            Some(OverCause::RenderReach)
+-        );
++    fn prefer_copied_dmabuf_layout_filters_correctly() {
++        let unit = Some(CopyUnit {
++            aspect: vk::ImageAspectFlags::COLOR,
++            bytes: 4,
++            block: [1, 1],
++        });
++        assert!(prefer_copied_dmabuf_layout(
++            true,
++            TextureUsage::SHADER_READ,
++            1024,
++            256,
++            unit,
++        ));
++        // Coherent or non-dma-buf backing stays in place.
++        assert!(!prefer_copied_dmabuf_layout(
++            false,
++            TextureUsage::SHADER_READ,
++            1024,
++            256,
++            unit,
++        ));
++        // Render targets and storage writes stay on normal path.
++        assert!(!prefer_copied_dmabuf_layout(
++            true,
++            TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
++            1024,
++            256,
++            unit,
++        ));
++        assert!(!prefer_copied_dmabuf_layout(
++            true,
++            TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
++            1024,
++            256,
++            unit,
++        ));
++        // Larger than MappedOvers entry limit (4 MiB) stays on normal path.
++        assert!(!prefer_copied_dmabuf_layout(
++            true,
++            TextureUsage::SHADER_READ,
++            1024,
++            1025,
++            unit,
++        ));
+     }
+ 
+     #[test]
