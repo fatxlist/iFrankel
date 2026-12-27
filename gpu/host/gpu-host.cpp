@@ -201,6 +201,7 @@ constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xE00002C2);
 constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xE00002C5);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
 constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
+constexpr int32_t kIOReturnBusy = static_cast<int32_t>(0xE00002D5);
 constexpr int32_t kIOReturnTimeout = static_cast<int32_t>(0xE00002D6);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
