@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:17:05 +0400
+Subject: [PATCH] Runtime: raise MappedOvers total cap to 64 MiB and raise
+ MemAvailable pressure tiers
+
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 18 +++++++++---------
+ crates/metal2vulkan-runtime/src/over.rs   |  2 +-
+ 2 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 8d888dc3363b9198881e8f83070475c4c901f296..3c449de854b765239ebe005844c13b09e88bbb20 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -85,10 +85,10 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ /// these events keeps its allocation however slowly the device runs each frame, where a rule of
+ /// time alone frees on a slow device what its next frame takes.
+ ///
+-/// 4,096: keeps recently freed unit allocations warm across active multi-frame bursts (such as
+-/// 120 Hz app-launch/home animations) while `QUIET_NANOS` still reclaims idle allocations once the
+-/// device becomes quiet.
+-pub(crate) const IDLE_EVENTS: u64 = 4096;
++/// 1,536: keeps recently freed unit allocations warm across active multi-frame bursts (such as
++/// 120 Hz app-launch/home animations) while reclaiming idle allocations sooner under sustained
++/// load, and `QUIET_NANOS` still reclaims idle allocations once the device becomes quiet.
++pub(crate) const IDLE_EVENTS: u64 = 1536;
+ 
+ /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
+ /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
+@@ -119,8 +119,8 @@ pub(crate) const IDLE_LONG_BYTES: u64 = 160 << 20;
+ 
+ /// Host RAM pressure thresholds (Android/Linux `/proc/meminfo` `MemAvailable`) for shedding idle
+ /// pool allocations before system jetsam triggers synchronous OOM retries on `vkQueueSubmit`.
+-const PRESSURE_MODERATE_AVAIL: u64 = 768 << 20;
+-const PRESSURE_HIGH_AVAIL: u64 = 384 << 20;
++const PRESSURE_MODERATE_AVAIL: u64 = 1536 << 20;
++const PRESSURE_HIGH_AVAIL: u64 = 896 << 20;
+ const IDLE_LONG_BYTES_MODERATE: u64 = 96 << 20;
+ const IDLE_LONG_BYTES_HIGH: u64 = 32 << 20;
+ const PRESSURE_MIN_IDLE_NANOS: u64 = 500_000_000;
+@@ -6156,15 +6156,15 @@ mod pressure_tests {
+     fn idle_pressure_policy_tiers() {
+         assert_eq!(idle_pressure_policy(None), (IDLE_LONG_BYTES, false, None));
+         assert_eq!(
+-            idle_pressure_policy(Some(768 << 20)),
++            idle_pressure_policy(Some(1536 << 20)),
+             (IDLE_LONG_BYTES, false, None)
+         );
+         assert_eq!(
+-            idle_pressure_policy(Some(512 << 20)),
++            idle_pressure_policy(Some(1024 << 20)),
+             (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS))
+         );
+         assert_eq!(
+-            idle_pressure_policy(Some(320 << 20)),
++            idle_pressure_policy(Some(768 << 20)),
+             (IDLE_LONG_BYTES_HIGH, true, Some(PRESSURE_MIN_IDLE_NANOS))
+         );
+     }
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index b7a0bf9c0b643b8c7428af73ae89eacef5da364b..61b7a422ccd39bb74d6c6925d9e26ed5ccceddcf 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -970,7 +970,7 @@ impl Drop for ManagedOvers {
+ }
+ 
+ pub(crate) const MAPPED_OVER_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+-const MAPPED_OVER_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
++const MAPPED_OVER_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+ 
+ /// Compares `height` rows of `row_bytes` (spaced `stride` bytes apart at `src`) against
+ /// `snapshot`. Returns `false` when `valid` and all rows match byte-for-byte; otherwise updates

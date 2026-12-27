@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:17:06 +0400
+Subject: [PATCH] Vulkan: expose rt-texture-block-bytes-most and cap Android
+ working set to 2 GiB
+
+---
+ .../src/rt_platform/answers.rs                | 29 ++++++++++++++++++-
+ .../src/rt_platform/device.rs                 | 11 ++++++-
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+index 7f93ed756f585ac024fdb7204c5b35fdc0479cfe..bc28cde83a48aaf14450e2bd642ca86aa2643e65 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+@@ -424,7 +424,7 @@ pub fn identity(
+             })
+             .collect(),
+         sizes: IdentitySizes {
+-            recommended_max_working_set_size: Some(facts.device_local),
++            recommended_max_working_set_size: Some(working_set_bytes(facts.device_local)),
+             max_buffer_length: Some(metal2vulkan_runtime::MAX_BUFFER_LENGTH),
+             max_argument_buffer_sampler_count: Some(sampler_count()),
+             argument_buffers_support: Some(metal::ARGUMENT_BUFFERS_TIER),
+@@ -460,6 +460,19 @@ pub fn identity(
+     }
+ }
+ 
++/// Caps the reported working-set size on Android UMA devices (where `device_local` is nearly all
++/// of host RAM) to 2 GiB so iOS trims texture caches before host `MemAvailable` hits jetsam.
++fn working_set_bytes(device_local: u64) -> u64 {
++    #[cfg(target_os = "android")]
++    {
++        device_local.min(2 << 30)
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        device_local
++    }
++}
++
+ #[cfg(test)]
+ pub(crate) mod tests {
+     use super::*;
+@@ -914,4 +927,18 @@ pub(crate) mod tests {
+         uuid[15] = 0x80;
+         assert_eq!(registry_id(&uuid), 3 | 0x80 << 56);
+     }
++
++    #[test]
++    fn android_working_set_is_capped_at_2_gib() {
++        #[cfg(target_os = "android")]
++        {
++            assert_eq!(working_set_bytes(8 << 30), 2 << 30);
++            assert_eq!(working_set_bytes(1 << 30), 1 << 30);
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            assert_eq!(working_set_bytes(8 << 30), 8 << 30);
++            assert_eq!(working_set_bytes(1 << 30), 1 << 30);
++        }
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 11f218686383a05cab5b35d1ff9bacba63d7d008..07156fa838d826f9334ecf6524d63393c904883b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1459,6 +1459,10 @@ pub const PREPROCESS_IDLE_MOST_CODE: &str = "rt-preprocess-idle-bytes-most";
+ /// (`Gauges::texture_block_held_bytes`, [`note_gauges`]).
+ pub const TEXTURE_BLOCK_HELD_MOST_CODE: &str = "rt-texture-block-held-bytes-most";
+ 
++/// The code of the most bytes of placed textures in texture blocks at a look
++/// (`Gauges::texture_block_bytes`, [`note_gauges`]).
++pub const TEXTURE_BLOCK_BYTES_MOST_CODE: &str = "rt-texture-block-bytes-most";
++
+ /// The code of the most bytes of Private blocks taken and not given back at a look
+ /// (`Gauges::private_take_bytes`, [`note_gauges`]).
+ pub const PRIVATE_TAKE_MOST_CODE: &str = "rt-private-take-bytes-most";
+@@ -1574,7 +1578,7 @@ pub const LIBRARIES_MOST_CODE: &str = "rt-libraries-most";
+ pub const ROWS_VIEWS_MOST_CODE: &str = "rt-rows-views-most";
+ 
+ /// The gauges the counts line carries at their highest ([`highest_gauges`]).
+-const HIGHEST_GAUGES: usize = 28;
++const HIGHEST_GAUGES: usize = 29;
+ 
+ /// The highest of each of [`highest_gauges`]'s gauges a look saw, in its order, over the
+ /// process's devices.
+@@ -1996,6 +2000,7 @@ fn highest_gauges(g: &rt::Gauges) -> [(&'static str, u64); HIGHEST_GAUGES] {
+         (PREPROCESS_USED_MOST_CODE, g.preprocess_used_bytes),
+         (PREPROCESS_IDLE_MOST_CODE, g.preprocess_idle_bytes),
+         (TEXTURE_BLOCK_HELD_MOST_CODE, g.texture_block_held_bytes),
++        (TEXTURE_BLOCK_BYTES_MOST_CODE, g.texture_block_bytes),
+         (PRIVATE_TAKE_MOST_CODE, g.private_take_bytes),
+         (PIPELINE_CACHE_MOST_CODE, g.pipeline_cache_bytes),
+         (RESOLVE_IMAGES_MOST_CODE, g.resolve_images),
+@@ -5841,6 +5846,7 @@ mod tests {
+             PREPROCESS_USED_MOST_CODE,
+             PREPROCESS_IDLE_MOST_CODE,
+             TEXTURE_BLOCK_HELD_MOST_CODE,
++            TEXTURE_BLOCK_BYTES_MOST_CODE,
+             PRIVATE_TAKE_MOST_CODE,
+             PIPELINE_CACHE_MOST_CODE,
+             RESOLVE_IMAGES_MOST_CODE,
+@@ -5876,6 +5882,7 @@ mod tests {
+         g.preprocess_used_bytes = 4 << 20;
+         g.preprocess_idle_bytes = 64 << 20;
+         g.texture_block_held_bytes = 48 << 20;
++        g.texture_block_bytes = 40 << 20;
+         g.private_take_bytes = 16 << 20;
+         g.pipeline_cache_bytes = 30 << 20;
+         g.resolve_images = 2;
+@@ -5906,6 +5913,7 @@ mod tests {
+         g.preprocess_used_bytes = 12 << 20;
+         g.preprocess_idle_bytes = 0;
+         g.texture_block_held_bytes = 32 << 20;
++        g.texture_block_bytes = 24 << 20;
+         g.pipeline_cache_bytes = 1 << 20;
+         g.resolve_images = 1;
+         g.resolve_image_bytes = 4 << 20;
+@@ -5956,6 +5964,7 @@ mod tests {
+                 12 << 20,
+                 64 << 20,
+                 48 << 20,
++                40 << 20,
+                 16 << 20,
+                 31 << 20,
+                 3,
