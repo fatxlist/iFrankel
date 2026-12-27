@@ -52,9 +52,11 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
                    kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
                    kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
-// ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
-// asked to work on the surface in place, so its CPU locks go to the GPU's host.
+// ikernel's own words at the state page's end, which no client reads: nonzero once the GPU was
+// asked to work on the surface in place (so its CPU locks go to the GPU's host), and the count of
+// active CPU write locks (so gpu-host never defers a surface already locked for writing).
 constexpr uint64_t kStOnGpu = kStatePage - 8;
+constexpr uint64_t kStWriteLocks = kStatePage - 16;
 
 // Allocated only if a submitted registration loses its reply. Several
 // processes can register the same surface on different clients.
@@ -808,11 +810,21 @@ void unpin_local(uint32_t id) {
   }
 }
 
+void dec_write_locks(uint64_t addr) {
+  auto* w = reinterpret_cast<std::atomic<uint32_t>*>(addr + kStWriteLocks);
+  uint32_t cur = w->load(std::memory_order_acquire);
+  while (cur != 0 && !w->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {}
+}
+
 void undo_lock_write(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local) {
     if (l.id != id) continue;
-    if (l.writers) --l.writers;
+    if (l.writers) {
+      --l.writers;
+      dec_write_locks(l.addr);
+    }
     return;
   }
 }
@@ -1722,9 +1734,12 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
         SurfacePin pin(id, access);
         const uint64_t addr = pin.state_addr;
         if (!addr) return static_cast<uint32_t>(kIOReturnNotFound);
+        if (index == 2 && !read_only)
+          word(addr, kStWriteLocks)->fetch_add(1, std::memory_order_acq_rel);
         // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
         // is given, and what a CPU writes under it the GPU reads at its next use.
         if (index == 2 && word(addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+        if (index == 3 && !read_only) dec_write_locks(addr);
         seed = (index == 3 && !read_only) ? word(addr, kStSeed)->fetch_add(1) + 1 : word(addr, kStSeed)->load();
       }
       if (p[2] && !trap::copy_out(p[2], &seed, 4)) {
