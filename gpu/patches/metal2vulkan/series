@@ -106,3 +106,4 @@ Runtime-cache-decoded-compiled-functions-in-memory.patch
 Runtime-narrow-non-coherent-Shared-flush-and-invalid.patch
 Runtime-lower-idle-long-bound-to-112-MiB-and-shed-id.patch
 Runtime-restore-160-MiB-idle-long-bound-and-guard-RA.patch
+Runtime-narrow-Shared-buffer-coherence-spans-via-sha.patch

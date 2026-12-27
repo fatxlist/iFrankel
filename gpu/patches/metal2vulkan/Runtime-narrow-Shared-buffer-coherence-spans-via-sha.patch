@@ -1,0 +1,840 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:30:02 +0400
+Subject: [PATCH] Runtime: narrow Shared buffer coherence spans via shader
+ BufferSlot windows and vertex draw bounds
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs  |  45 ++++++
+ crates/metal2vulkan-runtime/src/encoder.rs    |  66 +++++----
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  10 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 137 +++++++++++++++++-
+ .../src/render_encoder.rs                     | 131 ++++++++++++-----
+ .../src/tests/indirect.rs                     |   3 +
+ .../src/tests/render_offsets.rs               |   8 +-
+ 7 files changed, 320 insertions(+), 80 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 8d5d34f0e5120d1a843325096c3be201968e5070..079619c4c7b306728fcaf18ab75799f1af1d94be 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -181,6 +181,29 @@ impl Range {
+     }
+ }
+ 
++/// Byte span `(offset, len)` within a buffer of `buffer_len` bytes reached at bind `offset`
++/// through a shader slot's proven `window`.
++pub(crate) fn buffer_window_span(
++    buffer_len: u64,
++    offset: u64,
++    window: metal2vulkan::pipeline::Window,
++) -> (u64, u64) {
++    match window {
++        metal2vulkan::pipeline::Window::Bounded { start, len } => {
++            let base = i128::from(offset).saturating_add(i128::from(start));
++            let end = base.saturating_add(i128::from(len));
++            let limit = i128::from(buffer_len);
++            let clamped_start = base.clamp(0, limit) as u64;
++            let clamped_end = end.clamp(i128::from(clamped_start), limit) as u64;
++            (clamped_start, clamped_end - clamped_start)
++        }
++        metal2vulkan::pipeline::Window::Whole => {
++            (offset, buffer_len.saturating_sub(offset))
++        }
++        _ => (offset, buffer_len.saturating_sub(offset)),
++    }
++}
++
+ /// Puts `ranges` in order, in place, each pair that meets or touches in one allocation made one.
+ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+     ranges.sort_unstable();
+@@ -573,6 +596,28 @@ mod narrow_tests {
+         assert_eq!(recorded.reads.ranges[0].end, 4224);
+         assert_eq!(recorded.writes.ranges, recorded.reads.ranges);
+     }
++
++    #[test]
++    fn buffer_window_span_clamps_bounded_and_whole_windows() {
++        use metal2vulkan::pipeline::Window;
++        assert_eq!(
++            buffer_window_span(4096, 256, Window::Bounded { start: 16, len: 64 }),
++            (272, 64)
++        );
++        assert_eq!(
++            buffer_window_span(4096, 32, Window::Bounded { start: -64, len: 128 }),
++            (0, 96)
++        );
++        assert_eq!(
++            buffer_window_span(100, 80, Window::Bounded { start: 0, len: 64 }),
++            (80, 20)
++        );
++        assert_eq!(
++            buffer_window_span(4096, 256, Window::Bounded { start: 0, len: 0 }),
++            (256, 0)
++        );
++        assert_eq!(buffer_window_span(4096, 256, Window::Whole), (256, 3840));
++    }
+ }
+ 
+ #[cfg(all(test, feature = "coherence-trace"))]
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 65b297c79f9402dff6ac614b6601b2a28ed188bb..29bcfd2838de5a4eaac9e3bbb1f4b3061d681153 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -761,7 +761,6 @@ impl ComputeCommandEncoder {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
+-                building.read_buffer_span(buffer, offset, buffer.length().saturating_sub(offset));
+                 Slot::Buffer {
+                     // SAFETY: the encoder's slot holds the borrow, and it ends before its command
+                     // buffer commits.
+@@ -795,6 +794,9 @@ impl ComputeCommandEncoder {
+     ) -> Result<(), Error> {
+         let device = &self.building().device;
+         let words = table.map(|table| Buffer::of(Arc::clone(&table.words), device.clone()));
++        if let Some(words) = &words {
++            self.building().read_buffer_whole(words);
++        }
+         self.set_buffer(words.as_ref(), 0, index)
+     }
+ 
+@@ -1021,11 +1023,11 @@ impl ComputeCommandEncoder {
+     /// ([`set_buffer_offset_with_attribute_stride`](Self::set_buffer_offset_with_attribute_stride)).
+     fn offset_buffer(&mut self, offset: u64, stride: u32, index: u32) -> Result<(), Error> {
+         let slot = self.slot(index)?;
+-        let read_span = match &mut self.slots[slot] {
++        match &mut self.slots[slot] {
+             Slot::Buffer {
+-                buffer,
+                 offset: bound,
+                 stride: kept,
++                ..
+             } => {
+                 // The slot's stride is a word of the push window alone; its offset is its
+                 // alignment too.
+@@ -1038,13 +1040,8 @@ impl ComputeCommandEncoder {
+                 if moved {
+                     self.facts.move_slot(slot);
+                 }
+-                let len = buffer.length().saturating_sub(offset);
+-                Some((buffer.clone(), offset, len))
+             }
+             _ => return Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
+-        };
+-        if let Some((buffer, off, len)) = read_span {
+-            self.building().read_buffer_span(&*buffer, off, len);
+         }
+         Ok(())
+     }
+@@ -1520,6 +1517,7 @@ impl ComputeCommandEncoder {
+         // so the whole module answers this check and the next, once after each change; a buffer
+         // bound at a multiple of 4 below its argument's alignment is the variant's below. Where
+         // buffers moved to another offset alone, the facts may hold as they are.
++        let coherence_moved = !self.facts.aligned || self.facts.moved != 0;
+         if !self.facts.aligned
+             && !self
+                 .facts
+@@ -1898,6 +1896,7 @@ impl ComputeCommandEncoder {
+             pipeline: vk_pipeline,
+         });
+         let interface = &kernel.interface;
++        let coherence_refresh = coherence_moved || self.facts.module != Some(module);
+         if self.facts.module != Some(module) {
+             // Looked at by each dispatch of such a kernel, which never holds its facts.
+             if let (true, Some(indirect)) = (interface.copies_commands, &core.indirect) {
+@@ -1918,20 +1917,10 @@ impl ComputeCommandEncoder {
+             if interface.writes_unbound {
+                 building.note_writes_unbound();
+             }
+-            // The Shared memory and the device copies its bound slots write, once for the facts: the
+-            // bindings are the same until they change, which finds the facts again
++            // The Shared memory and the device copies its bound texture slots write, once for the
++            // facts: the bindings are the same until they change, which finds the facts again
+             // (`crate::coherence`, `crate::capture`).
+             if self.facts.host || self.facts.managed {
+-                for &(slot, access) in &interface.buffers {
+-                    if access.writes() {
+-                        if let Some(Slot::Buffer { buffer, offset, .. }) =
+-                            self.slots.get(slot as usize)
+-                        {
+-                            let len = buffer.length().saturating_sub(*offset);
+-                            building.wrote_buffer_span(&**buffer, *offset, len);
+-                        }
+-                    }
+-                }
+                 for &(slot, access) in &interface.textures {
+                     if access.writes() {
+                         if let Some(Some(texture)) = self.textures.get(slot as usize) {
+@@ -1941,6 +1930,23 @@ impl ComputeCommandEncoder {
+                 }
+             }
+         }
++        if coherence_refresh {
++            let building = recording(&mut self.building);
++            if building.coherence().is_some() {
++                for &(slot, access, window) in &interface.buffers {
++                    if let Some(Slot::Buffer { buffer, offset, .. }) =
++                        self.slots.get(slot as usize)
++                    {
++                        let (span_off, span_len) =
++                            crate::coherence::buffer_window_span(buffer.length(), *offset, window);
++                        building.read_buffer_span(&**buffer, span_off, span_len);
++                        if access.writes() {
++                            building.wrote_buffer_span(&**buffer, span_off, span_len);
++                        }
++                    }
++                }
++            }
++        }
+         let accesses = Accesses {
+             slots: &self.slots,
+             textures: &self.textures,
+@@ -2005,7 +2011,7 @@ impl ComputeCommandEncoder {
+                 // copies in; a texture slot written owes its copy back
+                 // (`crate::over::ManagedOvers`).
+                 let mut backs = Vec::new();
+-                for &(slot, access) in &interface.buffers {
++                for &(slot, access, _) in &interface.buffers {
+                     if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
+                         if buffer.managed_overs().is_some() {
+                             building.managed_reach(&**buffer, &mut backs);
+@@ -2074,7 +2080,7 @@ impl ComputeCommandEncoder {
+                 // Texture-only compute passes (e.g. CoreAnimation blur/backdrop/compositing) do not
+                 // need a full vkQueueWaitIdle drain.
+                 let wrote_buffer = interface.writes_unbound
+-                    || interface.buffers.iter().any(|&(slot, access)| {
++                    || interface.buffers.iter().any(|&(slot, access, _)| {
+                         access.writes()
+                             && matches!(
+                                 accesses.slots.get(slot as usize),
+@@ -2270,7 +2276,7 @@ impl ComputeCommandEncoder {
+     /// only dispatches that may write a device copy through a slot, or owe a Managed buffer's
+     /// textures over its device copy their copies.
+     fn reaches_managed(&self, interface: &Interface) -> bool {
+-        (interface.buffers.iter()).any(|&(slot, _)| {
++        (interface.buffers.iter()).any(|&(slot, _, _)| {
+             matches!(
+                 self.slots.get(slot as usize),
+                 Some(Slot::Buffer { buffer, .. }) if buffer.held().1.is_some()
+@@ -2291,7 +2297,7 @@ impl ComputeCommandEncoder {
+     fn writes_host(&self, interface: &Interface) -> bool {
+         interface.writes_unbound
+             || self.declared_shared_write
+-            || (interface.buffers.iter()).any(|&(slot, access)| {
++            || (interface.buffers.iter()).any(|&(slot, access, _)| {
+                 access.writes()
+                     && matches!(
+                         self.slots.get(slot as usize),
+@@ -3180,7 +3186,7 @@ impl Accesses<'_> {
+         &'b self,
+         interface: &'b Interface,
+     ) -> impl Iterator<Item = ([u32; 2], Access)> + 'b {
+-        let slots = interface.buffers.iter().filter_map(move |&(slot, access)| {
++        let slots = interface.buffers.iter().filter_map(move |&(slot, access, _)| {
+             match self.slots.get(slot as usize) {
+                 Some(Slot::Buffer { buffer, .. }) => {
+                     Some(([buffer.tracked_id(), buffer.id()], access))
+@@ -3219,8 +3225,8 @@ impl Accesses<'_> {
+     ) -> impl Iterator<Item = (Reached<'b>, Access)> + 'b {
+         let kept = move |access: Access| !written || access.writes();
+         let slots = (interface.buffers.iter())
+-            .filter(move |&&(_, access)| buffers && kept(access))
+-            .filter_map(move |&(slot, access)| match self.slots.get(slot as usize) {
++            .filter(move |&&(_, access, _)| buffers && kept(access))
++            .filter_map(move |&(slot, access, _)| match self.slots.get(slot as usize) {
+                 Some(Slot::Buffer { buffer, .. }) => Some((Reached::Buffer(buffer.span()), access)),
+                 _ => None,
+             });
+@@ -3252,7 +3258,7 @@ impl Accesses<'_> {
+         &'b self,
+         interface: &'b Interface,
+     ) -> impl Iterator<Item = (Option<&'b Arc<Placement>>, Access)> + 'b {
+-        let slots = (interface.buffers.iter()).filter_map(move |&(slot, access)| {
++        let slots = (interface.buffers.iter()).filter_map(move |&(slot, access, _)| {
+             match self.slots.get(slot as usize) {
+                 Some(Slot::Buffer { buffer, .. }) => {
+                     Some((BufferObject::object(&**buffer).placement(), access))
+@@ -3288,7 +3294,7 @@ impl Accesses<'_> {
+         let mut one = |tracked: u32, own: u32, place: Option<&Arc<Placement>>, access: Access| {
+             tracked != own && to(tracked, place.map(|place| place.bytes()), access)
+         };
+-        for &(slot, access) in &interface.buffers {
++        for &(slot, access, _) in &interface.buffers {
+             if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
+                 let place = BufferObject::object(&**buffer).placement();
+                 if one(buffer.tracked_id(), buffer.id(), place, access) {
+@@ -3507,7 +3513,7 @@ impl Building {
+     /// declared beside them or one reached through an address among it, as memory.
+     fn unseen_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) {
+         let memory = interface.writes_unbound
+-            || (interface.buffers.iter()).any(|(_, access)| access.writes())
++            || (interface.buffers.iter()).any(|(_, access, _)| access.writes())
+             || (accesses.declared.iter()).any(|(_, access, ..)| access.writes());
+         if memory {
+             self.unordered().unseen.memory();
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 07447735350da84077be9d4d88040ab62f361a1f..b599fbf9a8ec6c16ab2df60f000326f9ca19ffd3 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -870,8 +870,8 @@ pub(crate) type Key<'a> = ([u32; 3], &'a Lengths, bool);
+ 
+ /// What the runtime needs of a kernel, from the translator.
+ pub(crate) struct Interface {
+-    /// Each buffer slot the kernel uses, with its access.
+-    pub(crate) buffers: Vec<(u32, Access)>,
++    /// Each buffer slot the kernel uses, with its access and proven byte window.
++    pub(crate) buffers: Vec<(u32, Access, metal2vulkan::pipeline::Window)>,
+     /// The buffer slot of each place of set 0, in place order, and whether the kernel reaches it
+     /// through a uniform buffer there (binding `31 + place`, `DeviceProfile::binds_constant_buffers`)
+     /// rather than a storage buffer (binding `place`), on a device that binds them
+@@ -2206,7 +2206,7 @@ pub(crate) fn interface(
+             (Stage::Kernel, SlotClass::Buffer, SlotInterface::Buffer(buffer))
+                 if buffer.kind == BufferKind::Buffer =>
+             {
+-                buffers.push((slot.index, access(buffer.access)));
++                buffers.push((slot.index, access(buffer.access), buffer.window));
+             }
+             // A visible-function table, read as its words at the slot's pushed address: the
+             // table's own, which no command writes (`crate::function_table`).
+@@ -2952,7 +2952,7 @@ impl ComputePipelineState {
+         let interface = &self.inner.compiled.whole.interface;
+         let mut used = 0u32;
+         let mut writable = 0u32;
+-        for &(slot, access) in &interface.buffers {
++        for &(slot, access, _) in &interface.buffers {
+             if slot < BUFFER_SLOTS {
+                 let bit = 1 << slot;
+                 used |= bit;
+@@ -2999,7 +2999,7 @@ impl ComputePipelineState {
+     pub fn buffer_accesses(&self) -> Vec<(u32, BindingAccess)> {
+         let interface = &self.inner.compiled.whole.interface;
+         (interface.buffers.iter())
+-            .map(|&(slot, access)| (slot, access.binding()))
++            .map(|&(slot, access, _)| (slot, access.binding()))
+             .collect()
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 34ad143d9ca6bc17a257223f2cd5ba7f620f7a5d..cf2373901976b92d8643f5ec5a7fa446cefeed54 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -282,7 +282,7 @@ impl OffsetLayout {
+     pub(crate) fn new(
+         fields: &[(DrawPlace, usize, FieldValue)],
+         bindings: &[DrawBinding],
+-        buffers: &[(usize, u32, Access)],
++        buffers: &[(usize, u32, Access, metal2vulkan::pipeline::Window)],
+     ) -> Self {
+         let mut uses: Vec<_> = fields
+             .iter()
+@@ -319,7 +319,7 @@ impl OffsetLayout {
+             starts[i] += starts[i - 1];
+         }
+         let mut writable = [0; TABLES];
+-        for &(table, slot, access) in buffers {
++        for &(table, slot, access, _) in buffers {
+             if access.writes() && slot < BUFFER_SLOTS {
+                 writable[table] |= 1 << slot;
+             }
+@@ -461,6 +461,77 @@ pub(crate) struct DrawBinding {
+     pub(crate) index: u32,
+     /// Its stride.
+     pub(crate) stride: BindingStride,
++    /// Vertex or instance input rate.
++    pub(crate) input_rate: vk::VertexInputRate,
++    /// Instance step divisor (0 for constant, 1 for un-divided).
++    pub(crate) divisor: u32,
++    /// End byte offset of the last attribute in this binding, relative to an element start.
++    pub(crate) attr_end: u32,
++}
++
++impl DrawBinding {
++    /// Conservative `(offset, len)` byte span read by a direct draw for this vertex binding.
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn direct_span(
++        &self,
++        bind_stride: u64,
++        offset: u64,
++        buffer_len: u64,
++        vertex_start: u32,
++        vertex_count: u32,
++        instance_count: u32,
++        base_instance: u32,
++    ) -> (u64, u64) {
++        let stride = match self.stride {
++            BindingStride::Static(s) => u64::from(s),
++            BindingStride::PerBind { .. } => bind_stride,
++        };
++        let (first, last) = match self.input_rate {
++            vk::VertexInputRate::VERTEX => {
++                if vertex_count == 0 {
++                    return (offset.min(buffer_len), 0);
++                }
++                let f = u64::from(vertex_start);
++                (f, f + u64::from(vertex_count - 1))
++            }
++            vk::VertexInputRate::INSTANCE => {
++                if instance_count == 0 {
++                    return (offset.min(buffer_len), 0);
++                }
++                if self.divisor == 0 {
++                    (0, 0)
++                } else {
++                    let d = u64::from(self.divisor);
++                    let f = u64::from(base_instance) / d;
++                    let l = (u64::from(base_instance) + u64::from(instance_count - 1)) / d;
++                    (f, l)
++                }
++            }
++            _ => return (offset.min(buffer_len), buffer_len.saturating_sub(offset)),
++        };
++        let tail = if self.attr_end > 0 {
++            u64::from(self.attr_end)
++        } else {
++            stride
++        };
++        let (start, end) = if stride == 0 {
++            if tail == 0 {
++                (offset, buffer_len)
++            } else {
++                (offset, offset.saturating_add(tail))
++            }
++        } else {
++            (
++                offset.saturating_add(first.saturating_mul(stride)),
++                offset
++                    .saturating_add(last.saturating_mul(stride))
++                    .saturating_add(tail),
++            )
++        };
++        let clamped_start = start.min(buffer_len);
++        let clamped_end = end.max(clamped_start).min(buffer_len);
++        (clamped_start, clamped_end - clamped_start)
++    }
+ }
+ 
+ /// Where a fixed-function vertex binding's stride comes from.
+@@ -522,8 +593,8 @@ impl Addresses {
+ /// What a draw of a content supplies, from the translator.
+ pub(crate) struct Draws {
+     /// Each buffer slot a function uses: its function's table ([`VERTEX`], [`FRAGMENT`],
+-    /// [`OBJECT`] or [`MESH`]), its index and its access.
+-    pub(crate) buffers: Vec<(usize, u32, Access)>,
++    /// [`OBJECT`] or [`MESH`]), its index, its access, and the proven byte window.
++    pub(crate) buffers: Vec<(usize, u32, Access, metal2vulkan::pipeline::Window)>,
+     /// Each texture slot a function uses, likewise.
+     pub(crate) textures: Vec<(usize, u32, Access)>,
+     /// Each texture slot a function only queries, with its function, sorted: its interface entry
+@@ -2097,7 +2168,7 @@ fn draws(
+             (SlotClass::Buffer, SlotInterface::Buffer(buffer))
+                 if buffer.kind == BufferKind::Buffer =>
+             {
+-                buffers.push((at, slot.index, access(buffer.access)));
++                buffers.push((at, slot.index, access(buffer.access), buffer.window));
+             }
+             // A visible-function table, read as its words at the slot's pushed address: the
+             // table's own, which no command writes (`crate::function_table`).
+@@ -2358,6 +2429,9 @@ fn draws(
+                 VertexStride::Static(stride) => BindingStride::Static(stride),
+                 VertexStride::PerBind => per_bind(pipeline, binding.binding),
+             },
++            input_rate: binding.input_rate.into(),
++            divisor: binding.divisor,
++            attr_end: binding_attr_end(pipeline, binding.binding),
+         })
+         .collect::<Vec<_>>();
+     let strides = (bindings.iter()).any(|b| matches!(b.stride, BindingStride::PerBind { .. }));
+@@ -2410,7 +2484,11 @@ fn draws(
+     let offsets = pushed.then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+     let ids = pushed.then(|| Box::new(IdLayout::new(&fields, &usages, &in_place_textures)));
+     let vertex_writes = translated.writes_unbound_resources
+-        || (buffers.iter().chain(&textures))
++        || buffers
++            .iter()
++            .any(|&(table, _, access, _)| table != FRAGMENT && access.writes())
++        || textures
++            .iter()
+             .any(|&(table, _, access)| table != FRAGMENT && access.writes());
+     let draws = Draws {
+         buffers,
+@@ -2517,6 +2595,15 @@ fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -
+ 
+ /// The stride source of `pipeline`'s fixed-function vertex binding `binding`, whose stride is set
+ /// per bind: the largest vertex alignment of the attributes it holds, and where they end.
++fn binding_attr_end(pipeline: &RenderPipeline, binding: u32) -> u32 {
++    let mut end = 0;
++    for attribute in (pipeline.vertex_input.attributes.iter()).filter(|a| a.binding == binding) {
++        let size = attribute.format.block().map_or(0, |block| block.size);
++        end = end.max(attribute.offset.saturating_add(size));
++    }
++    end
++}
++
+ fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
+     let (mut alignment, mut end) = (1, 0);
+     for attribute in (pipeline.vertex_input.attributes.iter()).filter(|a| a.binding == binding) {
+@@ -4957,7 +5044,7 @@ impl RenderPipelineState {
+             return (u32::MAX, u32::MAX);
+         }
+         let mut masks = [0u32; TABLES];
+-        for &(table, slot, _) in &draws.buffers {
++        for &(table, slot, _, _) in &draws.buffers {
+             if slot < BUFFER_SLOTS {
+                 masks[table] |= 1 << slot;
+             }
+@@ -4991,7 +5078,7 @@ impl RenderPipelineState {
+         let masks = draws.offsets.as_ref().map_or_else(
+             || {
+                 let mut masks = [0u32; TABLES];
+-                for &(table, slot, access) in &draws.buffers {
++                for &(table, slot, access, _) in &draws.buffers {
+                     if access.writes() && slot < BUFFER_SLOTS {
+                         masks[table] |= 1 << slot;
+                     }
+@@ -5211,3 +5298,37 @@ pub(crate) fn bare_vertex_untouched(words: u64, aliases: &Aliases, chroma: Chrom
+         && (slots, planes) == (0, 0)
+         && kinds.handles() == Kinds::default()
+ }
++
++#[cfg(test)]
++mod vertex_span_tests {
++    use super::*;
++
++    fn binding(input_rate: vk::VertexInputRate, divisor: u32, stride: u32, attr_end: u32) -> DrawBinding {
++        DrawBinding {
++            binding: 0,
++            index: 0,
++            stride: BindingStride::Static(stride),
++            input_rate,
++            divisor,
++            attr_end,
++        }
++    }
++
++    #[test]
++    fn direct_span_covers_vertex_and_instance_ranges() {
++        let vb = binding(vk::VertexInputRate::VERTEX, 1, 32, 24);
++        assert_eq!(vb.direct_span(0, 128, 4096, 10, 4, 1, 0), (448, 120));
++        assert_eq!(vb.direct_span(0, 128, 4096, 10, 0, 1, 0), (128, 0));
++        assert_eq!(vb.direct_span(0, 4000, 4096, 0, 10, 1, 0), (4000, 96));
++
++        let inst = binding(vk::VertexInputRate::INSTANCE, 2, 16, 16);
++        assert_eq!(inst.direct_span(0, 64, 4096, 0, 6, 4, 2), (80, 32));
++        assert_eq!(inst.direct_span(0, 64, 4096, 0, 6, 0, 0), (64, 0));
++
++        let constant = binding(vk::VertexInputRate::INSTANCE, 0, 16, 12);
++        assert_eq!(constant.direct_span(0, 64, 4096, 0, 6, 100, 50), (64, 12));
++
++        let zero_stride = binding(vk::VertexInputRate::VERTEX, 1, 0, 16);
++        assert_eq!(zero_stride.direct_span(0, 32, 4096, 10, 4, 1, 0), (32, 16));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 47e91376ff0894db457073eeba17a2ab3d2c74fe..e8c97c9640bc85de7f9b1a00f175d2b5c0a48680 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -460,6 +460,7 @@ impl Facts {
+             binding,
+             index,
+             stride,
++            ..
+         } in &draws.bindings
+         {
+             let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
+@@ -564,7 +565,7 @@ impl Facts {
+             });
+         let copied = |buffer: &Arc<BufferInner>| buffer.held().1.is_some();
+         self.managed = (draws.buffers.iter())
+-            .any(|&(table, slot, _)| tables[table].buffer(slot).is_some_and(copied))
++            .any(|&(table, slot, _, _)| tables[table].buffer(slot).is_some_and(copied))
+             || (draws.bindings.iter())
+                 .any(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index).is_some_and(copied))
+             || (draws.stored.iter()).any(|&(table, slot, access)| {
+@@ -575,7 +576,7 @@ impl Facts {
+             });
+         self.host = draws.writes_unbound
+             || declared.host_write
+-            || (draws.buffers.iter()).any(|&(table, slot, access)| {
++            || (draws.buffers.iter()).any(|&(table, slot, access, _)| {
+                 access.writes() && tables[table].buffer(slot).is_some_and(|b| b.is_shared())
+             })
+             || (draws.stored.iter()).any(|&(table, slot, access)| {
+@@ -874,11 +875,6 @@ impl Tables {
+                     offset,
+                     stride,
+                 } => {
+-                    building.read_buffer_span(
+-                        &**buffer,
+-                        *offset,
+-                        buffer.length().saturating_sub(*offset),
+-                    );
+                     Bound::Buffer {
+                         // SAFETY: the caller's.
+                         buffer: unsafe { building.lend_buffer_object(buffer) },
+@@ -1114,8 +1110,12 @@ fn slots<'a>(
+     written: bool,
+ ) -> impl Iterator<Item = (Reached<'a>, Access)> + 'a {
+     let kept = move |&&(_, _, access): &&(usize, u32, Access)| !written || access.writes();
+-    let bound: &[(usize, u32, Access)] = match buffers {
+-        true => &draws.buffers,
++    let kept_buf =
++        move |&&(_, _, access, _): &&(usize, u32, Access, metal2vulkan::pipeline::Window)| {
++            !written || access.writes()
++        };
++    let bound = match buffers {
++        true => draws.buffers.as_slice(),
+         false => &[],
+     };
+     let declared = (declared.iter())
+@@ -1126,8 +1126,8 @@ fn slots<'a>(
+             (Some(texture), _) => Some((Reached::Texture(texture), *access)),
+             (None, span) => span.map(|span| (Reached::Buffer(span), *access)),
+         });
+-    (bound.iter().filter(kept))
+-        .filter_map(move |&(table, slot, access)| {
++    (bound.iter().filter(kept_buf))
++        .filter_map(move |&(table, slot, access, _)| {
+             Some((Reached::Buffer(tables[table].buffer(slot)?.span()), access))
+         })
+         .chain(
+@@ -2944,18 +2944,12 @@ impl RenderCommandEncoder {
+                     if stride_changed {
+                         self.changed();
+                     }
+-                    self.building().read_buffer_span(
+-                        buffer,
+-                        offset,
+-                        buffer.length().saturating_sub(offset),
+-                    );
+                     return Ok(());
+                 }
+                 let building = self.building();
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
+-                building.read_buffer_span(buffer, offset, buffer.length().saturating_sub(offset));
+                 Bound::Buffer {
+                     // SAFETY: the encoder's table holds the borrow, and it ends before its command
+                     // buffer commits.
+@@ -3030,6 +3024,9 @@ impl RenderCommandEncoder {
+     ) -> Result<(), Error> {
+         let device = &self.building().device;
+         let words = bound.map(|bound| Buffer::of(Arc::clone(&bound.words), device.clone()));
++        if let Some(words) = &words {
++            self.building().read_buffer_whole(words);
++        }
+         self.set_buffer(table, words.as_ref(), 0, 0, index)
+     }
+ 
+@@ -3075,11 +3072,11 @@ impl RenderCommandEncoder {
+         index: u32,
+     ) -> Result<(), Error> {
+         let slot = slot(index)?;
+-        let (buffer, stride_changed) = match &mut self.tables[table].buffers[slot] {
++        let stride_changed = match &mut self.tables[table].buffers[slot] {
+             Bound::Buffer {
+-                buffer,
+                 offset: bound,
+                 stride: kept,
++                ..
+             } => {
+                 update_offset(bound, offset, &mut self.dirty_offsets[table], slot);
+                 // Another stride changes what a draw binds and pushes for the slot.
+@@ -3087,15 +3084,13 @@ impl RenderCommandEncoder {
+                 if changed {
+                     *kept = stride;
+                 }
+-                (buffer.clone(), changed)
++                changed
+             }
+             _ => return Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
+         };
+         if stride_changed {
+             self.changed();
+         }
+-        let len = buffer.length().saturating_sub(offset);
+-        self.building().read_buffer_span(&*buffer, offset, len);
+         Ok(())
+     }
+ 
+@@ -6156,6 +6151,7 @@ impl RenderCommandEncoder {
+         // every offset, a buffer bound was kept at its bind, and what a draw looks at again it
+         // looks at below. A slot the draw writes, and a draw that reads an attachment, whose push
+         // bytes each draw fills, find theirs again.
++        let dirty = self.dirty_offsets;
+         if self.dirty_offsets != [0; TABLES] {
+             let last = (self.building.as_deref_mut())
+                 .map(|building| &mut building.last_draw)
+@@ -6239,6 +6235,7 @@ impl RenderCommandEncoder {
+         };
+         let compiled = &state.inner.compiled;
+         let draws = &compiled.draws;
++        let recomputed = !self.facts.held;
+         if !self.facts.held {
+             // Looked at by each draw of a state that copies commands, which never holds its facts.
+             if let (true, Some(indirect)) = (draws.copies_commands, &self.core.indirect) {
+@@ -6266,18 +6263,10 @@ impl RenderCommandEncoder {
+             if draws.writes_unbound {
+                 building.note_writes_unbound();
+             }
+-            // The Shared memory and the device copies its bound slots write, once for the facts: the
+-            // bindings are the same until they change, which finds the facts again
++            // The Shared memory and the device copies its bound texture slots write, once for the
++            // facts: the bindings are the same until they change, which finds the facts again
+             // (`crate::coherence`, `crate::capture`).
+             if self.facts.host || self.facts.managed {
+-                for &(table, slot, access) in &draws.buffers {
+-                    if access.writes() {
+-                        if let Some((buffer, offset)) = self.tables[table].buffer_and_offset(slot) {
+-                            let len = buffer.length().saturating_sub(offset);
+-                            building.wrote_buffer_span(buffer, offset, len);
+-                        }
+-                    }
+-                }
+                 for &(table, slot, access) in &draws.textures {
+                     if access.writes() {
+                         if let Some(texture) = self.tables[table].texture(slot) {
+@@ -6287,6 +6276,70 @@ impl RenderCommandEncoder {
+                 }
+             }
+         }
++        {
++            let building = (self.building.as_deref_mut())
++                .expect("an encoder holds its command buffer's recording until it ends");
++            if building.coherence().is_some() {
++                if recomputed || dirty != [0; TABLES] {
++                    for &(table, slot, access, window) in &draws.buffers {
++                        if recomputed || (dirty[table] >> slot) & 1 != 0 {
++                            if let Some((buffer, offset)) =
++                                self.tables[table].buffer_and_offset(slot)
++                            {
++                                let (span_off, span_len) = crate::coherence::buffer_window_span(
++                                    buffer.length(),
++                                    offset,
++                                    window,
++                                );
++                                building.read_buffer_span(buffer, span_off, span_len);
++                                if access.writes() {
++                                    building.wrote_buffer_span(buffer, span_off, span_len);
++                                }
++                            }
++                        }
++                    }
++                }
++                if let Call::Direct {
++                    vertex_start,
++                    vertex_count,
++                } = call
++                {
++                    if !empty {
++                        for vb in &draws.bindings {
++                            if let Some(Bound::Buffer {
++                                buffer,
++                                offset,
++                                stride,
++                            }) = self.tables[VERTEX].buffers.get(vb.index as usize)
++                            {
++                                let (span_off, span_len) = vb.direct_span(
++                                    *stride,
++                                    *offset,
++                                    buffer.length(),
++                                    vertex_start,
++                                    vertex_count,
++                                    instance_count,
++                                    base_instance,
++                                );
++                                building.read_buffer_span(&**buffer, span_off, span_len);
++                            }
++                        }
++                    }
++                } else if recomputed || dirty[VERTEX] != 0 {
++                    for vb in &draws.bindings {
++                        if let Some(Bound::Buffer { buffer, offset, .. }) =
++                            self.tables[VERTEX].buffers.get(vb.index as usize)
++                        {
++                            building.read_buffer_span(
++                                &**buffer,
++                                *offset,
++                                buffer.length().saturating_sub(*offset),
++                            );
++                        }
++                    }
++                }
++            }
++        }
+         // Metal orders a colour attachment's read (`[[color(n)]]`) after every earlier fragment of
+         // the pass, with no barrier from the program: after a draw of the pass, a draw that reads
+         // one pays a barrier, by region where the pass's regions order that read
+@@ -8153,7 +8206,7 @@ impl RenderCommandEncoder {
+             }
+         };
+         let mut backs = Vec::new();
+-        for &(table, slot, access) in &draws.buffers {
++        for &(table, slot, access, _) in &draws.buffers {
+             if let Some(buffer) = tables[table].buffer(slot) {
+                 if buffer.managed_overs().is_some() {
+                     building.managed_reach(buffer, &mut backs);
+@@ -8258,7 +8311,7 @@ impl RenderCommandEncoder {
+             .filter(|_| draws.patches && !commands)
+             .map(|(buffer, _)| &**buffer);
+         let all = || {
+-            let bound = (draws.buffers.iter()).map(move |&(table, slot, access)| {
++            let bound = (draws.buffers.iter()).map(move |&(table, slot, access, _)| {
+                 (
+                     tables[table].buffer(slot).and_then(|b| b.placement()),
+                     access,
+@@ -8925,10 +8978,16 @@ impl RenderCommandEncoder {
+         }
+         let met = |place: Option<&Arc<Placement>>| place.is_some_and(|place| place.linked());
+         let placed = |draws: &Draws| {
++            let vertex_buf = |&&(at, _, access, _): &&(
++                usize,
++                u32,
++                Access,
++                metal2vulkan::pipeline::Window,
++            )| at != FRAGMENT && access.reads();
+             let vertex =
+                 |&&(at, _, access): &&(usize, u32, Access)| at != FRAGMENT && access.reads();
+-            let slots = (draws.buffers.iter().filter(vertex))
+-                .filter_map(|&(at, slot, _)| self.tables[at].buffer(slot));
++            let slots = (draws.buffers.iter().filter(vertex_buf))
++                .filter_map(|&(at, slot, _, _)| self.tables[at].buffer(slot));
+             let inputs = (draws.bindings.iter())
+                 .filter_map(|binding| self.tables[VERTEX].buffer(binding.index));
+             let factors = self.factors.as_ref().map(|(buffer, _)| &**buffer);
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 0b7f22f35d0d306f646509b846a0b11039e0d845..3d51e2ef1bff14e8d38c0acf873fd7cabaf6201e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -310,6 +310,9 @@ fn an_executions_tokens_are_a_token_per_slot_word() {
+         binding: 0,
+         index: 0,
+         stride: BindingStride::Static(4),
++        input_rate: ash::vk::VertexInputRate::VERTEX,
++        divisor: 1,
++        attr_end: 4,
+     });
+     assert_eq!(
+         tokens(&bound, bind(layout), CommandDraw::Indexed).err(),
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_offsets.rs b/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
+index 2cd1edf0e8a047e6de52820ecb54dc8e15d6f0e8..e1d3b40dcbc5a6bc8a2fca146b7a8aa177a244b3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_offsets.rs
+@@ -21,8 +21,14 @@ fn indexes_offset_uses_by_stage_and_slot() {
+             binding,
+             index,
+             stride: BindingStride::Static(16),
++            input_rate: ash::vk::VertexInputRate::VERTEX,
++            divisor: 1,
++            attr_end: 16,
+         }),
+-        &[(FRAGMENT, 3, Access::Read), (VERTEX, 4, Access::Write)],
++        &[
++            (FRAGMENT, 3, Access::Read, metal2vulkan::pipeline::Window::Whole),
++            (VERTEX, 4, Access::Write, metal2vulkan::pipeline::Window::Whole),
++        ],
+     );
+     assert!(matches!(layout.uses(VERTEX, 4), [OffsetUse::Vertex(0)]));
+     let vertex = layout.uses(VERTEX, 3);
