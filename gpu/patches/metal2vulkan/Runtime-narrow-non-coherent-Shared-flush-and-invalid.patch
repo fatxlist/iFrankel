@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:13:00 +0400
+Subject: [PATCH] Runtime: narrow non-coherent Shared flush and invalidate
+ spans for blits and buffer bindings
+
+---
+ crates/metal2vulkan-runtime/src/blit.rs       | 57 ++++++++++--
+ crates/metal2vulkan-runtime/src/coherence.rs  | 44 ++++++++-
+ crates/metal2vulkan-runtime/src/command.rs    | 61 +++++++++++--
+ crates/metal2vulkan-runtime/src/encoder.rs    | 21 +++--
+ .../src/render_encoder.rs                     | 91 +++++++++++++++----
+ 5 files changed, 227 insertions(+), 47 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index aefebda8aa47378a3a66f59f3c05d16de904b0b7..498daccfdeb0eafa00ae3a1c56fe3bcd3bc1f148 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -920,9 +920,11 @@ impl BlitCommandEncoder {
+         // one past a signal.
+         building.open_segment()?;
+         if let Some(source) = source {
+-            building.keep(source);
++            let src_off = chunks.from.saturating_sub(source.device_range().1);
++            building.keep_span(source, src_off, chunks.size);
+         }
+-        building.keep(destination);
++        let dst_off = chunks.to.saturating_sub(destination.device_range().1);
++        building.keep_span(destination, dst_off, chunks.size);
+         // The textures over either device copy go back to it first; the destination's owe their
+         // copies in (`crate::over::ManagedOvers`).
+         let mut backs = Vec::new();
+@@ -954,7 +956,7 @@ impl BlitCommandEncoder {
+         if destination.is_shared() {
+             building.wrote_host();
+         }
+-        building.wrote_buffer(destination);
++        building.wrote_buffer_span(destination, dst_off, chunks.size);
+         let between = [between()];
+         let written = [written()];
+         let device = &core.device;
+@@ -1092,7 +1094,38 @@ impl BlitCommandEncoder {
+         into_image: bool,
+     ) -> Result<(), Error> {
+         let (core, building) = self.parts();
+-        let vk_buffer = buffer.device_range().0;
++        let (vk_buffer, buf_base) = buffer.device_range();
++        let (mut min_off, mut max_end) = (u64::MAX, 0u64);
++        for copy in copies {
++            let bw = u64::from(copy.unit.block[0]).max(1);
++            let bh = u64::from(copy.unit.block[1]).max(1);
++            let unit_bytes = u64::from(copy.unit.bytes);
++            for region in copy.slabs().flatten() {
++                let start = region.buffer_offset.saturating_sub(buf_base);
++                let row_blocks = u64::from(region.image_extent.width).div_ceil(bw);
++                let rows = u64::from(region.image_extent.height).div_ceil(bh);
++                let stride_bytes = if region.buffer_row_length != 0 {
++                    (u64::from(region.buffer_row_length).div_ceil(bw)).saturating_mul(unit_bytes)
++                } else {
++                    row_blocks.saturating_mul(unit_bytes)
++                };
++                let slice_bytes = if rows == 0 {
++                    0
++                } else {
++                    (rows - 1)
++                        .saturating_mul(stride_bytes)
++                        .saturating_add(row_blocks.saturating_mul(unit_bytes))
++                };
++                min_off = min_off.min(start);
++                max_end = max_end.max(start.saturating_add(slice_bytes));
++            }
++        }
++        let (span_off, span_len) = if min_off <= max_end {
++            let end = max_end.min(buffer.length());
++            (min_off, end.saturating_sub(min_off))
++        } else {
++            (0, buffer.length())
++        };
+         // One copy into the texture may write it whole; a synchronize's go into the buffer.
+         let reached = match copies {
+             [copy] if into_image => texture.copied_into(&copy.placed, copy.unit.aspect),
+@@ -1105,7 +1138,7 @@ impl BlitCommandEncoder {
+             building.cleared_managed(texture);
+         }
+         building.keep_texture(texture);
+-        building.keep(buffer);
++        building.keep_span(buffer, span_off, span_len);
+         // The device copy's textures' copies back go first; a copy into the buffer owes them
+         // their copies in, and one into the texture its copy back (`crate::over::ManagedOvers`).
+         let mut backs = Vec::new();
+@@ -1154,7 +1187,7 @@ impl BlitCommandEncoder {
+         }
+         match into_image {
+             true => building.wrote_texture(texture),
+-            false => building.wrote_buffer(buffer),
++            false => building.wrote_buffer_span(buffer, span_off, span_len),
+         }
+         let (layout, access) = match into_image {
+             true => (
+@@ -1261,12 +1294,14 @@ impl BlitCommandEncoder {
+             return Err(Error::Refused(Refusal::OtherDevice));
+         }
+         let (vk_buffer, base) = buffer.device_range();
+-        let (offset, end) = fill_range(base, buffer.length(), range)?;
++        let (offset, end) = fill_range(base, buffer.length(), range.clone())?;
++        let fill_len = end.saturating_sub(offset);
++        let fill_off = range.start;
+         let source = crate::fill::zeros_for(&self.core, offset, end)?;
+         // Keeping the buffer, marking its writes and recording its coherence range apply
+         // to the entire buffer. Recheck for textures made over it since the previous call.
+         if let Some(run) = &mut self.fills {
+-            let building = self.building.as_deref().expect("an open encoder");
++            let building = self.building.as_deref_mut().expect("an open encoder");
+             if run.id == buffer.id()
+                 && offset >= run.end
+                 && !building.copies_over()
+@@ -1283,6 +1318,8 @@ impl BlitCommandEncoder {
+                     run.source = source;
+                 }
+                 run.end = end;
++                building.read_buffer_span(buffer, fill_off, fill_len);
++                building.wrote_buffer_span(buffer, fill_off, fill_len);
+                 return Ok(());
+             }
+         }
+@@ -1290,7 +1327,7 @@ impl BlitCommandEncoder {
+         // The fill's segment marks what it does and takes the copies back owed to it, in a new
+         // one past a signal.
+         building.open_segment()?;
+-        building.keep(buffer);
++        building.keep_span(buffer, fill_off, fill_len);
+         let mut backs = Vec::new();
+         building.managed_reach(buffer, &mut backs);
+         building.managed_backs(backs)?;
+@@ -1307,7 +1344,7 @@ impl BlitCommandEncoder {
+         if buffer.is_shared() {
+             building.wrote_host();
+         }
+-        building.wrote_buffer(buffer);
++        building.wrote_buffer_span(buffer, fill_off, fill_len);
+         building.order(command, &[], Metric::BlitBarriers);
+         // Until the run of fills closes.
+         building.wrote_memory();
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 6f98fc4dcb19bd860bc67db1eaeb5a30207aa172..8d5d34f0e5120d1a843325096c3be201968e5070 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -229,6 +229,8 @@ impl Writes {
+ pub(crate) struct Recorded {
+     /// The device's `nonCoherentAtomSize`, which its ranges widen to.
+     pub(crate) atom: u64,
++    /// What its commands may read, as they name it (whole buffer where unknown, or narrowed span).
++    pub(crate) reads: Writes,
+     /// What its commands may write, as they name it.
+     pub(crate) writes: Writes,
+     /// The heaps' blocks it declares with `use_heap`, each once.
+@@ -240,6 +242,11 @@ pub(crate) struct Recorded {
+ }
+ 
+ impl Recorded {
++    /// A command may read `range`; nothing for `None`.
++    pub(crate) fn read(&mut self, range: Option<Range>) {
++        self.reads.add(range);
++    }
++
+     /// A command may write `range`; nothing for `None`.
+     pub(crate) fn wrote(&mut self, range: Option<Range>) {
+         self.writes.add(range);
+@@ -279,13 +286,10 @@ impl Ranges {
+         reads_unbound: bool,
+         writes_unbound: bool,
+     ) -> Option<Ranges> {
+-        use crate::buffer::BufferObject;
+         use crate::texture::TextureObject;
+         let atom = recorded.atom;
+         let mut written = recorded.writes.ranges.clone();
+-        let mut reached: Vec<Range> = (kept.buffers.iter())
+-            .filter_map(|buffer| buffer.shared_range(atom))
+-            .collect();
++        let mut reached = recorded.reads.ranges.clone();
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+@@ -347,6 +351,7 @@ impl Coherence {
+     pub(crate) fn recording(&self) -> Box<Recorded> {
+         Box::new(Recorded {
+             atom: self.atom,
++            reads: Writes::default(),
+             writes: Writes::default(),
+             heaps: Vec::new(),
+             reach: None,
+@@ -546,6 +551,30 @@ fn trace_settle(
+     );
+ }
+ 
++#[cfg(test)]
++mod narrow_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    #[test]
++    fn recorded_reads_and_writes_keep_narrow_atom_aligned_spans() {
++        let mut recorded = Recorded {
++            atom: 64,
++            reads: Writes::default(),
++            writes: Writes::default(),
++            heaps: Vec::new(),
++            reach: None,
++        };
++        let r = Range::widened(vk::DeviceMemory::from_raw(7), 4096, 100, 16 << 20, 64);
++        recorded.read(r);
++        recorded.wrote(r);
++        assert_eq!(recorded.reads.ranges.len(), 1);
++        assert_eq!(recorded.reads.ranges[0].start, 4096);
++        assert_eq!(recorded.reads.ranges[0].end, 4224);
++        assert_eq!(recorded.writes.ranges, recorded.reads.ranges);
++    }
++}
++
+ #[cfg(all(test, feature = "coherence-trace"))]
+ mod trace_tests {
+     use super::*;
+@@ -567,6 +596,13 @@ mod trace_tests {
+         assert_eq!(trace_counts(&ranges), [5, 7, 5, 384, 2, 256]);
+         merge(&mut ranges);
+         assert_eq!(trace_counts(&ranges), [5, 7, 5, 384, 2, 256]);
++        let mut reads = Writes::default();
++        reads.add(Some(range(1, 0, 4096)));
++        let mut writes = Writes::default();
++        writes.add(Some(range(1, 0, 4096)));
++        let mut ranges = reads.ranges;
++        merge(&mut ranges);
++        assert_eq!(ranges, [range(1, 0, 4096)]);
+         assert_eq!(trace_counts(&[range(3, 999, 1)]), [1, 1, 1, 40, 1, 40]);
+         assert_eq!(trace_counts(&[]), [0; 6]);
+         assert!(Range::widened(vk::DeviceMemory::null(), 0, 0, 64, 64).is_none());
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b48f73eec5c33f9eeefa7bb3f545357783046c9c..e93401dd33385cfe22f3d06c6d7448843757f82f 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -3262,18 +3262,31 @@ impl Building {
+         self.gpu.ring.write_constant(self.device.core(), bytes)
+     }
+ 
+-    /// Keeps `buffer`, with its block and its device copy where it has one, until the command
+-    /// buffer retires. A block another API shares is handed over by the current segment's
+-    /// submission part too ([`Segment::handed`]). A call of its own: a draw makes it once for its
+-    /// index buffer, and inlined there it costs each later draw a few instructions.
++    /// Keeps `buffer` with its block and its device copy where it has one, until the command
++    /// buffer retires, conservatively marking the whole buffer as read for Shared coherence.
+     #[inline(never)]
+     pub(crate) fn keep(&mut self, buffer: &Buffer) {
+         self.keep_object(BufferObject::object(buffer));
+     }
+ 
++    /// Keeps `buffer` for its lifetime and records only `[offset, offset + len)` as read for
++    /// non-coherent Shared coherence.
++    #[inline(never)]
++    pub(crate) fn keep_span(&mut self, buffer: &Buffer, offset: u64, len: u64) {
++        self.keep_object_only(BufferObject::object(buffer));
++        self.read_buffer_span(buffer, offset, len);
++    }
++
+     /// [`keep`](Self::keep) of a buffer itself, which another recording keeps.
+     #[inline(always)]
+     pub(crate) fn keep_object(&mut self, buffer: &Arc<BufferInner>) {
++        self.keep_object_only(buffer);
++        self.read_buffer_whole(buffer);
++    }
++
++    /// Holds `buffer` until the command buffer retires without adding a coherence read range.
++    #[inline(always)]
++    pub(crate) fn keep_object_only(&mut self, buffer: &Arc<BufferInner>) {
+         if self.gpu.kept.buffers.hold_object(buffer) {
+             self.name_managed(buffer);
+         }
+@@ -3282,14 +3295,31 @@ impl Building {
+         unsafe { self.hand_block(buffer.held().0) };
+     }
+ 
+-    /// Keeps `buffer`, a draw's index buffer, as [`keep`](Self::keep) does: once for the draws of a
+-    /// segment that read the same one after another.
+-    pub(crate) fn keep_index(&mut self, buffer: &Buffer) {
++    /// Keeps `buffer` as an index buffer and records only `[offset, offset + len)` as read for
++    /// non-coherent Shared coherence.
++    pub(crate) fn keep_index_span(&mut self, buffer: &Buffer, offset: u64, len: u64) {
+         let kept = (<Buffer as Handle>::address(buffer), self.gpu.segments.len());
+         if self.index_kept != Some(kept) {
+-            self.keep(buffer);
++            self.keep_object_only(BufferObject::object(buffer));
+             self.index_kept = Some(kept);
+         }
++        self.read_buffer_span(buffer, offset, len);
++    }
++
++    /// Marks the whole `buffer` as read for non-coherent Shared coherence.
++    #[inline(always)]
++    pub(crate) fn read_buffer_whole(&mut self, buffer: &impl BufferObject) {
++        if let Some(held) = self.coherence() {
++            held.read(buffer.shared_range(held.atom));
++        }
++    }
++
++    /// Marks `[offset, offset + len)` of `buffer` as read for non-coherent Shared coherence.
++    #[inline(always)]
++    pub(crate) fn read_buffer_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
++        if let Some(held) = self.coherence() {
++            held.read(buffer.shared_span(offset, len, held.atom));
++        }
+     }
+ 
+     /// Lists `buffer`, kept now for the first time by itself or through a texture over it, among
+@@ -3476,6 +3506,21 @@ impl Building {
+         }
+     }
+ 
++    /// Same as [`wrote_buffer`](Self::wrote_buffer), narrowing non-coherent Shared coherence to
++    /// `[offset, offset + len)`.
++    pub(crate) fn wrote_buffer_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
++        if let Some(copy) = buffer.held().1 {
++            copy.note_written();
++        }
++        let Some(id) = buffer.shared_block() else {
++            return;
++        };
++        self.gpu.kept.wrote_blocks.insert(id.0);
++        if let Some(held) = self.coherence() {
++            held.wrote(buffer.shared_span(offset, len, held.atom));
++        }
++    }
++
+     /// A command recorded may write `texture`: where it lies over a Managed buffer, the buffer's
+     /// device copy notes it, as in [`wrote_buffer`](Self::wrote_buffer); where it lies over a
+     /// Shared buffer or in a Shared heap's block, that block ([`CommandBuffer::wrote_block`]), and its range where the device's
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 015fb13937b26a367fdcd06572db93668f3a1e70..65b297c79f9402dff6ac614b6601b2a28ed188bb 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -761,6 +761,7 @@ impl ComputeCommandEncoder {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
++                building.read_buffer_span(buffer, offset, buffer.length().saturating_sub(offset));
+                 Slot::Buffer {
+                     // SAFETY: the encoder's slot holds the borrow, and it ends before its command
+                     // buffer commits.
+@@ -1020,11 +1021,11 @@ impl ComputeCommandEncoder {
+     /// ([`set_buffer_offset_with_attribute_stride`](Self::set_buffer_offset_with_attribute_stride)).
+     fn offset_buffer(&mut self, offset: u64, stride: u32, index: u32) -> Result<(), Error> {
+         let slot = self.slot(index)?;
+-        match &mut self.slots[slot] {
++        let read_span = match &mut self.slots[slot] {
+             Slot::Buffer {
++                buffer,
+                 offset: bound,
+                 stride: kept,
+-                ..
+             } => {
+                 // The slot's stride is a word of the push window alone; its offset is its
+                 // alignment too.
+@@ -1037,10 +1038,15 @@ impl ComputeCommandEncoder {
+                 if moved {
+                     self.facts.move_slot(slot);
+                 }
+-                Ok(())
++                let len = buffer.length().saturating_sub(offset);
++                Some((buffer.clone(), offset, len))
+             }
+-            _ => Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
++            _ => return Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
++        };
++        if let Some((buffer, off, len)) = read_span {
++            self.building().read_buffer_span(&*buffer, off, len);
+         }
++        Ok(())
+     }
+ 
+     /// `setBytes:length:atIndex:`: the bytes are copied into the parameter ring now, as Metal
+@@ -1918,8 +1924,11 @@ impl ComputeCommandEncoder {
+             if self.facts.host || self.facts.managed {
+                 for &(slot, access) in &interface.buffers {
+                     if access.writes() {
+-                        if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
+-                            building.wrote_buffer(&**buffer);
++                        if let Some(Slot::Buffer { buffer, offset, .. }) =
++                            self.slots.get(slot as usize)
++                        {
++                            let len = buffer.length().saturating_sub(*offset);
++                            building.wrote_buffer_span(&**buffer, *offset, len);
+                         }
+                     }
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 192c763d743d181463fd46b7f3c83c41eb75175d..47e91376ff0894db457073eeba17a2ab3d2c74fe 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -873,11 +873,18 @@ impl Tables {
+                     buffer,
+                     offset,
+                     stride,
+-                } => Bound::Buffer {
+-                    // SAFETY: the caller's.
+-                    buffer: unsafe { building.lend_buffer_object(buffer) },
+-                    offset: *offset,
+-                    stride: *stride,
++                } => {
++                    building.read_buffer_span(
++                        &**buffer,
++                        *offset,
++                        buffer.length().saturating_sub(*offset),
++                    );
++                    Bound::Buffer {
++                        // SAFETY: the caller's.
++                        buffer: unsafe { building.lend_buffer_object(buffer) },
++                        offset: *offset,
++                        stride: *stride,
++                    }
+                 },
+                 &Bound::Bytes(placed, length, stride) => {
+                     bytes = true;
+@@ -979,6 +986,13 @@ impl Tables {
+         }
+     }
+ 
++    fn buffer_and_offset(&self, slot: u32) -> Option<(&Arc<BufferInner>, u64)> {
++        match self.buffers.get(slot as usize) {
++            Some(Bound::Buffer { buffer, offset, .. }) => Some((buffer, *offset)),
++            _ => None,
++        }
++    }
++
+     /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
+     fn stride(&self, slot: u32) -> u64 {
+         match self.buffers.get(slot as usize) {
+@@ -1921,12 +1935,18 @@ fn begin(
+             (descriptor.visibility_result_buffer.as_ref())
+                 // SAFETY: the encoder holds the borrow, and it ends before its command buffer
+                 // commits.
+-                .map(|buffer| unsafe { building.lend_buffer(buffer) })
++                .map(|buffer| {
++                    building.read_buffer_whole(buffer);
++                    unsafe { building.lend_buffer(buffer) }
++                })
+         }
+         Source::Continued(from) => {
+             *pass = from.pass.continued();
+             // SAFETY: as above.
+-            (from.visibility.as_ref()).map(|buffer| unsafe { building.lend_buffer_object(buffer) })
++            (from.visibility.as_ref()).map(|buffer| {
++                building.read_buffer_whole(&**buffer);
++                unsafe { building.lend_buffer_object(buffer) }
++            })
+         }
+     };
+     // Make the pipelines and parameter blocks before recording commands. A pass may mix 4:4:4 and
+@@ -2902,6 +2922,8 @@ impl RenderCommandEncoder {
+         let slot = slot(index)?;
+         let bound = match buffer {
+             Some(buffer) => {
++                let mut same = false;
++                let mut stride_changed = false;
+                 if let Bound::Buffer {
+                     buffer: held,
+                     offset: at,
+@@ -2909,19 +2931,31 @@ impl RenderCommandEncoder {
+                 } = &mut self.tables[table].buffers[slot]
+                 {
+                     if held.address() == buffer.address() {
++                        same = true;
+                         update_offset(at, offset, &mut self.dirty_offsets[table], slot);
+                         // Another stride changes what a draw binds and pushes for the slot.
+                         if *kept != stride {
+                             *kept = stride;
+-                            self.changed();
++                            stride_changed = true;
+                         }
+-                        return Ok(());
+                     }
+                 }
++                if same {
++                    if stride_changed {
++                        self.changed();
++                    }
++                    self.building().read_buffer_span(
++                        buffer,
++                        offset,
++                        buffer.length().saturating_sub(offset),
++                    );
++                    return Ok(());
++                }
+                 let building = self.building();
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
++                building.read_buffer_span(buffer, offset, buffer.length().saturating_sub(offset));
+                 Bound::Buffer {
+                     // SAFETY: the encoder's table holds the borrow, and it ends before its command
+                     // buffer commits.
+@@ -3041,22 +3075,28 @@ impl RenderCommandEncoder {
+         index: u32,
+     ) -> Result<(), Error> {
+         let slot = slot(index)?;
+-        match &mut self.tables[table].buffers[slot] {
++        let (buffer, stride_changed) = match &mut self.tables[table].buffers[slot] {
+             Bound::Buffer {
++                buffer,
+                 offset: bound,
+                 stride: kept,
+-                ..
+             } => {
+                 update_offset(bound, offset, &mut self.dirty_offsets[table], slot);
+                 // Another stride changes what a draw binds and pushes for the slot.
+-                if *kept != stride {
++                let changed = *kept != stride;
++                if changed {
+                     *kept = stride;
+-                    self.changed();
+                 }
+-                Ok(())
++                (buffer.clone(), changed)
+             }
+-            _ => Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
++            _ => return Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
++        };
++        if stride_changed {
++            self.changed();
+         }
++        let len = buffer.length().saturating_sub(offset);
++        self.building().read_buffer_span(&*buffer, offset, len);
++        Ok(())
+     }
+ 
+     /// `setVertexBytes:length:atIndex:`: the bytes are copied into the parameter ring now, as
+@@ -5588,6 +5628,7 @@ impl RenderCommandEncoder {
+                 }
+                 // SAFETY: the encoder holds the borrow, and it ends before its command buffer
+                 // commits.
++                building.read_buffer_whole(buffer);
+                 Some((unsafe { building.lend_buffer(buffer) }, offset))
+             }
+             None => None,
+@@ -6231,8 +6272,9 @@ impl RenderCommandEncoder {
+             if self.facts.host || self.facts.managed {
+                 for &(table, slot, access) in &draws.buffers {
+                     if access.writes() {
+-                        if let Some(buffer) = self.tables[table].buffer(slot) {
+-                            building.wrote_buffer(buffer);
++                        if let Some((buffer, offset)) = self.tables[table].buffer_and_offset(slot) {
++                            let len = buffer.length().saturating_sub(offset);
++                            building.wrote_buffer_span(buffer, offset, len);
+                         }
+                     }
+                 }
+@@ -6672,8 +6714,19 @@ impl RenderCommandEncoder {
+         // The command buffer keeps the index buffer, the arguments' buffer and a patch draw's
+         // index buffers until it retires, as it keeps a buffer bound to a slot: the GPU reads them
+         // as the draw runs.
+-        if let Some(buffer) = index_buffer {
+-            building.keep_index(buffer);
++        if let Some((buffer, _, place, ty)) = index {
++            let off = place.saturating_sub(buffer.device_range().1);
++            let len = match call {
++                Call::Indexed { index_count, .. } => {
++                    let elem = match ty {
++                        vk::IndexType::UINT16 => 2u64,
++                        _ => 4u64,
++                    };
++                    u64::from(index_count).saturating_mul(elem)
++                }
++                _ => buffer.length().saturating_sub(off),
++            };
++            building.keep_index_span(buffer, off, len);
+         }
+         let [patch_indices, control_points] = patch_buffers;
+         for buffer in [arguments, patch_indices, control_points]

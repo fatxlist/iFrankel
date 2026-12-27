@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:13:11 +0400
+Subject: [PATCH] rt_platform: expose per-point Shared flush byte breakdown
+ counters
+
+---
+ .../src/rt_platform/device.rs                 | 22 ++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..e425ff6ef168ad84fa4def2ace7f8aee44d8d88b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1097,6 +1097,18 @@ pub const SHARED_FLUSHES_CODE: &str = "rt-shared-flushes";
+ /// `nonCoherentAtomSize` (`Metrics::shared_flushed_bytes`).
+ pub const SHARED_FLUSHED_BYTES_CODE: &str = "rt-shared-flushed-bytes";
+ 
++/// Bytes flushed before submission (`Point::Reach`).
++pub const SHARED_REACH_FLUSHED_BYTES_CODE: &str = "rt-shared-reach-flushed-bytes";
++
++/// Bytes flushed on command-buffer retirement (`Point::Retirement`).
++pub const SHARED_RETIRE_FLUSHED_BYTES_CODE: &str = "rt-shared-retire-flushed-bytes";
++
++/// Bytes flushed before a GPU-signalled shared event is seen (`Point::EventSeen`).
++pub const SHARED_EVENT_FLUSHED_BYTES_CODE: &str = "rt-shared-event-flushed-bytes";
++
++/// Bytes flushed for staging spans (`Point::Staging`).
++pub const SHARED_STAGING_FLUSHED_BYTES_CODE: &str = "rt-shared-staging-flushed-bytes";
++
+ /// The code of rt's `vkInvalidateMappedMemoryRanges` calls over Shared memory
+ /// (`Metrics::shared_invalidates`), an amount on the counts line ([`fold_metrics`]).
+ pub const SHARED_INVALIDATES_CODE: &str = "rt-shared-invalidates";
+@@ -1610,7 +1622,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
+ /// settled them, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 146;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 150;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2298,6 +2310,10 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (OVER_COPIES_UNKEPT_KIND_CODE, m.over_copies_unkept_kind),
+         (SHARED_FLUSHES_CODE, m.shared_flushes),
+         (SHARED_FLUSHED_BYTES_CODE, m.shared_flushed_bytes),
++        (SHARED_REACH_FLUSHED_BYTES_CODE, m.shared_reach_flushed_bytes),
++        (SHARED_RETIRE_FLUSHED_BYTES_CODE, m.shared_retire_flushed_bytes),
++        (SHARED_EVENT_FLUSHED_BYTES_CODE, m.shared_event_flushed_bytes),
++        (SHARED_STAGING_FLUSHED_BYTES_CODE, m.shared_staging_flushed_bytes),
+         (SHARED_INVALIDATES_CODE, m.shared_invalidates),
+         (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
+         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
+@@ -4991,6 +5007,10 @@ mod tests {
+             "rt-over-copies-unkept-kind-allocations",
+             SHARED_FLUSHES_CODE,
+             SHARED_FLUSHED_BYTES_CODE,
++            SHARED_REACH_FLUSHED_BYTES_CODE,
++            SHARED_RETIRE_FLUSHED_BYTES_CODE,
++            SHARED_EVENT_FLUSHED_BYTES_CODE,
++            SHARED_STAGING_FLUSHED_BYTES_CODE,
+             SHARED_INVALIDATES_CODE,
+             SHARED_INVALIDATED_BYTES_CODE,
+             SHARED_COHERENCE_FAILURES_CODE,
