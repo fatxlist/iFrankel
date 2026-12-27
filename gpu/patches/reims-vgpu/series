@@ -64,3 +64,4 @@ os-linux-record-external-dma-bufs-in-files-table-for.patch
 E3-F3-pass-tail_unobserved-for-single-plane-shapes-a.patch
 Revert-E3-tail_unobserved-plumbing-while-keeping-F3-.patch
 Vulkan-expose-rt-texture-block-bytes-most-and-cap-An.patch
+rt_platform-cap-Android-working-set-at-1-GiB-and-fol.patch

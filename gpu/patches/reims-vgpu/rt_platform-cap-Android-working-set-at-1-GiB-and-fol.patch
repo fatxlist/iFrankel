@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:58:21 +0400
+Subject: [PATCH] rt_platform: cap Android working set at 1 GiB and fold
+ interrupt cause counters
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/answers.rs                | 13 +++----
+ .../src/rt_platform/device.rs                 | 34 ++++++++++++++++++-
+ 2 files changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+index bc28cde83a48aaf14450e2bd642ca86aa2643e65..db6a5630078dfe05d29482b7c93b8098d61d8fd6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+@@ -461,11 +461,12 @@ pub fn identity(
+ }
+ 
+ /// Caps the reported working-set size on Android UMA devices (where `device_local` is nearly all
+-/// of host RAM) to 2 GiB so iOS trims texture caches before host `MemAvailable` hits jetsam.
++/// of host RAM) to 1 GiB (so `lane_max_buffer_length` yields 768 MiB) so iOS trims texture caches
++/// before surging past 2 GiB and hitting host `MemAvailable` jetsam.
+ fn working_set_bytes(device_local: u64) -> u64 {
+     #[cfg(target_os = "android")]
+     {
+-        device_local.min(2 << 30)
++        device_local.min(1 << 30)
+     }
+     #[cfg(not(target_os = "android"))]
+     {
+@@ -929,16 +930,16 @@ pub(crate) mod tests {
+     }
+ 
+     #[test]
+-    fn android_working_set_is_capped_at_2_gib() {
++    fn android_working_set_is_capped_at_1_gib() {
+         #[cfg(target_os = "android")]
+         {
+-            assert_eq!(working_set_bytes(8 << 30), 2 << 30);
+-            assert_eq!(working_set_bytes(1 << 30), 1 << 30);
++            assert_eq!(working_set_bytes(8 << 30), 1 << 30);
++            assert_eq!(working_set_bytes(512 << 20), 512 << 20);
+         }
+         #[cfg(not(target_os = "android"))]
+         {
+             assert_eq!(working_set_bytes(8 << 30), 8 << 30);
+-            assert_eq!(working_set_bytes(1 << 30), 1 << 30);
++            assert_eq!(working_set_bytes(512 << 20), 512 << 20);
+         }
+     }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 07156fa838d826f9334ecf6524d63393c904883b..4c8b05cab14c2f436c42c7ec29068c890a9e5c80 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1356,6 +1356,16 @@ pub const HOME_MOVES_CODE: &str = "rt-home-moves";
+ /// (`Metrics::attachment_loop_reads`), an amount on the counts line ([`fold_metrics`]).
+ pub const ATTACHMENT_LOOP_READS_CODE: &str = "rt-attachment-loop-reads";
+ 
++/// Interrupt-cause counters folded from `rt::Metrics` (`interrupt_feedback_move_*`,
++/// `interrupt_feedback_ordered_beyond`, `interrupt_pixel_ordered`).
++pub const INTERRUPT_FEEDBACK_MOVE_BEYOND_CODE: &str = "rt-interrupt-feedback-move-beyond";
++pub const INTERRUPT_FEEDBACK_MOVE_OWN_PIXEL_OWED_CODE: &str =
++    "rt-interrupt-feedback-move-own-pixel-owed";
++pub const INTERRUPT_FEEDBACK_MOVE_OWN_PIXEL_CLEAN_CODE: &str =
++    "rt-interrupt-feedback-move-own-pixel-clean";
++pub const INTERRUPT_FEEDBACK_ORDERED_BEYOND_CODE: &str = "rt-interrupt-feedback-ordered-beyond";
++pub const INTERRUPT_PIXEL_ORDERED_CODE: &str = "rt-interrupt-pixel-ordered";
++
+ /// The code of the draws that read a colour attachment of their own pass in place on a device
+ /// without the attachment feedback loop, through the input attachment the pass renders it as, with
+ /// nothing copied (`Metrics::attachment_in_place_reads`), an amount on the counts line
+@@ -1636,7 +1646,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
+ /// settled them, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 157;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 162;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2278,6 +2288,23 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (LEVEL_FIELD_COMMANDS_CODE, m.level_field_commands),
+         (HEAP_MOVES_CODE, m.heap_moves),
+         (ATTACHMENT_LOOP_READS_CODE, m.attachment_loop_reads),
++        (
++            INTERRUPT_FEEDBACK_MOVE_BEYOND_CODE,
++            m.interrupt_feedback_move_beyond,
++        ),
++        (
++            INTERRUPT_FEEDBACK_MOVE_OWN_PIXEL_OWED_CODE,
++            m.interrupt_feedback_move_own_pixel_owed,
++        ),
++        (
++            INTERRUPT_FEEDBACK_MOVE_OWN_PIXEL_CLEAN_CODE,
++            m.interrupt_feedback_move_own_pixel_clean,
++        ),
++        (
++            INTERRUPT_FEEDBACK_ORDERED_BEYOND_CODE,
++            m.interrupt_feedback_ordered_beyond,
++        ),
++        (INTERRUPT_PIXEL_ORDERED_CODE, m.interrupt_pixel_ordered),
+         (ATTACHMENT_IN_PLACE_READS_CODE, m.attachment_in_place_reads),
+         (IN_PASS_BARRIERS_CODE, m.in_pass_barriers),
+         (
+@@ -5017,6 +5044,11 @@ mod tests {
+             LEVEL_FIELD_COMMANDS_CODE,
+             HEAP_MOVES_CODE,
+             ATTACHMENT_LOOP_READS_CODE,
++            INTERRUPT_FEEDBACK_MOVE_BEYOND_CODE,
++            INTERRUPT_FEEDBACK_MOVE_OWN_PIXEL_OWED_CODE,
++            INTERRUPT_FEEDBACK_MOVE_OWN_PIXEL_CLEAN_CODE,
++            INTERRUPT_FEEDBACK_ORDERED_BEYOND_CODE,
++            INTERRUPT_PIXEL_ORDERED_CODE,
+             ATTACHMENT_IN_PLACE_READS_CODE,
+             IN_PASS_BARRIERS_CODE,
+             UNREAD_TEXTURE_DECLARATIONS_CODE,
