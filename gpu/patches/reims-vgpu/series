@@ -56,3 +56,4 @@ guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 Allow-registering-external-dma-bufs-and-track-non-co.patch
 rt_platform-expose-per-point-Shared-flush-byte-break.patch
 Vulkan-forward-the-GL-provoking-vertex-mode.patch
+Android-present-directly-via-AHardwareBuffer-and-SYN.patch

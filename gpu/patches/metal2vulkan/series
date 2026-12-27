@@ -108,3 +108,4 @@ Runtime-lower-idle-long-bound-to-112-MiB-and-shed-id.patch
 Runtime-restore-160-MiB-idle-long-bound-and-guard-RA.patch
 Runtime-narrow-Shared-buffer-coherence-spans-via-sha.patch
 Runtime-use-a-second-Vulkan-queue-for-presenting-on-.patch
+Runtime-support-external-memory-drawables-in-GENERAL.patch
