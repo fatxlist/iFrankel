@@ -16,8 +16,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Host JVM tests for {@link SileoDownload}. */
-final class SileoDownloadTest {
+/** Host JVM tests for {@link PackageDownload}. */
+final class PackageDownloadTest {
     private static String sha256(byte[] data) throws Exception {
         MessageDigest d = MessageDigest.getInstance("SHA-256");
         StringBuilder hex = new StringBuilder(64);
@@ -44,27 +44,27 @@ final class SileoDownloadTest {
     }
 
     public static void main(String[] args) throws Exception {
-        byte[] payload = "sileo-payload".getBytes(StandardCharsets.UTF_8);
+        byte[] payload = "package-payload".getBytes(StandardCharsets.UTF_8);
         String digest = sha256(payload);
         String validLine = "pkg.deb\t" + payload.length + "\t" + digest + "\thttps://example.com/pkg.deb\n";
 
-        List<SileoDownload.Item> parsed = SileoDownload.parse(validLine);
+        List<PackageDownload.Item> parsed = PackageDownload.parse(validLine);
         check(parsed.size() == 1 && "pkg.deb".equals(parsed.get(0).name), "valid listing parses");
-        expectIOError(() -> SileoDownload.parse(validLine + validLine), "duplicate name rejected");
-        expectIOError(() -> SileoDownload.parse("a\\b\t1\t" + digest + "\thttps://example.com/a"), "backslash rejected");
-        expectIOError(() -> SileoDownload.parse("a\rb\t1\t" + digest + "\thttps://example.com/a"), "CR rejected");
-        expectIOError(() -> SileoDownload.parse("a\0b\t1\t" + digest + "\thttps://example.com/a"), "NUL rejected");
-        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a\t"),
+        expectIOError(() -> PackageDownload.parse(validLine + validLine), "duplicate name rejected");
+        expectIOError(() -> PackageDownload.parse("a\\b\t1\t" + digest + "\thttps://example.com/a"), "backslash rejected");
+        expectIOError(() -> PackageDownload.parse("a\rb\t1\t" + digest + "\thttps://example.com/a"), "CR rejected");
+        expectIOError(() -> PackageDownload.parse("a\0b\t1\t" + digest + "\thttps://example.com/a"), "NUL rejected");
+        expectIOError(() -> PackageDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a\t"),
                 "trailing tab rejected");
-        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://"),
+        expectIOError(() -> PackageDownload.parse("pkg.deb\t1\t" + digest + "\thttps://"),
                 "empty https host rejected");
-        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://:443/a"),
+        expectIOError(() -> PackageDownload.parse("pkg.deb\t1\t" + digest + "\thttps://:443/a"),
                 "missing https host rejected");
-        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a\r\n"),
+        expectIOError(() -> PackageDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a\r\n"),
                 "trailing CR in URL rejected");
-        expectIOError(() -> SileoDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a b"),
+        expectIOError(() -> PackageDownload.parse("pkg.deb\t1\t" + digest + "\thttps://example.com/a b"),
                 "whitespace in URL rejected");
-        check(SileoDownload.parse(
+        check(PackageDownload.parse(
                 "bootstrap-iphoneos-arm64.tar.zst\t20772810\t" + digest
                 + "\thttps://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst\n"
                 + "org.coolstar.sileo_2.5.1_iphoneos-arm64.deb\t2909972\t" + digest
@@ -73,27 +73,27 @@ final class SileoDownloadTest {
                 "real fwprep URLs accepted");
 
         byte[] buf = new byte[64];
-        SileoDownload.Item item = parsed.get(0);
-        check(SileoDownload.matchesCached(new ByteArrayInputStream(payload), item, buf, new AtomicBoolean(false)),
+        PackageDownload.Item item = parsed.get(0);
+        check(PackageDownload.matchesCached(new ByteArrayInputStream(payload), item, buf, new AtomicBoolean(false)),
                 "matching cached stream accepted");
-        check(!SileoDownload.matchesCached(
+        check(!PackageDownload.matchesCached(
                 new ByteArrayInputStream("short".getBytes(StandardCharsets.UTF_8)),
                 item, buf, new AtomicBoolean(false)),
                 "truncated cached stream triggers re-fetch");
-        check(!SileoDownload.matchesCached(
+        check(!PackageDownload.matchesCached(
                 new ByteArrayInputStream("sileo-payload-extra".getBytes(StandardCharsets.UTF_8)),
                 item, buf, new AtomicBoolean(false)),
                 "grown cached stream triggers re-fetch");
-        expectIOError(() -> SileoDownload.matchesCached(
+        expectIOError(() -> PackageDownload.matchesCached(
                 new InputStream() {
                     @Override public int read() throws IOException { throw new IOException("disk error"); }
                 }, item, buf, new AtomicBoolean(false)),
                 "real I/O error still propagates");
-        expectIOError(() -> SileoDownload.matchesCached(
+        expectIOError(() -> PackageDownload.matchesCached(
                 new ByteArrayInputStream(payload), item, buf, new AtomicBoolean(true)),
                 "cancellation still propagates");
 
-        Path tmp = Files.createTempDirectory("sileo-dl-test-");
+        Path tmp = Files.createTempDirectory("package-dl-test-");
         try {
             // 1. Pre-existing symlink at .part must be replaced without modifying its target.
             Path dir = tmp.resolve("dl");
@@ -103,13 +103,13 @@ final class SileoDownloadTest {
             Path partLink = dir.resolve("pkg.deb.part");
             Files.createSymbolicLink(partLink, sentinel);
 
-            SileoDownload.fetch(parsed, dir.toFile(),
+            PackageDownload.fetch(parsed, dir.toFile(),
                     url -> new ByteArrayInputStream(payload),
                     (done, total) -> { },
                     new AtomicBoolean(false));
             check("keep".equals(new String(Files.readAllBytes(sentinel), StandardCharsets.UTF_8)),
                     "sentinel untouched when .part was a symlink");
-            check(SileoDownload.ready(dir.toFile()), "ready marker written");
+            check(PackageDownload.ready(dir.toFile()), "ready marker written");
             check(Arrays.equals(payload, Files.readAllBytes(dir.resolve("pkg.deb"))),
                     "downloaded content matches");
 
@@ -120,7 +120,7 @@ final class SileoDownloadTest {
             Files.write(realFile, payload);
             Files.createSymbolicLink(dir2.resolve("pkg.deb"), realFile);
             AtomicBoolean fetched = new AtomicBoolean(false);
-            SileoDownload.fetch(parsed, dir2.toFile(),
+            PackageDownload.fetch(parsed, dir2.toFile(),
                     url -> {
                         fetched.set(true);
                         return new ByteArrayInputStream(payload);
@@ -132,12 +132,12 @@ final class SileoDownloadTest {
                     "symlinked cached file replaced by regular file");
 
             // 3. Overflowing total download size must fail cleanly before fetching.
-            List<SileoDownload.Item> overflow = Arrays.asList(
-                    new SileoDownload.Item("a.deb", Long.MAX_VALUE, digest, "https://example.com/a"),
-                    new SileoDownload.Item("b.deb", 1, digest, "https://example.com/b"));
+            List<PackageDownload.Item> overflow = Arrays.asList(
+                    new PackageDownload.Item("a.deb", Long.MAX_VALUE, digest, "https://example.com/a"),
+                    new PackageDownload.Item("b.deb", 1, digest, "https://example.com/b"));
             AtomicBoolean overflowFetched = new AtomicBoolean(false);
             try {
-                SileoDownload.fetch(overflow, tmp.resolve("dl3").toFile(),
+                PackageDownload.fetch(overflow, tmp.resolve("dl3").toFile(),
                         url -> {
                             overflowFetched.set(true);
                             return new ByteArrayInputStream(payload);
@@ -156,23 +156,23 @@ final class SileoDownloadTest {
             Files.write(fakeFwprep.toPath(), ("#!/bin/sh\nprintf '" + validLine.replace("\n", "\\n") + "'\nexit 2\n")
                     .getBytes(StandardCharsets.UTF_8));
             check(fakeFwprep.setExecutable(true), "chmod fake-fwprep.sh");
-            expectIOError(() -> SileoDownload.items(fakeFwprep), "non-zero fwprep sileo list exit rejected");
+            expectIOError(() -> PackageDownload.items(fakeFwprep), "non-zero fwprep bootstrap list exit rejected");
 
             // 5. archive().close() must reap child process and report non-zero exit.
             File fakeTar = tmp.resolve("fake-tar.sh").toFile();
             Files.write(fakeTar.toPath(), "#!/bin/sh\necho hi\nexit 3\n".getBytes(StandardCharsets.UTF_8));
             check(fakeTar.setExecutable(true), "chmod fake-tar.sh");
-            SileoBootstrap.Archive archive = SileoDownload.archive(fakeTar, dir.toFile());
+            PackageBootstrap.Archive archive = PackageDownload.archive(fakeTar, dir.toFile());
             check(archive != null, "archive created");
             expectIOError(() -> {
                 try (InputStream in = archive.open()) {
                     byte[] b = new byte[16];
                     while (in.read(b) != -1) { }
                 }
-            }, "non-zero fwprep sileo tar exit reported");
+            }, "non-zero fwprep bootstrap tar exit reported");
         } finally {
             Files.walk(tmp).sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
         }
-        System.out.println("SileoDownloadTest: PASS");
+        System.out.println("PackageDownloadTest: PASS");
     }
 }
