@@ -292,6 +292,7 @@ std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 bool g_ram_polling = false;  // protected by g_ram_lock, negotiated with the RAM fd
+bool g_ram_dma_heap = false;  // protected by g_ram_lock, negotiated with the RAM fd
 dev_t g_ram_dev;
 ino_t g_ram_ino;
 
@@ -1521,6 +1522,8 @@ void reset_after_fork() {
     if (owns_low_ram_fd()) ::close(g_ram_fd);
     g_ram_fd = -1;
     g_ram_size = 0;
+    g_ram_polling = false;
+    g_ram_dma_heap = false;
   }
   new (&g_calls_lock) std::mutex();
   g_calls = {};
@@ -1811,6 +1814,8 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (g_ram_fd >= 0 && g_ram_fd < fileport::kPrivate && !owns_low_ram_fd()) {
     g_ram_fd = -1;
     g_ram_size = 0;
+    g_ram_polling = false;
+    g_ram_dma_heap = false;
   }
   if (g_ram_fd == -1) {
     g_ram_fd = -2;
@@ -1837,6 +1842,7 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
         }
         g_ram_size = rp.out[0];
         g_ram_polling = rp.scalars_out >= 2 && (rp.out[1] & gpulink::kSurfacePolling);
+        g_ram_dma_heap = rp.scalars_out >= 2 && (rp.out[1] & gpulink::kSurfaceDmaHeap);
         g_ram_fd = backing;
       } else if (file >= 0) {
         ::close(file);
@@ -1850,6 +1856,58 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   if (polling) *polling = g_ram_polling;
   return true;
 }
+
+bool surface_dma_heap() {
+  int fd = -1;
+  uint64_t size = 0;
+  if (!surface_ram(&fd, &size)) return false;
+  std::lock_guard<std::mutex> hold(g_ram_lock);
+  return g_ram_dma_heap;
+}
+
+int surface_dma_alloc(uint32_t id, uint64_t ram_offset, uint64_t length) {
+  if (g_host.empty() || !id || !length) return -1;
+  const int link = dial();
+  if (link < 0) return -1;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kSurfaceDmaAlloc;
+  rq.in[rq.scalars_in++] = id;
+  rq.in[rq.scalars_in++] = ram_offset;
+  rq.in[rq.scalars_in++] = length;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  int file = -1;
+  const bool ok = exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0;
+  ::close(link);
+  if (!ok) {
+    if (file >= 0) ::close(file);
+    return -1;
+  }
+  return file;
+}
+
+int surface_dma_fd(uint32_t id) {
+  if (g_host.empty() || !id) return -1;
+  const int link = dial();
+  if (link < 0) return -1;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kSurfaceDmaFd;
+  rq.in[rq.scalars_in++] = id;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  int file = -1;
+  const bool ok = exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0;
+  ::close(link);
+  if (!ok) {
+    if (file >= 0) ::close(file);
+    return -1;
+  }
+  return file;
+}
+
+bool surface_dma_free(uint32_t id) { return any_call(gpulink::kSurfaceDmaFree, {id}) == 0; }
 
 void surface_publish(uint32_t id) { any_call(gpulink::kSurfacePublish, {id}); }
 

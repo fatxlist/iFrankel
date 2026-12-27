@@ -441,6 +441,17 @@ class Host {
  public:
   ~Host() {
     if (dma_heap_fd_ >= 0) close(dma_heap_fd_);
+    {
+      std::lock_guard<std::mutex> shold(surface_lock_);
+      for (auto& [id, d] : surface_dmabufs_) {
+        (void)id;
+        if (ram_base_ && d.length)
+          rvg_unregister_dmabuf(static_cast<uint8_t*>(ram_base_) + d.ram_offset, d.length);
+        if (d.fd >= 0) close(d.fd);
+      }
+      surface_dmabufs_.clear();
+      surface_dmabuf_bytes_ = 0;
+    }
     std::lock_guard<std::mutex> hold(lock_);
     for (auto& [off, blk] : dmabuf_blocks_) {
       (void)off;
@@ -592,9 +603,10 @@ class Host {
     const char* dma_env = getenv("IDROID_DMA_HEAP");
     if (!dma_env || strcmp(dma_env, "0") != 0)
       dma_heap_fd_ = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-    say("dma-heap zero-copy: %s (cap %llu MiB)",
+    say("dma-heap zero-copy: %s (region cap %llu MiB, surface cap %llu MiB)",
         dma_heap_fd_ >= 0 ? "/dev/dma_heap/system" : "disabled (swappable memfd)",
-        (unsigned long long)(kMaxDmaHeapBytes >> 20));
+        (unsigned long long)(kMaxDmaHeapBytes >> 20),
+        (unsigned long long)(kMaxSurfaceDmaHeapBytes >> 20));
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
@@ -872,9 +884,35 @@ class Host {
           }
           rp.scalars_out = 2;
           rp.out[0] = ram_size_;
-          rp.out[1] = gpulink::kSurfacePolling;
+          rp.out[1] = gpulink::kSurfacePolling |
+                      (dma_heap_fd_ >= 0 && ram_fd_ >= 0 ? gpulink::kSurfaceDmaHeap : 0);
           pass_fd = ram_fd_;
           break;
+        case gpulink::kSurfaceDmaAlloc: {
+          if (rq.scalars_in != 3 || !rq.in[0] || rq.in[0] > UINT32_MAX) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          rp.result = surface_dma_alloc(static_cast<uint32_t>(rq.in[0]), rq.in[1], rq.in[2],
+                                        &pass_fd, &close_pass_fd);
+          break;
+        }
+        case gpulink::kSurfaceDmaFd: {
+          if (rq.scalars_in != 1 || !rq.in[0] || rq.in[0] > UINT32_MAX) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          rp.result = surface_dma_fd(static_cast<uint32_t>(rq.in[0]), &pass_fd, &close_pass_fd);
+          break;
+        }
+        case gpulink::kSurfaceDmaFree: {
+          if (rq.scalars_in != 1 || !rq.in[0] || rq.in[0] > UINT32_MAX) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          rp.result = surface_dma_free(static_cast<uint32_t>(rq.in[0]));
+          break;
+        }
         case gpulink::kSurfacePublish: {
           if (rq.scalars_in != 1 || !rq.in[0] || rq.in[0] > UINT32_MAX) {
             rp.result = kIOReturnBadArgument;
@@ -1131,9 +1169,10 @@ class Host {
     }
     {
       std::lock_guard<std::mutex> surfaces(surface_lock_);
-      say("surfaces: %zu blocks in place; %llu made (%llu deferred, %llu attached), %llu idle hits, %llu locks, %llu downloads, %llu unheld releases",
+      say("surfaces: %zu blocks in place; %llu made (%llu deferred, %llu attached, %llu dma-heap), %llu idle hits, %llu locks, %llu downloads, %llu unheld releases",
           surfaces_.size(), (unsigned long long)surface_serials_,
           (unsigned long long)surface_deferred_made_, (unsigned long long)surface_attached_,
+          (unsigned long long)surface_dma_made_,
           (unsigned long long)surface_idle_hits_,
           (unsigned long long)surface_locks_, (unsigned long long)surface_downloads_,
           (unsigned long long)surface_unheld_releases_);
@@ -3781,12 +3820,111 @@ class Host {
     }
   }
 
+  bool surface_dmabuf_overlaps_locked(uint64_t ram_offset, uint64_t length) const {
+    const uint64_t end = ram_offset + length;
+    for (const auto& [id, d] : surface_dmabufs_) {
+      (void)id;
+      const uint64_t dend = d.ram_offset + d.length;
+      if (ram_offset < dend && d.ram_offset < end) return true;
+    }
+    return false;
+  }
+
+  int32_t surface_dma_alloc(uint32_t id, uint64_t ram_offset, uint64_t length,
+                            int* pass_fd, bool* close_pass_fd) {
+    if (!surfaces_in_place_ || dma_heap_fd_ < 0 || !ram_base_ || ram_fd_ < 0 || !pass_fd ||
+        !close_pass_fd)
+      return kIOReturnUnsupported;
+    if (length < 65536 || length > (32ull << 20) || ram_offset % kPage || length % kPage ||
+        ram_offset > ram_size_ || length > ram_size_ - ram_offset)
+      return kIOReturnBadArgument;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      if (surface_dmabufs_.count(id) || surface_dmabuf_overlaps_locked(ram_offset, length))
+        return kIOReturnBusy;
+      if (surface_dmabuf_bytes_ + length > kMaxSurfaceDmaHeapBytes) return kIOReturnNoMemory;
+    }
+    struct DmaHeapAlloc {
+      uint64_t len;
+      uint32_t fd;
+      uint32_t fd_flags;
+      uint64_t heap_flags;
+    };
+    constexpr unsigned long kDmaHeapIoctlAlloc = _IOWR('H', 0x0, DmaHeapAlloc);
+    DmaHeapAlloc a = {length, 0, O_RDWR | O_CLOEXEC, 0};
+    if (ioctl(dma_heap_fd_, kDmaHeapIoctlAlloc, &a) != 0) return kIOReturnNoMemory;
+    const int dma_fd = static_cast<int>(a.fd);
+    const int dup_fd = fcntl(dma_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+      close(dma_fd);
+      return kIOReturnNoMemory;
+    }
+    std::lock_guard<std::mutex> hold(surface_lock_);
+    if (surface_dmabufs_.count(id) || surface_dmabuf_overlaps_locked(ram_offset, length) ||
+        surface_dmabuf_bytes_ + length > kMaxSurfaceDmaHeapBytes) {
+      close(dup_fd);
+      close(dma_fd);
+      return kIOReturnNoMemory;
+    }
+    void* target = static_cast<uint8_t*>(ram_base_) + ram_offset;
+    if (mmap(target, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dma_fd, 0) ==
+        MAP_FAILED) {
+      close(dup_fd);
+      close(dma_fd);
+      return kIOReturnNoMemory;
+    }
+    rvg_register_dmabuf(target, length, dma_fd);
+    surface_dmabufs_[id] = {dma_fd, ram_offset, length};
+    surface_dmabuf_bytes_ += length;
+    ++surface_dma_made_;
+    *pass_fd = dup_fd;
+    *close_pass_fd = true;
+    return kIOReturnSuccess;
+  }
+
+  int32_t surface_dma_fd(uint32_t id, int* pass_fd, bool* close_pass_fd) {
+    if (!pass_fd || !close_pass_fd) return kIOReturnBadArgument;
+    std::lock_guard<std::mutex> hold(surface_lock_);
+    auto it = surface_dmabufs_.find(id);
+    if (it == surface_dmabufs_.end()) return kIOReturnNotFound;
+    const int dup_fd = fcntl(it->second.fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return kIOReturnNoMemory;
+    *pass_fd = dup_fd;
+    *close_pass_fd = true;
+    return kIOReturnSuccess;
+  }
+
+  int32_t surface_dma_free(uint32_t id) {
+    int dma_fd = -1;
+    uint64_t ram_offset = 0, length = 0;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      auto it = surface_dmabufs_.find(id);
+      if (it == surface_dmabufs_.end()) return kIOReturnSuccess;
+      if (surfaces_.count(id)) return kIOReturnBusy;
+      dma_fd = it->second.fd;
+      ram_offset = it->second.ram_offset;
+      length = it->second.length;
+      surface_dmabuf_bytes_ = surface_dmabuf_bytes_ >= length ? surface_dmabuf_bytes_ - length : 0;
+      surface_dmabufs_.erase(it);
+    }
+    void* target = static_cast<uint8_t*>(ram_base_) + ram_offset;
+    rvg_unregister_dmabuf(target, length);
+    if (ram_fd_ >= 0) {
+      mmap(target, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, ram_fd_,
+           static_cast<off_t>(ram_offset));
+    }
+    close(dma_fd);
+    return kIOReturnSuccess;
+  }
+
   // True when [ram_offset, ram_offset + length) in surface RAM has never been written (no
   // CPU write lock/unlock yet and memfd holds a hole for the whole range). Call under surface_lock_.
   bool surface_pages_unwritten(uint64_t ram_offset, uint64_t length) const {
     if (!(taken_ & RGFX_FEATURE_SURFACE_DEFERRED) || ram_fd_ < 0 || !ram_base_ ||
         ram_offset < kPage || length == 0 || ram_offset > ram_size_ || length > ram_size_ - ram_offset)
       return false;
+    if (surface_dmabuf_overlaps_locked(ram_offset, length)) return false;
     const auto* st = static_cast<const uint8_t*>(ram_base_) + (ram_offset - kPage);
     const uint32_t seed = __atomic_load_n(reinterpret_cast<const uint32_t*>(st + kSurfaceStSeed), __ATOMIC_ACQUIRE);
     const uint32_t wlocks = __atomic_load_n(reinterpret_cast<const uint32_t*>(st + kSurfaceStWriteLocks), __ATOMIC_ACQUIRE);
@@ -5290,8 +5428,16 @@ class Host {
   std::atomic<bool> idle_evict_pending_{false};
   uint64_t surface_serials_ = 0;
   uint64_t surface_polls_ = 0, surface_checks_ = 0, surface_deferred_ = 0;
+  static constexpr uint64_t kMaxSurfaceDmaHeapBytes = 128ull << 20;
+  struct SurfaceDmaBuf {
+    int fd = -1;
+    uint64_t ram_offset = 0;
+    uint64_t length = 0;
+  };
+  std::unordered_map<uint32_t, SurfaceDmaBuf> surface_dmabufs_;  // under surface_lock_
+  uint64_t surface_dmabuf_bytes_ = 0;  // under surface_lock_
   uint64_t surface_locks_ = 0, surface_downloads_ = 0, surface_unheld_releases_ = 0, surface_idle_hits_ = 0;
-  uint64_t surface_deferred_made_ = 0, surface_attached_ = 0;
+  uint64_t surface_deferred_made_ = 0, surface_attached_ = 0, surface_dma_made_ = 0;
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go

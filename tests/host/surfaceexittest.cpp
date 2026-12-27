@@ -60,6 +60,10 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_bytes;
   return true;
 }
+bool surface_dma_heap() { return false; }
+int surface_dma_alloc(uint32_t, uint64_t, uint64_t) { return -1; }
+int surface_dma_fd(uint32_t) { return -1; }
+bool surface_dma_free(uint32_t) { return true; }
 bool surface_gone(uint32_t) { return true; }
 bool surface_client_gone(uint64_t) { return true; }
 uint32_t released_surfaces(std::span<const uint32_t> ids) {

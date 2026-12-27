@@ -78,6 +78,7 @@ struct Surface {
   Registration* unconfirmed = nullptr;
   uint64_t poller = 0;  // host pid:tid, zero while unclaimed
   bool crowded = false;  // it had a holder more than cells: a cell may not say all a process has
+  bool dma_backed = false;  // backed by /dev/dma_heap/system via gpu-host instead of ram_fd_
 };
 
 constexpr size_t kKvLockStripes = 64;
@@ -132,6 +133,7 @@ struct Local {
   uint64_t ram_at;
   uint32_t writers = 0;  // outstanding write locks taken through this mapping
   int requests = 0;  // how many of refs are pages_for_gpu's, which are no holder's
+  bool dma_backed = false;
 };
 struct OrphanMapping {
   uint64_t addr, len;
@@ -766,16 +768,31 @@ bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
-// its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
+// its part of the surface RAM from `ram_at` (or its per-surface dma-heap fd when `dma_backed`).
+bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false,
+            uint64_t ram_at = 0, bool dma_backed = false, int prefetched_fd = -1) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
-    if (l.id == id) { l.refs++; *out = l; return true; }
+    if (l.id == id) {
+      if (prefetched_fd >= 0) close(prefetched_fd);
+      l.refs++;
+      *out = l;
+      return true;
+    }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
   uint64_t ram_size = 0;
-  if (in_ram) {
+  bool own_fd = !in_ram;
+  if (in_ram && dma_backed) {
+    fd = prefetched_fd >= 0 ? prefetched_fd : gpu::surface_dma_fd(id);
+    prefetched_fd = -1;
+    own_fd = true;
+    if (fd < 0) {
+      logf("ikernel: IOSurface %u: no dma-heap fd here for its %llu bytes", id, (unsigned long long)len);
+      return false;
+    }
+  } else if (in_ram) {
     if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || len > ram_size - ram_at) {
       logf("ikernel: IOSurface %u: no surface RAM here for its %llu bytes at %#llx", id, (unsigned long long)len,
            (unsigned long long)ram_at);
@@ -793,15 +810,15 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage, /*heap=*/true);
   void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
-                        static_cast<off_t>(in_ram ? ram_at : 0))
+                        static_cast<off_t>(in_ram && !dma_backed ? ram_at : 0))
                  : MAP_FAILED;
-  if (!in_ram) close(fd);  // (the surface RAM's file is the process's, kept)
+  if (own_fd) close(fd);  // (the surface RAM's file is the process's, kept)
   if (r == MAP_FAILED) {
     if (addr) vm::release(addr, len);
     return false;
   }
   memobj::bump_maps_gen();
-  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
+  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at, 0, 0, dma_backed});
   *out = g_local.back();
   return true;
 }
@@ -954,8 +971,12 @@ void retire_surfaces(int fd, bool polling, uint32_t released_gpu = 0) {
       if (released & (1u << i)) ready |= 1u << indices[i];
   }
   uint32_t cleared = 0;
-  for (uint32_t i = 0; i < n; ++i)
-    if ((ready & (1u << i)) && clear_ram(fd, *batch[i])) cleared |= 1u << i;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!(ready & (1u << i))) continue;
+    const Surface& s = *batch[i];
+    if (s.dma_backed && !gpu::surface_dma_free(s.id)) continue;
+    if (clear_ram(fd, s)) cleared |= 1u << i;
+  }
   Registration* finished[gpulink::kScalars]{};
   {
     shm::Hold h(g->lock);
@@ -981,13 +1002,13 @@ void retire_surfaces(int fd, bool polling, uint32_t released_gpu = 0) {
   }
 }
 
-void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at);
+void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at, bool dma_backed = false);
 
 // Takes a process's uses of a surface back from its count, as the process lets go of it or is
 // gone; the caller has a reference. Nothing else would: the surface would be in use for good,
 // and the pool it is of would not give it out again.
-void return_uses(uint32_t id, bool in_ram, uint64_t ram_at, uint64_t uses) {
-  void* state = map_state_page(id, in_ram, ram_at);
+void return_uses(uint32_t id, bool in_ram, uint64_t ram_at, bool dma_backed, uint64_t uses) {
+  void* state = map_state_page(id, in_ram, ram_at, dma_backed);
   if (!state) return;
   auto& all = *reinterpret_cast<std::atomic<uint64_t>*>(static_cast<uint8_t*>(state) + kStUseCount);
   for (uint32_t category = 0; category < 2; ++category)
@@ -998,7 +1019,7 @@ void return_uses(uint32_t id, bool in_ram, uint64_t ram_at, uint64_t uses) {
 // Lets go of one reference; `counted`: one that count_holder counted.
 void drop_global(uint32_t id, bool counted = false) {
   shm::QuiesceGuard quiesce;
-  bool gone = false, in_ram = false;
+  bool gone = false, in_ram = false, dma_backed = false;
   uint64_t uses = 0, ram_at = 0;
   uint32_t released_gpu = 0;
   {
@@ -1007,7 +1028,8 @@ void drop_global(uint32_t id, bool counted = false) {
     // A process's last reference takes its uses along. They go first, while the reference is still
     // counted: another thread may have taken one more by then.
     if (auto* mine = s && counted && s->refs > 1 ? uses_here(*s, true) : nullptr)
-      uses = mine->exchange(0, std::memory_order_relaxed), in_ram = s->in_ram, ram_at = s->ram_at;
+      uses = mine->exchange(0, std::memory_order_relaxed), in_ram = s->in_ram, ram_at = s->ram_at,
+      dma_backed = s->dma_backed;
     if (s && counted && !uses) count_holder(*s, -1);
     if (uses) {
     } else if (s && s->refs > 1) {
@@ -1028,7 +1050,7 @@ void drop_global(uint32_t id, bool counted = false) {
     }
   }
   if (uses) {
-    return_uses(id, in_ram, ram_at, uses);
+    return_uses(id, in_ram, ram_at, dma_backed, uses);
     return drop_global(id, true);
   }
   if (!gone) return;
@@ -1107,10 +1129,15 @@ shm::Lock& kv_lock_for(uint32_t id) {
 
 // Fallback state-page mapping when a KV op runs on a globally live surface that this
 // process has not mapped locally (or detached just before SurfacePin took g_local_lock).
-void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
+void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at, bool dma_backed) {
   int fd = -1;
   uint64_t off = 0;
-  if (in_ram) {
+  bool own_fd = !in_ram;
+  if (in_ram && dma_backed) {
+    fd = gpu::surface_dma_fd(id);
+    own_fd = true;
+    if (fd < 0) return nullptr;
+  } else if (in_ram) {
     uint64_t ram_size = 0;
     if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || kStatePage > ram_size - ram_at) return nullptr;
     off = ram_at;
@@ -1126,7 +1153,7 @@ void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
     }
   }
   void* p = mmap(nullptr, kStatePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(off));
-  if (!in_ram) close(fd);
+  if (own_fd) close(fd);
   return p == MAP_FAILED ? nullptr : p;
 }
 
@@ -1145,7 +1172,7 @@ struct SurfacePin {
 
   explicit SurfacePin(uint32_t id_, Access access = Access::Attachment)
       : id(id_), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
-    bool in_ram = false;
+    bool in_ram = false, dma_backed = false;
     uint64_t ram_at = 0;
     {
       shm::Hold h(g->lock);
@@ -1156,6 +1183,7 @@ struct SurfacePin {
         pinned = true;
         in_ram = s->in_ram;
         ram_at = s->ram_at;
+        dma_backed = s->dma_backed;
       }
     }
     if (!pinned) return;
@@ -1164,7 +1192,7 @@ struct SurfacePin {
       local_pinned = true;
     } else if (access == Access::Attachment) {
       // Only attachment methods can work without a live local client.
-      temp_state = map_state_page(id, in_ram, ram_at);
+      temp_state = map_state_page(id, in_ram, ram_at, dma_backed);
       state_addr = reinterpret_cast<uint64_t>(temp_state);
     }
   }
@@ -1195,7 +1223,7 @@ struct SurfacePin {
 
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   Props p;
-  bool in_ram;
+  bool in_ram, dma_backed;
   uint64_t ram_at;
   {
     shm::Hold h(g->lock);
@@ -1204,10 +1232,10 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     s->refs++;
     count_holder(*s, 1);
     p = s->p;
-    in_ram = s->in_ram, ram_at = s->ram_at;
+    in_ram = s->in_ram, ram_at = s->ram_at, dma_backed = s->dma_backed;
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return kIOReturnNoMemory; }
+  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at, dma_backed)) { drop_global(id, true); return kIOReturnNoMemory; }
   reply(p, id, l, out);
   return 0;
 }
@@ -1409,7 +1437,7 @@ void process_gone(int32_t pid) {
       if (static_cast<int32_t>(cell.load(std::memory_order_relaxed) >> 32) != pid) continue;
       uint32_t id;
       uint64_t uses = 0, ram_at = 0;
-      bool in_ram = false;
+      bool in_ram = false, dma_backed = false;
       {  // its uses first, as in drop_global, and its last holder's too: one may look it up meanwhile
         shm::Hold h(g->lock);
         Surface& s = g->s[i];
@@ -1421,9 +1449,9 @@ void process_gone(int32_t pid) {
           cell.store(v | 1, std::memory_order_relaxed);
         }
         uses = g->uses[i][&cell - g->holders[i]].exchange(0, std::memory_order_relaxed);
-        id = s.id, in_ram = s.in_ram, ram_at = s.ram_at;
+        id = s.id, in_ram = s.in_ram, ram_at = s.ram_at, dma_backed = s.dma_backed;
       }
-      if (uses) return_uses(id, in_ram, ram_at, uses);
+      if (uses) return_uses(id, in_ram, ram_at, dma_backed, uses);
       {
         shm::Hold h(g->lock);
         const uint64_t v = cell.load(std::memory_order_relaxed);
@@ -1595,8 +1623,16 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         create_failed("surface table full", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
       }
+      int dma_fd = -1;
+      if (in_ram && gpu::surface_dma_heap() && ram_len >= 65536 && ram_len <= (32ull << 20)) {
+        dma_fd = gpu::surface_dma_alloc(id, ram_at, ram_len);
+        if (dma_fd >= 0) {
+          shm::Hold h(g->lock);
+          if (Surface* s = find(id)) s->dma_backed = true;
+        }
+      }
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at, dma_fd >= 0, dma_fd)) {
         drop_global(id, true);
         create_failed("cannot map its memory", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
@@ -1874,7 +1910,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
 
 bool hold(uint32_t id, Props* layout_out, void** base) {
   Props p;
-  bool in_ram;
+  bool in_ram, dma_backed;
   uint64_t ram_at;
   {
     shm::Hold h(g->lock);
@@ -1883,10 +1919,10 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     p = s->p;
     s->refs++;
     count_holder(*s, 1);
-    in_ram = s->in_ram, ram_at = s->ram_at;
+    in_ram = s->in_ram, ram_at = s->ram_at, dma_backed = s->dma_backed;
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return false; }
+  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at, dma_backed)) { drop_global(id, true); return false; }
   {
     shm::Hold h(g->lock);  // change_bulk_attachments writes it
     p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + kStMatrix);
@@ -1902,7 +1938,7 @@ void unhold(uint32_t id) {
 
 bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at) {
   Local l;
-  if (!local(id, &l) || !l.in_ram || base < l.addr + kStatePage || length > l.len ||
+  if (!local(id, &l) || !l.in_ram || l.dma_backed || base < l.addr + kStatePage || length > l.len ||
       base - l.addr > l.len - length)
     return false;
   *at = l.ram_at + (base - l.addr);

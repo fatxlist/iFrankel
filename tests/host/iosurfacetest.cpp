@@ -144,6 +144,10 @@ bool surface_ram(int* fd, uint64_t* size, bool* polling) {
   *size = g_ram_size;
   return true;
 }
+bool surface_dma_heap() { return false; }
+int surface_dma_alloc(uint32_t, uint64_t, uint64_t) { return -1; }
+int surface_dma_fd(uint32_t) { return -1; }
+bool surface_dma_free(uint32_t) { return true; }
 uint32_t g_legacy_busy = 0;
 std::atomic<unsigned> g_legacy_timeouts{0};
 bool surface_gone(uint32_t id) {

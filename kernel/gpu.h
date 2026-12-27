@@ -144,6 +144,15 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
 //
 // The surface RAM's file, open in this process, and its size: false where the host has none.
 bool surface_ram(int* fd, uint64_t* size, bool* polling = nullptr);
+// True when the host backs eligible IOSurface ranges with /dev/dma_heap/system dma-bufs.
+bool surface_dma_heap();
+// Allocates a dma-heap backing for [ram_offset, ram_offset + length) of IOSurface `id`; returns
+// an owned fd (>= 0) or -1 to fall back to the shared memfd.
+int surface_dma_alloc(uint32_t id, uint64_t ram_offset, uint64_t length);
+// Fetches a fresh owned dma-buf fd for an active dma-heap-backed IOSurface `id`, or -1.
+int surface_dma_fd(uint32_t id);
+// Releases the dma-heap backing of retired IOSurface `id` once no live block references it.
+bool surface_dma_free(uint32_t id);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);

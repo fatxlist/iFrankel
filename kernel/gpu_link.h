@@ -147,10 +147,19 @@ enum Op : uint32_t {
   // then serves kMethod / kMethodNoReply records from that mapping while keeping the socket
   // open for peer-disconnect detection. Only sent when kOpen advertised kOpenShmRpc.
   kAttachShmRpc = 22,
+  // Optional per-IOSurface /dev/dma_heap/system backing (advertised by kSurfaceDmaHeap in
+  // kSurfaceRam's out[1]). Allocates and registers [ram_offset, ram_offset + length) in
+  // gpu-host and returns a dup'd dma-buf fd over SCM_RIGHTS.
+  kSurfaceDmaAlloc = 23,
+  // Returns a dup'd dma-buf fd for an active dma-heap-backed IOSurface id in in[0].
+  kSurfaceDmaFd = 24,
+  // Unregisters and releases the dma-heap backing of retired IOSurface id in[0] once no
+  // live SurfaceBlock holds it (kIOReturnBusy otherwise).
+  kSurfaceDmaFree = 25,
 };
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;
-inline constexpr unsigned kSurfacePolling = 1u;
+inline constexpr unsigned kSurfacePolling = 1u, kSurfaceDmaHeap = 2u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
 inline constexpr unsigned shown_stride(unsigned feedback) {
