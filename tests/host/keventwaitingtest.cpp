@@ -83,6 +83,7 @@ void event_states(EventState*, int) {}
 void signal_posts_all(int32_t, uint32_t (&out)[32]) {
   for (auto& n : out) n = 0;
 }
+bool watch_files(bool) { return false; }
 }  // namespace proc
 
 namespace threads {

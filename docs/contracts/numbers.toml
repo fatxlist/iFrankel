@@ -332,6 +332,9 @@ kSurfaceClientGone = 19
 kSurfacePublish = 20
 kMethodNoReply = 21
 kAttachShmRpc = 22
+kSurfaceDmaAlloc = 23
+kSurfaceDmaFd = 24
+kSurfaceDmaFree = 25
 
 # Panel sensor numbers (kernel/hostlink.h, enum Sensor).
 [sensor]

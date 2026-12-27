@@ -63,6 +63,7 @@ struct Host {
     assert(answered == posted);
     cleared = offset;
   }
+  void release_dmabuf(uint64_t) {}
 ''' + methods('  struct BlockReturn {', '  void release_loop()') + r'''
   std::array<BlockReturn, kReturnSlots> returns_{};
   std::vector<PendingSurfaceBlock> pending_surface_blocks_;

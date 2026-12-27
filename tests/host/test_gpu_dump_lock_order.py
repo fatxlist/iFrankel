@@ -55,7 +55,7 @@ struct Waiter { uint32_t sent_type = 1, type = 2; };
 struct Surface {
   uint64_t offset = 0x1000, length = 4096, ram_offset = 0x2000, cpu_gen = 3;
   std::map<uint64_t, int> holds{{1, 1}};
-  bool making = false, releasing = false, written = false;
+  bool making = false, releasing = false, idle = false, written = false;
   std::vector<int> writes;
 };
 struct Queue {
@@ -77,7 +77,7 @@ static uint32_t load32(volatile uint8_t*) { return 0; }
 static void say(const char*, ...) {}
 
 struct Host {
-  TrackedMutex irq_lock_{"irq_lock_"}, lock_{"lock_"}, present_lock_{"present_lock_"}, surface_lock_{"surface_lock_"};
+  TrackedMutex irq_lock_{"irq_lock_"}, lock_{"lock_"}, present_lock_{"present_lock_"}, surface_lock_{"surface_lock_"}, pool_lock_{"pool_lock_"};
   uint64_t raised_ = 7;
   uint32_t display_context_ = 1;
   uint64_t display_queue_ = 2;
@@ -85,11 +85,15 @@ struct Host {
   std::map<uint64_t, Waiter> waiters_{{1, {}}};
   std::map<uint64_t, uint32_t> presents_{{1, 9}};
   std::map<uint32_t, Surface> surfaces_{{9, {}}};
+  std::map<uint64_t, Surface> pool_pieces_{{1, {}}};
+  uint64_t pool_len_ = 0;
   std::map<uint64_t, Client*> clients_;
   Client client_;
   uint8_t ring_[64]{};
   volatile uint8_t* region_ = ring_;
   uint64_t surface_serials_ = 1, surface_locks_ = 2, surface_downloads_ = 3;
+  uint64_t surface_deferred_made_ = 0, surface_attached_ = 0, surface_dma_made_ = 0;
+  uint64_t surface_idle_hits_ = 0, surface_unheld_releases_ = 0;
   uint64_t surface_polls_ = 4, surface_checks_ = 5, surface_deferred_ = 6;
   Host() {
     client_.queues.push_back(Queue{});

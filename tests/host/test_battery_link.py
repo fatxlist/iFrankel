@@ -205,14 +205,14 @@ public class BatteryLinkReplay {
         Thread.sleep(80);
         int beforeAttempts = LocalSocket.connectAttempts;
         check(beforeAttempts >= 1, "iOS location should attempt connection");
-        // Insert battery record into `last` AFTER location, then let reconnect succeed.
-        LocalSocket.failConnect = false;
+        // Insert battery record into `last` AFTER location while connect still fails, then let reconnect succeed.
         java.lang.reflect.Method pub = BatteryLink.class.getDeclaredMethod("publish", Intent.class);
         pub.setAccessible(true);
         java.lang.reflect.Field instField = BatteryLink.class.getDeclaredField("instance");
         instField.setAccessible(true);
         BatteryLink inst = (BatteryLink) instField.get(null);
         pub.invoke(inst, batteryIntent(77));
+        LocalSocket.failConnect = false;
         BatteryLink.poke();
 
         byte[] first = waitForWrite(1);

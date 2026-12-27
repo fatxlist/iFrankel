@@ -327,11 +327,11 @@ func TestHoldLaunchctlStopsAtBlankLine(t *testing.T) {
 		"Package: after",
 		"",
 	}, "\n")
-	got := string(holdLaunchctl([]byte(status)))
+	got := string(pinStatus([]byte(status), "org.idroid.test"))
 	if got != want {
-		t.Fatalf("holdLaunchctl modified neighboring stanza:\ngot:\n%s\nwant:\n%s", got, want)
+		t.Fatalf("pinStatus modified neighboring stanza:\ngot:\n%s\nwant:\n%s", got, want)
 	}
-	if again := string(holdLaunchctl([]byte(got))); again != want {
-		t.Fatalf("holdLaunchctl is not idempotent:\n%s", again)
+	if again := string(pinStatus([]byte(got), "org.idroid.test")); again != want {
+		t.Fatalf("pinStatus is not idempotent:\n%s", again)
 	}
 }
