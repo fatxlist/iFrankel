@@ -5,11 +5,11 @@ Subject: [PATCH] Runtime: tighten idle pool bounds and retry vkCreateBuffer on
  OOM
 
 ---
- crates/metal2vulkan-runtime/src/memory.rs | 39 +++++++++++------------
- 1 file changed, 19 insertions(+), 20 deletions(-)
+ crates/metal2vulkan-runtime/src/memory.rs | 40 +++++++++++------------
+ 1 file changed, 20 insertions(+), 20 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index c472fae4a04dfebfb95ff83e0284c44b1206930e..8ee2beb079134b3685f43f1d5052fb6622f416e8 100644
+index c472fae4a04dfebfb95ff83e0284c44b1206930e..af6f47ffe1fa3ad2e1e364d318505b13876857e3 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -79,12 +79,9 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
@@ -22,26 +22,27 @@ index c472fae4a04dfebfb95ff83e0284c44b1206930e..8ee2beb079134b3685f43f1d5052fb66
 -/// this rule is one that the idle age alone also makes: a device fast enough to run more than
 -/// these events within the idle age frees nothing sooner than the idle age frees it.
 -pub(crate) const IDLE_EVENTS: u64 = 1024;
-+/// 256: lowered from 1,024 to release idle allocations sooner on memory-constrained mobile hosts
-+/// (~4 frames on a heavy UI burst) while keeping per-frame reuse intact.
-+pub(crate) const IDLE_EVENTS: u64 = 256;
++/// 512: lowered from 1,024 to release idle allocations sooner on memory-constrained mobile hosts
++/// (~5-8 frames on a UI burst) without thrashing per-frame reuse.
++pub(crate) const IDLE_EVENTS: u64 = 512;
  
  /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
  /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
-@@ -108,9 +105,9 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+@@ -108,9 +105,10 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
  /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
  /// oldest of them but the newest, whatever its age, once the work committed before it went idle
  /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
 -/// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
 -/// sixteen units.
 -pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
-+/// program that takes one long length again each frame keeps it whatever its length. 64 MiB,
-+/// four units (lowered from 256 MiB to curb idle Private pool retention on mobile hosts).
-+pub(crate) const IDLE_LONG_BYTES: u64 = 64 << 20;
++/// program that takes one long length again each frame keeps it whatever its length. 160 MiB,
++/// ten units (lowered from 256 MiB to curb idle Private pool retention on mobile hosts while
++/// holding 2-3 large 48-64 MiB allocations across frames to avoid free/remake thrashing).
++pub(crate) const IDLE_LONG_BYTES: u64 = 160 << 20;
  
  /// How soon the block-maker thread reads again a sparse bind that an imported block given back
  /// waits for ([`bound`]), or the submission that settles an import of host memory given back
-@@ -4441,11 +4438,11 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
+@@ -4441,11 +4439,11 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
          })
  }
  
@@ -58,7 +59,7 @@ index c472fae4a04dfebfb95ff83e0284c44b1206930e..8ee2beb079134b3685f43f1d5052fb66
  /// ([`free_idle_inline`]): each class's reserve stays, and no work is waited for, so memory that
  /// work in flight holds is not given back. Then the frees of the pool's that another thread has in
  /// flight are waited for ([`Pool::await_frees`]): of idle memory, or of memory given back to the
-@@ -4456,11 +4453,11 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
+@@ -4456,11 +4454,11 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
  /// answer. Where none did, no second call is made. The caller holds neither the pool's lock nor
  /// the work lock, nor the lock of the idle preprocess regions or the parameter ring, which that
  /// free takes.
@@ -73,7 +74,7 @@ index c472fae4a04dfebfb95ff83e0284c44b1206930e..8ee2beb079134b3685f43f1d5052fb66
      // The frees done before the first call: one that ends after it gives this call its second.
      let done = core.pool.frees_done();
      let result = call();
-@@ -4639,9 +4636,11 @@ fn make_allocation(
+@@ -4639,9 +4637,11 @@ fn make_allocation(
          info = info.push_next(&mut buffer_at);
      }
      // SAFETY: the device is live, and the create info valid: `len` is at most its

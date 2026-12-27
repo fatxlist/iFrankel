@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:57:32 +0400
+Subject: [PATCH] Runtime: cache decoded compiled functions in memory
+
+---
+ crates/metal2vulkan-runtime/src/cache.rs    | 89 ++++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/pipeline.rs | 21 +++--
+ 2 files changed, 103 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 682f83937d35d79b080d8051fb59092a062d16fd..884d2accc626815d3f7b85ef22d81861318eecb5 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -186,7 +186,8 @@ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+ use metal2vulkan::error::PartialThreadgroupsCause;
+-use std::collections::{BTreeMap, HashSet, VecDeque};
++use metal2vulkan::library::CompiledFunction;
++use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+@@ -1362,10 +1363,68 @@ fn recorded_stage(bytes: &[u8]) -> Option<(Option<Hash256>, &[u8])> {
+     Some((stage, rest))
+ }
+ 
++/// Bound for the in-memory LRU cache of decoded `CompiledFunction` artifacts on `Caches`.
++/// Keeps hot vertex/fragment lowerings (and their `LastRelocation` slots) resident across
++/// pipeline creations without re-reading or re-decoding them from the on-disk store.
++const COMPILED_CACHE_CAP: usize = 256;
++
++struct LruCache<V> {
++    cap: usize,
++    tick: u64,
++    entries: HashMap<Hash256, (u64, V)>,
++}
++
++impl<V: Clone> LruCache<V> {
++    fn new(cap: usize) -> Self {
++        Self {
++            cap,
++            tick: 0,
++            entries: HashMap::new(),
++        }
++    }
++
++    fn next_tick(&mut self) -> u64 {
++        self.tick = self.tick.wrapping_add(1);
++        self.tick
++    }
++
++    fn get(&mut self, key: &Hash256) -> Option<V> {
++        let tick = self.next_tick();
++        let entry = self.entries.get_mut(key)?;
++        entry.0 = tick;
++        Some(entry.1.clone())
++    }
++
++    fn insert(&mut self, key: Hash256, value: V) {
++        if self.cap == 0 {
++            return;
++        }
++        let tick = self.next_tick();
++        if let Some(entry) = self.entries.get_mut(&key) {
++            entry.0 = tick;
++            entry.1 = value;
++            return;
++        }
++        if self.entries.len() >= self.cap {
++            if let Some(oldest) = self
++                .entries
++                .iter()
++                .min_by_key(|(_, (t, _))| *t)
++                .map(|(k, _)| *k)
++            {
++                self.entries.remove(&oldest);
++            }
++        }
++        self.entries.insert(key, (tick, value));
++    }
++}
++
+ /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
+ /// is made through, with its blob.
+ pub(crate) struct Caches {
+     store: Option<Arc<Store>>,
++    /// In-memory LRU of decoded compiled functions, keyed by `FunctionCompileKey` digest.
++    compiled: Mutex<LruCache<CompiledFunction>>,
+     /// The cache directory, where there is one.
+     dir: Option<PathBuf>,
+     /// The device's blob in it, named once the reaper has read the device's header.
+@@ -1831,6 +1890,7 @@ impl Caches {
+         Caches {
+             store: dir
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
++            compiled: Mutex::new(LruCache::new(COMPILED_CACHE_CAP)),
+             dir: dir.map(Path::to_owned),
+             blob: OnceLock::new(),
+             header: OnceLock::new(),
+@@ -2033,6 +2093,14 @@ impl Caches {
+         (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
+     }
+ 
++    pub(crate) fn compiled_function(&self, key: &Hash256) -> Option<CompiledFunction> {
++        lock(&self.compiled).get(key)
++    }
++
++    pub(crate) fn cache_compiled_function(&self, key: Hash256, func: CompiledFunction) {
++        lock(&self.compiled).insert(key, func);
++    }
++
+     /// What `decode` makes of the bytes kept for a lowered kernel of key digest `key`, where they
+     /// decode. A file that holds the translator's refusal, or its answer that the kernel observes
+     /// its partition, is no lowering, and stays.
+@@ -2759,3 +2827,22 @@ fn look_in_checks_active_creations_before_timestamps_and_prioritizes_wakeups() {
+         Some(Duration::from_nanos(QUIET_NANOS))
+     );
+ }
++
++#[test]
++fn compiled_lru_promotes_hits_evicts_oldest_and_updates_in_place() {
++    let key = |b: u8| [b; 32];
++    let mut cache = LruCache::new(2);
++    cache.insert(key(1), 10);
++    cache.insert(key(2), 20);
++    // Access key 1 so key 2 becomes the least-recently-used entry.
++    assert_eq!(cache.get(&key(1)), Some(10));
++    cache.insert(key(3), 30);
++    assert_eq!(cache.get(&key(2)), None);
++    assert_eq!(cache.get(&key(1)), Some(10));
++    assert_eq!(cache.get(&key(3)), Some(30));
++    // Updating an existing key must not grow the cache past its cap or evict the other entry.
++    cache.insert(key(1), 11);
++    assert_eq!(cache.entries.len(), 2);
++    assert_eq!(cache.get(&key(1)), Some(11));
++    assert_eq!(cache.get(&key(3)), Some(30));
++}
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 6714112110fda6beb4639ccf56f4b573e3890133..07447735350da84077be9d4d88040ab62f361a1f 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1930,14 +1930,21 @@ fn made(
+     Ok((Kernel::new(core, pipeline, required).map_err(gap)?, notes))
+ }
+ 
+-/// The lowering of `FunctionCompileKey` digest `key` a device kept in the cache directory, where
+-/// its bytes decode for that key; not counted.
++/// The lowering of `FunctionCompileKey` digest `key` kept in memory or in the cache directory,
++/// where its bytes decode for that key; not counted.
+ pub(crate) fn loaded(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
++    if let Some(cached) = core.caches.compiled_function(key) {
++        return Some(cached);
++    }
+     let translator = &core.translator;
+-    let key = FunctionCompileKey::new(*key);
+-    (core.caches).translation(key.digest(), |bytes| {
+-        CompiledFunction::from_bytes_for_key(bytes, &key, translator).ok()
+-    })
++    let compile_key = FunctionCompileKey::new(*key);
++    let loaded = (core.caches).translation(compile_key.digest(), |bytes| {
++        CompiledFunction::from_bytes_for_key(bytes, &compile_key, translator).ok()
++    });
++    if let Some(compiled) = &loaded {
++        core.caches.cache_compiled_function(*key, compiled.clone());
++    }
++    loaded
+ }
+ 
+ /// The kernel `function` lowered under `inputs`: the lowering a device kept in the cache directory
+@@ -1974,6 +1981,8 @@ fn lower_anew(
+     core.note_entries();
+     let lowered = lowered?;
+     cache::keep_translation(core, key.digest(), lowered.to_bytes());
++    core.caches
++        .cache_compiled_function(*key.digest(), lowered.clone());
+     Ok(lowered)
+ }
+ 
