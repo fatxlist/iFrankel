@@ -1,0 +1,619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:08:00 +0400
+Subject: [PATCH] E3/F3/D2: tail-unobserved render reach, coherence texture
+ breakdown, critical Private pool tier
+
+---
+ crates/metal2vulkan-runtime/src/coherence.rs |  21 ++-
+ crates/metal2vulkan-runtime/src/counters.rs  |  27 +++-
+ crates/metal2vulkan-runtime/src/memory.rs    | 121 +++++++++------
+ crates/metal2vulkan-runtime/src/texture.rs   | 149 +++++++++++++++++--
+ 4 files changed, 261 insertions(+), 57 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 7f892023ccd1f1564e951f412dccdf81f8fc184e..fb194654ec653f65b4e2c700590b80e71bb4f289 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -290,8 +290,9 @@ impl Recorded {
+ pub(crate) struct Ranges {
+     pub(crate) reached: Vec<Range>,
+     pub(crate) written: Vec<Range>,
+-    /// Per-source merged byte totals: `[reads, written, heaps, textures]`.
+-    pub(crate) sources: [u64; 4],
++    /// Per-source merged byte totals:
++    /// `[reads, written, heaps, textures, textures_in_place, textures_heap, textures_other]`.
++    pub(crate) sources: [u64; 7],
+ }
+ 
+ impl Ranges {
+@@ -319,6 +320,9 @@ impl Ranges {
+         let mut written_src = recorded.writes.ranges.clone();
+         let mut heaps_src = Vec::new();
+         let mut textures_src = Vec::new();
++        let mut tex_in_place_src = Vec::new();
++        let mut tex_heap_src = Vec::new();
++        let mut tex_other_src = Vec::new();
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+@@ -346,9 +350,14 @@ impl Ranges {
+                 if writes_unbound && copied {
+                     written.push(range);
+                 }
+-                if !copied || reads_unbound {
++                if !copied {
+                     reached.push(range);
+                     textures_src.push(range);
++                    match texture.shared_texture_kind() {
++                        crate::texture::SharedTextureKind::InPlace => tex_in_place_src.push(range),
++                        crate::texture::SharedTextureKind::Heap => tex_heap_src.push(range),
++                        crate::texture::SharedTextureKind::Other => tex_other_src.push(range),
++                    }
+                 }
+             }
+         }
+@@ -360,11 +369,17 @@ impl Ranges {
+         merge(&mut written_src);
+         merge(&mut heaps_src);
+         merge(&mut textures_src);
++        merge(&mut tex_in_place_src);
++        merge(&mut tex_heap_src);
++        merge(&mut tex_other_src);
+         let sources = [
+             bytes(&reads_src),
+             bytes(&written_src),
+             bytes(&heaps_src),
+             bytes(&textures_src),
++            bytes(&tex_in_place_src),
++            bytes(&tex_heap_src),
++            bytes(&tex_other_src),
+         ];
+         merge(&mut reached);
+         merge(&mut written);
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 4d2bce46b1f4cc3b87bf4d5f4a48746ecac7cc2e..c20eaea8cd24ae0c89f9b2fa739d1f8a91d4cc00 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1573,6 +1573,9 @@ struct Atomics {
+     shared_reach_written_bytes: AtomicU64,
+     shared_reach_heaps_bytes: AtomicU64,
+     shared_reach_textures_bytes: AtomicU64,
++    shared_reach_textures_in_place_bytes: AtomicU64,
++    shared_reach_textures_heap_bytes: AtomicU64,
++    shared_reach_textures_other_bytes: AtomicU64,
+     shared_flush_nanos: AtomicU64,
+     shared_invalidate_nanos: AtomicU64,
+     /// Segment ends whose barrier reaches the host, for the tests.
+@@ -1967,8 +1970,8 @@ impl Counters {
+     }
+ 
+     /// Per-source merged byte totals accumulated at `Ranges::of`:
+-    /// `[reads, written, heaps, textures]`.
+-    pub(crate) fn reach_sources(&self, sources: [u64; 4]) {
++    /// `[reads, written, heaps, textures, textures_in_place, textures_heap, textures_other]`.
++    pub(crate) fn reach_sources(&self, sources: [u64; 7]) {
+         let a = &self.atomics;
+         if sources[0] != 0 {
+             a.shared_reach_reads_bytes.fetch_add(sources[0], Relaxed);
+@@ -1982,6 +1985,18 @@ impl Counters {
+         if sources[3] != 0 {
+             a.shared_reach_textures_bytes.fetch_add(sources[3], Relaxed);
+         }
++        if sources[4] != 0 {
++            a.shared_reach_textures_in_place_bytes
++                .fetch_add(sources[4], Relaxed);
++        }
++        if sources[5] != 0 {
++            a.shared_reach_textures_heap_bytes
++                .fetch_add(sources[5], Relaxed);
++        }
++        if sources[6] != 0 {
++            a.shared_reach_textures_other_bytes
++                .fetch_add(sources[6], Relaxed);
++        }
+     }
+ 
+     /// A `vkFlushMappedMemoryRanges` or `vkInvalidateMappedMemoryRanges` call over `bytes` bytes
+@@ -3026,6 +3041,11 @@ impl Counters {
+             shared_reach_written_bytes: a.shared_reach_written_bytes.load(Relaxed),
+             shared_reach_heaps_bytes: a.shared_reach_heaps_bytes.load(Relaxed),
+             shared_reach_textures_bytes: a.shared_reach_textures_bytes.load(Relaxed),
++            shared_reach_textures_in_place_bytes: a
++                .shared_reach_textures_in_place_bytes
++                .load(Relaxed),
++            shared_reach_textures_heap_bytes: a.shared_reach_textures_heap_bytes.load(Relaxed),
++            shared_reach_textures_other_bytes: a.shared_reach_textures_other_bytes.load(Relaxed),
+             shared_flush_nanos: a.shared_flush_nanos.load(Relaxed),
+             shared_invalidate_nanos: a.shared_invalidate_nanos.load(Relaxed),
+             submit_call_nanos: a.submit_call_nanos.load(Relaxed),
+@@ -3630,6 +3650,9 @@ pub struct Metrics {
+     pub shared_reach_written_bytes: u64,
+     pub shared_reach_heaps_bytes: u64,
+     pub shared_reach_textures_bytes: u64,
++    pub shared_reach_textures_in_place_bytes: u64,
++    pub shared_reach_textures_heap_bytes: u64,
++    pub shared_reach_textures_other_bytes: u64,
+     /// No Metal counterpart, the runtime's own measure: the nanoseconds of
+     /// [`host_time`](crate::host_time) the `vkFlushMappedMemoryRanges` calls over Shared memory
+     /// took, from each call to its return, in total: the time inside the driver, on the thread
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index adf1a7f6ce31e8bd8769c5f51cd1b1bdca743333..8e4e656aece58c5eda8105db6758a254dcfee386 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -132,6 +132,7 @@ const MEMINFO_CACHE_NANOS: u64 = 250_000_000;
+ /// stalls on `vkQueueSubmit`.
+ const POOL_SOFT_MODERATE_BYTES: u64 = 640 << 20;
+ const POOL_SOFT_HIGH_BYTES: u64 = 768 << 20;
++const POOL_SOFT_CRITICAL_BYTES: u64 = 800 << 20;
+ 
+ /// Parses `MemAvailable: <KiB> kB` from `/proc/meminfo` content, returning bytes.
+ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+@@ -145,40 +146,45 @@ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+ }
+ 
+ /// Returns `(idle_long_limit_bytes, shed_idle_units, pressure_min_idle_nanos)` for the given host
+-/// `MemAvailable` bytes.
+-fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool, u64) {
++/// `MemAvailable` bytes (`None` when no pressure tier is active).
++fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool, Option<u64>) {
+     match mem_avail {
+         Some(avail) if avail < PRESSURE_HIGH_AVAIL => {
+-            (IDLE_LONG_BYTES_HIGH, true, PRESSURE_MIN_IDLE_NANOS)
++            (IDLE_LONG_BYTES_HIGH, true, Some(PRESSURE_MIN_IDLE_NANOS))
+         }
+         Some(avail) if avail < PRESSURE_MODERATE_AVAIL => {
+-            (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++            (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS))
+         }
+-        _ => (IDLE_LONG_BYTES, false, 0),
++        _ => (IDLE_LONG_BYTES, false, None),
+     }
+ }
+ 
+ /// Returns `(idle_long_limit_bytes, shed_idle_units, pressure_min_idle_nanos)` for `Private`
+-/// pool total allocated bytes.
+-fn private_pool_pressure_policy(private_bytes: u64) -> (u64, bool, u64) {
+-    if private_bytes >= POOL_SOFT_HIGH_BYTES {
+-        (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++/// pool total allocated bytes (`None` when no pressure tier is active).
++fn private_pool_pressure_policy(private_bytes: u64) -> (u64, bool, Option<u64>) {
++    if private_bytes >= POOL_SOFT_CRITICAL_BYTES {
++        (0, true, Some(0))
++    } else if private_bytes >= POOL_SOFT_HIGH_BYTES {
++        (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
+     } else if private_bytes >= POOL_SOFT_MODERATE_BYTES {
+-        (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++        (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS))
+     } else {
+-        (IDLE_LONG_BYTES, false, 0)
++        (IDLE_LONG_BYTES, false, None)
+     }
+ }
+ 
+ /// Picks the stricter bound, enables unit shedding if either tier requests it, and takes the
+-/// shortest non-zero minimum idle age from active pressure tiers.
+-fn combine_pressure_policies(a: (u64, bool, u64), b: (u64, bool, u64)) -> (u64, bool, u64) {
++/// shortest minimum idle age from active pressure tiers.
++fn combine_pressure_policies(
++    a: (u64, bool, Option<u64>),
++    b: (u64, bool, Option<u64>),
++) -> (u64, bool, Option<u64>) {
+     let limit = a.0.min(b.0);
+     let shed = a.1 || b.1;
+     let min_idle = match (a.2, b.2) {
+-        (0, y) => y,
+-        (x, 0) => x,
+-        (x, y) => x.min(y),
++        (None, y) => y,
++        (x, None) => x,
++        (Some(x), Some(y)) => Some(x.min(y)),
+     };
+     (limit, shed, min_idle)
+ }
+@@ -2908,7 +2914,17 @@ impl Pool {
+         allocation.live = 1;
+         allocation.placed = len;
+         allocation.texture = matches!(site, Site::TextureBlock);
+-        self.lock().push(allocation);
++        let mut state = self.lock();
++        state.push(allocation);
++        if class == MemoryClass::Private && state.shares[class.index()].idle > 0 {
++            let private_bytes: u64 = state.allocations[class.index()]
++                .iter()
++                .map(|a| a.len)
++                .sum();
++            if private_bytes >= POOL_SOFT_CRITICAL_BYTES {
++                self.wake(&mut state);
++            }
++        }
+         Ok(memory)
+     }
+ 
+@@ -3073,14 +3089,19 @@ impl Pool {
+                     (Some(long), _) => Rule::Free(long, Cause::OverBound),
+                     (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+                     (None, due) if shed_units => {
+-                        let target = since.at.saturating_add(min_idle_nanos);
+-                        let wake = if now.at < target {
+-                            Wake::of(due).min(Wake {
+-                                at: Some(target),
+-                                events: None,
+-                            })
+-                        } else {
+-                            Wake::of(due)
++                        let wake = match min_idle_nanos {
++                            Some(min_idle) => {
++                                let target = since.at.saturating_add(min_idle);
++                                if now.at < target {
++                                    Wake::of(due).min(Wake {
++                                        at: Some(target),
++                                        events: None,
++                                    })
++                                } else {
++                                    Wake::of(due)
++                                }
++                            }
++                            None => Wake::of(due),
+                         };
+                         Rule::KeepUntil(wake)
+                     }
+@@ -3776,7 +3797,7 @@ impl State {
+         now_ns: u64,
+         limit: u64,
+         shed_units: bool,
+-        min_idle_nanos: u64,
++        min_idle_nanos: Option<u64>,
+     ) -> Option<vk::DeviceMemory> {
+         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
+             allocation.live == 0 && !allocation.retiring && !allocation.unit()
+@@ -3787,11 +3808,12 @@ impl State {
+                 |allocation: &&Allocation| (allocation.idle_since.at, allocation.idle_since.events);
+             let oldest = idle_long.clone().min_by_key(age)?;
+             let newest = idle_long.max_by_key(age)?;
+-            if oldest.memory != newest.memory {
++            if limit == 0 || oldest.memory != newest.memory {
+                 // Normal over-bound (> IDLE_LONG_BYTES) frees immediately as before;
+                 // RAM-pressure tightening only sheds blocks idle for at least min_idle_nanos.
+                 if bytes > IDLE_LONG_BYTES
+-                    || now_ns.saturating_sub(oldest.idle_since.at) >= min_idle_nanos
++                    || min_idle_nanos
++                        .is_some_and(|min_idle| now_ns.saturating_sub(oldest.idle_since.at) >= min_idle)
+                 {
+                     return Some(oldest.memory);
+                 }
+@@ -3799,7 +3821,9 @@ impl State {
+         }
+         if shed_units {
+             if let Some((since, memory)) = self.aging(class, Pass::At(Stamp::default())).0 {
+-                if now_ns.saturating_sub(since.at) >= min_idle_nanos {
++                if min_idle_nanos
++                    .is_some_and(|min_idle| now_ns.saturating_sub(since.at) >= min_idle)
++                {
+                     return Some(memory);
+                 }
+             }
+@@ -3811,7 +3835,7 @@ impl State {
+     /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
+     #[allow(dead_code)]
+     fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
+-        self.over_bound_with(class, 0, IDLE_LONG_BYTES, false, 0)
++        self.over_bound_with(class, 0, IDLE_LONG_BYTES, false, None)
+     }
+ 
+     /// Takes the allocation of `class` whose memory is `memory` out of the pool, for the caller to
+@@ -6056,18 +6080,18 @@ mod pressure_tests {
+ 
+     #[test]
+     fn idle_pressure_policy_tiers() {
+-        assert_eq!(idle_pressure_policy(None), (IDLE_LONG_BYTES, false, 0));
++        assert_eq!(idle_pressure_policy(None), (IDLE_LONG_BYTES, false, None));
+         assert_eq!(
+             idle_pressure_policy(Some(768 << 20)),
+-            (IDLE_LONG_BYTES, false, 0)
++            (IDLE_LONG_BYTES, false, None)
+         );
+         assert_eq!(
+             idle_pressure_policy(Some(512 << 20)),
+-            (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++            (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS))
+         );
+         assert_eq!(
+             idle_pressure_policy(Some(320 << 20)),
+-            (IDLE_LONG_BYTES_HIGH, true, PRESSURE_MIN_IDLE_NANOS)
++            (IDLE_LONG_BYTES_HIGH, true, Some(PRESSURE_MIN_IDLE_NANOS))
+         );
+     }
+ 
+@@ -6075,29 +6099,40 @@ mod pressure_tests {
+     fn private_pool_pressure_policy_tiers_and_combine() {
+         assert_eq!(
+             private_pool_pressure_policy(512 << 20),
+-            (IDLE_LONG_BYTES, false, 0)
++            (IDLE_LONG_BYTES, false, None)
+         );
+         assert_eq!(
+             private_pool_pressure_policy(POOL_SOFT_MODERATE_BYTES),
+-            (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++            (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS))
+         );
+         assert_eq!(
+             private_pool_pressure_policy(POOL_SOFT_HIGH_BYTES),
+-            (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++            (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
++        );
++        assert_eq!(
++            private_pool_pressure_policy(POOL_SOFT_CRITICAL_BYTES),
++            (0, true, Some(0))
++        );
++        assert_eq!(
++            combine_pressure_policies(
++                (IDLE_LONG_BYTES, false, None),
++                (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
++            ),
++            (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
+         );
+         assert_eq!(
+             combine_pressure_policies(
+-                (IDLE_LONG_BYTES, false, 0),
+-                (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++                (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS)),
++                (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
+             ),
+-            (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++            (IDLE_LONG_BYTES_HIGH, true, Some(IDLE_AGE_NANOS))
+         );
+         assert_eq!(
+             combine_pressure_policies(
+-                (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS),
+-                (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++                (IDLE_LONG_BYTES_MODERATE, false, Some(PRESSURE_MIN_IDLE_NANOS)),
++                (0, true, Some(0))
+             ),
+-            (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++            (0, true, Some(0))
+         );
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 91193190b23d41af9778486c6da70fea672e5a4c..c023fc3de244e74bb61ffec836930bc494f13261 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3090,7 +3090,16 @@ impl Device {
+             Ok(laid) => laid,
+             Err(cause) => return Ok(Some(cause)),
+         };
+-        let over = over_bind(d, usage, &plan, ground, rows, laid, core.dma_buf_external_query);
++        let over = over_bind(
++            d,
++            usage,
++            &plan,
++            ground,
++            rows,
++            laid,
++            core.dma_buf_external_query,
++            false,
++        );
+         let fit = fit_linear(&mut plan, over.bind, |plan, bind| {
+             // SAFETY: the device is live, and `plan` was checked against its image format query;
+             // no image is bound.
+@@ -3222,10 +3231,10 @@ impl Device {
+                         over_rows(&d, &plan, &ground, (*offset, *bytes_per_row))?;
+                         Form::Copied(OverCause::LinearFeatures)
+                     }
+-                    Unplaced::Copy | Unplaced::Refuse => {
++                    Unplaced::Copy | Unplaced::Refuse { .. } => {
+                         let (ground, rows) = (Ground::of(core, buffer), (*offset, *bytes_per_row));
+                         let checked = check_over(core, &d, &shape, &mut plan, &ground, rows)?;
+-                        if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
++                        if let (Err(cause), Unplaced::Refuse { .. }) = (checked, unplaced) {
+                             return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
+                         }
+                         laid = checked.ok();
+@@ -3287,6 +3296,12 @@ impl Device {
+             (Source::Over(..), None) => (Bind::Pooled, None),
+             (Source::Over(buffer, offset, bytes_per_row, _), Some(laid)) => {
+                 let ground = Ground::of(core, buffer);
++                let tail_unobserved = matches!(
++                    unplaced,
++                    Unplaced::Refuse {
++                        tail_unobserved: true
++                    }
++                );
+                 let over = over_bind(
+                     &d,
+                     usage,
+@@ -3295,6 +3310,7 @@ impl Device {
+                     (offset, bytes_per_row),
+                     laid,
+                     core.dma_buf_external_query,
++                    tail_unobserved,
+                 );
+                 // The host reaches the image's memory too: general, from preinitialized, the
+                 // layout of bytes the host wrote. Over an import the image is made with the
+@@ -3345,7 +3361,7 @@ impl Device {
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back, or, asked in place alone, none.
+         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
+-            if let Unplaced::Refuse = unplaced {
++            if let Unplaced::Refuse { .. } = unplaced {
+                 return Err(Error::Refused(Refusal::TextureNotInPlace { cause: *cause }));
+             }
+             named.form = Form::Copied(*cause);
+@@ -7363,10 +7379,19 @@ fn over_bind(
+     (offset, bytes_per_row): (u64, u64),
+     laid: Laid,
+     dma_buf_in_block: bool,
++    tail_unobserved: bool,
+ ) -> OverBind {
+     let at = ground.at + offset;
+     let rows = u64::from(d.height) * bytes_per_row;
+-    let reach = render_reach(rows, ground.length - offset);
++    let rest = ground.length - offset;
++    // A caller that guarantees nothing else observes the buffer's tail past the texture's rows
++    // (a single-plane IOSurface allocation) lets a render target use the full remaining span so
++    // driver alignment padding does not force a copy.
++    let reach = if tail_unobserved {
++        rest
++    } else {
++        render_reach(rows, rest)
++    };
+     let dma_buf = (ground.dma_buf)
+         .filter(|_| !dma_buf_in_block && matches!(laid, Laid::DmaBuf { explicit: true }));
+     let restore_limit = matches!(laid, Laid::HostMemory { .. }).then_some(ground.length - offset);
+@@ -7425,8 +7450,10 @@ enum Unplaced {
+     /// It makes the counted copy, an image of its own ([`Form::Copied`]):
+     /// [`Buffer::new_texture`].
+     Copy,
+-    /// It refuses ([`Refusal::TextureNotInPlace`]): [`Buffer::new_texture_in_place`].
+-    Refuse,
++    /// It refuses ([`Refusal::TextureNotInPlace`]): [`Buffer::new_texture_in_place`]. When
++    /// `tail_unobserved` is true, a render target's reach is the buffer's remaining bytes from
++    /// `offset` rather than `height * bytes_per_row`.
++    Refuse { tail_unobserved: bool },
+     /// It makes none in place: a tiled texture is an image of its own whatever the linear image
+     /// would take ([`Form::Tiled`]): [`Buffer::new_tiled_texture`].
+     Tiled,
+@@ -10175,6 +10202,14 @@ pub(crate) struct StorageGap {
+ /// What the runtime reads of a texture, through the consumer's handle ([`Texture`]) or through
+ /// the texture as a command buffer, a view of it or the submit thread keeps it
+ /// ([`TextureInner`]), which holds no handle of the device.
++/// Source classification of a texture's Shared memory contribution in `Ranges::of`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum SharedTextureKind {
++    InPlace,
++    Heap,
++    Other,
++}
++
+ pub(crate) trait TextureObject {
+     /// The texture itself.
+     fn object(&self) -> &Arc<TextureInner>;
+@@ -11645,6 +11680,38 @@ pub(crate) trait TextureObject {
+         }
+     }
+ 
++    /// Which Shared memory source a texture contributes to in `Ranges::of` (`crate::coherence`).
++    fn shared_texture_kind(&self) -> SharedTextureKind {
++        if let Some(named) = &self.object().named {
++            let has_second_plane = self.object().planes.is_some()
++                || self.object().two_plane
++                || self
++                    .object()
++                    .view
++                    .as_ref()
++                    .is_some_and(|view| view.parent.planes.is_some());
++            if !has_second_plane
++                && matches!(self.object().body, Body::Image(_))
++                && named.form == Form::InPlace
++            {
++                return SharedTextureKind::InPlace;
++            }
++            return SharedTextureKind::Other;
++        }
++        if let Body::Image(image) = &self.object().body {
++            if matches!(
++                image._under,
++                Some(Under::Heap {
++                    at: Some(_),
++                    ..
++                })
++            ) {
++                return SharedTextureKind::Heap;
++            }
++        }
++        SharedTextureKind::Other
++    }
++
+     /// Whether it is a texture over a buffer of no device copy in an image of its own, which the
+     /// submissions copy into and back by the Shared rules (`crate::over`): its form and its
+     /// buffer's, read, nothing worked out.
+@@ -12148,7 +12215,9 @@ impl Buffer {
+             descriptor,
+             reach,
+             (offset, bytes_per_row),
+-            Unplaced::Refuse,
++            Unplaced::Refuse {
++                tail_unobserved: false,
++            },
+             None,
+         )
+     }
+@@ -12175,7 +12244,42 @@ impl Buffer {
+             None => Reach::Views,
+         };
+         let rows = (offset, bytes_per_row);
+-        self.texture_over(descriptor, reach, rows, Unplaced::Refuse, Some(fence))
++        self.texture_over(
++            descriptor,
++            reach,
++            rows,
++            Unplaced::Refuse {
++                tail_unobserved: false,
++            },
++            Some(fence),
++        )
++    }
++
++    /// As [`Buffer::new_texture_in_place_fenced`], for a single-plane backing whose trailing bytes
++    /// past `height * bytes_per_row` are unobserved by anything else: a render target may span up
++    /// to the buffer's remaining bytes from `offset` (still bounded by `block_len`).
++    pub fn new_texture_in_place_fenced_tail_unobserved(
++        &self,
++        descriptor: &TextureDescriptor,
++        index: Option<u32>,
++        offset: u64,
++        bytes_per_row: u64,
++        fence: &mut dyn RestoreFence,
++    ) -> Result<Texture, Error> {
++        let reach = match index {
++            Some(_) => Reach::Index(index),
++            None => Reach::Views,
++        };
++        let rows = (offset, bytes_per_row);
++        self.texture_over(
++            descriptor,
++            reach,
++            rows,
++            Unplaced::Refuse {
++                tail_unobserved: true,
++            },
++            Some(fence),
++        )
+     }
+ 
+     /// `newTiledTextureWithDescriptor:offset:bytesPerRow:`, a form of Metal's buffer that is not
+@@ -13705,6 +13809,33 @@ mod explicit_in_block_tests {
+         );
+     }
+ 
++    #[test]
++    fn unfit_explicit_in_block_allows_tail_unobserved_within_rest() {
++        let laid = vk::SubresourceLayout {
++            offset: 0,
++            size: 294_912,
++            row_pitch: 1536,
++            array_pitch: 0,
++            depth_pitch: 0,
++        };
++        let padded = vk::MemoryRequirements {
++            size: 294_912 + 4096,
++            alignment: 64,
++            memory_type_bits: 0b11,
++        };
++        let rest = 294_912 + 16384;
++        let with_tail = bind_in_block(0x10000, 0x200000, Some(rest), Some(rest));
++        assert_eq!(unfit_explicit_in_block(&laid, &padded, false, with_tail), None);
++
++        let too_small_rest = 294_912 + 2048;
++        let short_tail =
++            bind_in_block(0x10000, 0x200000, Some(too_small_rest), Some(too_small_rest));
++        assert_eq!(
++            unfit_explicit_in_block(&laid, &padded, false, short_tail),
++            Some(OverCause::RenderReach)
++        );
++    }
++
+     #[test]
+     fn explicit_host_usage_excludes_render_targets_and_storage() {
+         let sampled = vk::ImageUsageFlags::SAMPLED
