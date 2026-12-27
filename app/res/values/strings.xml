@@ -328,6 +328,8 @@
     <string name="settings_mac_orientation_landscape">Landscape</string>
     <string name="settings_mac_orientation_portrait">Portrait</string>
     <string name="settings_refresh">Refresh rate</string>
+    <string name="settings_refresh_120">120 Hz</string>
+    <string name="settings_refresh_120_detail">120 Hz: smoother motion on high-refresh screens</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
     <string name="settings_refresh_60">60 Hz</string>

@@ -275,6 +275,8 @@
     <string name="settings_mac_top_handle_detail">Показать ручку панели быстрого доступа вверху по центру. Скрытие обеих (этой ручки и плавающей кнопки) требует повторного включения одной в настройках для открытия экранной клавиатуры.</string>
     <string name="mac_bar_handle_desc">Открыть панель управления Mac</string>
     <string name="settings_refresh">Частота обновления</string>
+    <string name="settings_refresh_120">120 Гц</string>
+    <string name="settings_refresh_120_detail">120 Гц: максимальная плавность на экранах высокой частоты</string>
     <string name="settings_refresh_auto">Авто</string>
     <string name="settings_refresh_auto_detail">Авто: рисовать с максимальной частотой экрана</string>
     <string name="settings_refresh_60">60 Гц</string>

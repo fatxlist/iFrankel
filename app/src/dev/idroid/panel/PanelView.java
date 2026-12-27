@@ -1972,6 +1972,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
     }
 
+    int targetRefreshHz() {
+        int hz = effectiveHz(saverOn);
+        return hz > 0 ? hz : Gpu.RefreshMode.current(getContext()).hz;
+    }
+
     /**
      * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
      * refreshes so (the slowest that is fast enough, of those as large as the one it is in),

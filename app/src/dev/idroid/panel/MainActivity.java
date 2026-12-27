@@ -190,7 +190,14 @@ public class MainActivity extends Activity {
         float[] altRates = (mode != null && Build.VERSION.SDK_INT >= 31)
                 ? mode.getAlternativeRefreshRates() : null;
         float modeHz = mode != null ? displayModeCeilingHz(mode.getRefreshRate(), altRates) : 0f;
+        int targetHz = panel != null ? panel.targetRefreshHz() : Gpu.RefreshMode.current(this).hz;
+        if (targetHz > 0 && modeHz > targetHz + 1f) {
+            modeHz = targetHz;
+        }
         float liveHz = d.getRefreshRate();
+        if (targetHz > 0 && liveHz > targetHz + 1f) {
+            liveHz = targetHz;
+        }
         if (!(modeHz > 0f || liveHz > 0f)) return;
         int displayId = d.getDisplayId();
         boolean capped = isDisplayRateCapped();

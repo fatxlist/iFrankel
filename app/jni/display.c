@@ -206,7 +206,9 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
-  const int8_t compat = 0;  // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT
+  const int8_t compat = (g_rate > 0.0f && g_rate <= 60.5f)
+      ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
+      : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
   if (set_strategy) {
     set_strategy(t, g_layer->control, g_rate, compat,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);

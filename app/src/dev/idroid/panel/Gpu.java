@@ -972,16 +972,14 @@ final class Gpu {
      * processor). The one source of the guest's --refresh, with allowedRate.
      */
     enum RefreshMode {
-        AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
-        HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
-        HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
+        HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60);
 
         private static final String PREF = "refresh_mode";
         /** The earlier "Limit to 60 Hz" switch: still read, so that a person who set it keeps it. */
         private static final String LEGACY_CAP_60 = "cap-60hz";
         final int label;
         final int detail;
-        /** The limit in Hz; 0 for none. */
         final int hz;
 
         RefreshMode(int label, int detail, int hz) {
@@ -992,9 +990,15 @@ final class Gpu {
 
         static RefreshMode current(Context c) {
             String saved = WatchSettings.string(c, PREF, null);
-            if (saved == null) return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
+            if (saved == null) {
+                if (WatchSettings.flag(c, LEGACY_CAP_60, false)) return HZ60;
+                return allowedRate(c, false) >= 115f ? HZ120 : HZ60;
+            }
+            if ("HZ120".equals(saved)) return HZ120;
+            if ("HZ60".equals(saved) || "HZ30".equals(saved)) return HZ60;
+            if ("AUTO".equals(saved)) return allowedRate(c, false) >= 115f ? HZ120 : HZ60;
             try { return valueOf(saved); }
-            catch (IllegalArgumentException e) { return AUTO; }
+            catch (IllegalArgumentException e) { return HZ60; }
         }
 
         void save(Context c) {
@@ -1004,10 +1008,10 @@ final class Gpu {
 
     /**
      * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
-     * selected ceiling bounded by the screen, including equality; Auto remains 0.
+     * selected ceiling capped at 60 Hz and bounded by the screen.
      */
     static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+        int limit = Math.min(RefreshMode.current(c).hz, 60);
         if (limit <= 0) return 0;
         float rate = Math.min(limit, allowedRate(c, false));
         return rate >= 10 ? Math.round(rate) : 0;
