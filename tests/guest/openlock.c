@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "darwin27_compat.h"
 
 static int opened, open_error;
 static void *writer(void *name) {

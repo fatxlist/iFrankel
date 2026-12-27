@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "darwin27_compat.h"
 
 struct race {
   int fd, replacement, use_dup3;

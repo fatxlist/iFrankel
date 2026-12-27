@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../guest/darwin27_compat.h"
 
 // One observation. Keys are unique within a test; values hold only what every run on every
 // machine repeats (no port names, addresses, pids, times).

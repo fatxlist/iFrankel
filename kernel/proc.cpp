@@ -2152,27 +2152,15 @@ ShedLevels shed_levels(long total_kb) {
   return l;
 }
 
-bool shed_daemons_for_swap(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb) {
-  if (total_kb <= 0 || avail_kb < 0 || swap_total_kb <= swap_free_kb || swap_free_kb < 0)
-    return false;
-  const long pct = static_cast<long>(static_cast<__int128>(avail_kb) * 100 / total_kb);
-  const long swap_pct =
-      static_cast<long>(static_cast<__int128>(swap_total_kb - swap_free_kb) * 100 / total_kb);
-  const ShedLevels levels = shed_levels(total_kb);
-  const long high_swap_pct = std::min(34L, std::max(levels.ondemand_pct + 4, 16L));
-  return (swap_pct >= 50 && pct < high_swap_pct) || (swap_pct >= 35 && pct < levels.ondemand_pct);
-}
-
-int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy,
-              bool swap_daemons, bool allow_early_appex) {
+int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
-    if (is_early_shed_appex(path)) return allow_early_appex ? 0 : -1;  // on-demand: restarted when asked again
+    if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
-  if ((pct < levels.severe_pct || swap_daemons) && !is_protected_daemon(path) &&
+  if (pct < levels.severe_pct && !is_protected_daemon(path) &&
       gp.find(".app/") == std::string_view::npos &&
       (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
     // a non-core system daemon binary, never an app or protected daemon
@@ -2181,25 +2169,6 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy,
   }
   return -1;
 }
-
-namespace {
-
-int excess_appex_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
-                        int early_appex) {
-  if (total_kb <= 0 || avail_kb < 0) return 0;
-  const long pct = static_cast<long>(static_cast<__int128>(avail_kb) * 100 / total_kb);
-  if (pct >= 35 || early_appex <= 16) return 0;
-  // Above the low-memory threshold, shed only the excess. With 17 live
-  // extensions and high swap use, one brings the count back to 16. A full
-  // batch would give chronod up to seven more extensions to restart.
-  const long used =
-      swap_total_kb > swap_free_kb && swap_free_kb >= 0 ? swap_total_kb - swap_free_kb : 0;
-  const int limit =
-      static_cast<long>(static_cast<__int128>(used) * 100 / total_kb) >= 25 ? 16 : 32;
-  return std::clamp(early_appex - limit, 0, 8);
-}
-
-}  // namespace
 
 bool may_shed_suspended(const char* path) {
   if (!path || is_protected_daemon(path)) return false;
@@ -2241,10 +2210,14 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   const ShedLevels levels = shed_levels(total_kb);
   if (pct < levels.severe_pct) return 16;
   if (pct < levels.ondemand_pct) return 8;
-  const bool swap_daemons = shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
-  const int appex_budget =
-      excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  return std::max(appex_budget, swap_daemons ? 8 : 0);
+  if (pct >= 35 || early_appex <= 16) return 0;
+  // Above the low-memory threshold, shed only the excess. With 17 live
+  // extensions and high swap use, one brings the count back to 16. A full
+  // batch would give chronod up to seven more extensions to restart.
+  const long used =
+      swap_total_kb > swap_free_kb && swap_free_kb >= 0 ? swap_total_kb - swap_free_kb : 0;
+  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
+  return std::clamp(early_appex - limit, 0, 8);
 }
 
 SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_total_kb,
@@ -2602,12 +2575,11 @@ namespace {
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
 // is not killed as an idle one. Returns whether it was killed.
 bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels,
-                 int64_t now, bool allow_idle_daemon = false, bool swap_daemons = false,
-                 bool allow_early_appex = true) {
+                 int64_t now, bool allow_idle_daemon = false) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  int still = shed_tier(p->path, pct, levels, p->dirty.busy(now), swap_daemons, allow_early_appex);
+  int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
   if (still < 0 && allow_idle_daemon &&
       is_early_shed_idle_daemon(p->path, p->dirty, now, p->memstat)) {
     still = 1;
@@ -2789,13 +2761,6 @@ void shed_under_pressure() {
       shed_suspended_apps(now, pct, levels, total_kb, avail_kb, swap_total_kb, swap_free_kb) && !critical)
     return;
   if (orig_budget <= 0 && sp.swap_budget <= 0 && iep.budget <= 0) return;
-  const bool swap_daemons =
-      shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
-  const int appex_cap =
-      pct < levels.ondemand_pct
-          ? orig_budget
-          : excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  const bool allow_early_appex = appex_cap > 0;
 
   struct Victim {
     int32_t pid;
@@ -2841,7 +2806,7 @@ void shed_under_pressure() {
         ++nsusp;
         continue;
       }
-      int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now), swap_daemons, allow_early_appex);
+      int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
       bool from_swap_policy = false;
       if (tier < 0 && sp.shed_idle_daemons &&
           is_early_shed_idle_daemon(p.path, p.dirty, now, p.memstat)) {
@@ -2964,8 +2929,7 @@ void shed_under_pressure() {
         continue;
       }
       if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now,
-                       victims[i].from_swap_policy && sp.shed_idle_daemons, swap_daemons,
-                       allow_early_appex)) {
+                       victims[i].from_swap_policy && sp.shed_idle_daemons)) {
         continue;
       }
       if (charge_swap) {
