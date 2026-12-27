@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:21:53 +0400
+Subject: [PATCH] Runtime: restore 160 MiB idle long bound and guard
+ RAM-pressure shedding with 500 ms idle age
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 76 ++++++++++++++---------
+ 1 file changed, 47 insertions(+), 29 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c6b7e01deb2af8cd6a59c0bac19bcaf039643bf3..ed9e89fae2a53b65115423e5ba13de9bf8c50f1f 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -105,16 +105,18 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
+ /// oldest of them but the newest, whatever its age, once the work committed before it went idle
+ /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
+-/// program that takes one long length again each frame keeps it whatever its length. 112 MiB,
+-/// seven units (lowered from 160 MiB to curb peak Private pool retention under mobile RAM pressure
+-/// while keeping 2 large 48-56 MiB allocations across frames to avoid free/remake thrashing).
+-pub(crate) const IDLE_LONG_BYTES: u64 = 112 << 20;
++/// program that takes one long length again each frame keeps it whatever its length. 160 MiB,
++/// ten units. Under host RAM pressure (`idle_pressure_policy`), tighter bounds apply only to
++/// allocations idle for at least `PRESSURE_MIN_IDLE_NANOS` so active frames never thrash.
++pub(crate) const IDLE_LONG_BYTES: u64 = 160 << 20;
+ 
+ /// Host RAM pressure thresholds (Android/Linux `/proc/meminfo` `MemAvailable`) for shedding idle
+ /// pool allocations before system jetsam triggers synchronous OOM retries on `vkQueueSubmit`.
+-const PRESSURE_MODERATE_AVAIL: u64 = 1024 << 20;
+-const PRESSURE_HIGH_AVAIL: u64 = 512 << 20;
+-const IDLE_LONG_BYTES_MODERATE: u64 = 48 << 20;
++const PRESSURE_MODERATE_AVAIL: u64 = 768 << 20;
++const PRESSURE_HIGH_AVAIL: u64 = 384 << 20;
++const IDLE_LONG_BYTES_MODERATE: u64 = 96 << 20;
++const IDLE_LONG_BYTES_HIGH: u64 = 32 << 20;
++const PRESSURE_MIN_IDLE_NANOS: u64 = 500_000_000;
+ const MEMINFO_CACHE_NANOS: u64 = 250_000_000;
+ 
+ /// Parses `MemAvailable: <KiB> kB` from `/proc/meminfo` content, returning bytes.
+@@ -128,12 +130,17 @@ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+     None
+ }
+ 
+-/// Returns `(idle_long_limit_bytes, shed_idle_units)` for the given host `MemAvailable` bytes.
+-fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool) {
++/// Returns `(idle_long_limit_bytes, shed_idle_units, pressure_min_idle_nanos)` for the given host
++/// `MemAvailable` bytes.
++fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool, u64) {
+     match mem_avail {
+-        Some(avail) if avail < PRESSURE_HIGH_AVAIL => (0, true),
+-        Some(avail) if avail < PRESSURE_MODERATE_AVAIL => (IDLE_LONG_BYTES_MODERATE, false),
+-        _ => (IDLE_LONG_BYTES, false),
++        Some(avail) if avail < PRESSURE_HIGH_AVAIL => {
++            (IDLE_LONG_BYTES_HIGH, true, PRESSURE_MIN_IDLE_NANOS)
++        }
++        Some(avail) if avail < PRESSURE_MODERATE_AVAIL => {
++            (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++        }
++        _ => (IDLE_LONG_BYTES, false, 0),
+     }
+ }
+ 
+@@ -2956,10 +2963,10 @@ impl Pool {
+             Pass::Short => Rule::Free(memory, Cause::Short),
+             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
+             Pass::At(now) => {
+-                let (long_bound, shed_units) =
++                let (long_bound, shed_units, min_idle_nanos) =
+                     idle_pressure_policy(host_mem_available_bytes(now.at));
+                 match (
+-                    state.over_bound_with(class, long_bound, shed_units),
++                    state.over_bound_with(class, now.at, long_bound, shed_units, min_idle_nanos),
+                     idle_due(since, now),
+                 ) {
+                     (Some(long), _) => Rule::Free(long, Cause::OverBound),
+@@ -3634,8 +3641,10 @@ impl State {
+     fn over_bound_with(
+         &self,
+         class: MemoryClass,
++        now_ns: u64,
+         limit: u64,
+         shed_units: bool,
++        min_idle_nanos: u64,
+     ) -> Option<vk::DeviceMemory> {
+         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
+             allocation.live == 0 && !allocation.retiring && !allocation.unit()
+@@ -3645,17 +3654,23 @@ impl State {
+             let age =
+                 |allocation: &&Allocation| (allocation.idle_since.at, allocation.idle_since.events);
+             let oldest = idle_long.clone().min_by_key(age)?;
+-            if limit == 0 {
+-                return Some(oldest.memory);
+-            }
+             let newest = idle_long.max_by_key(age)?;
+-            return (oldest.memory != newest.memory).then_some(oldest.memory);
++            if oldest.memory != newest.memory {
++                // Normal over-bound (> IDLE_LONG_BYTES) frees immediately as before;
++                // RAM-pressure tightening only sheds blocks idle for at least min_idle_nanos.
++                if bytes > IDLE_LONG_BYTES
++                    || now_ns.saturating_sub(oldest.idle_since.at) >= min_idle_nanos
++                {
++                    return Some(oldest.memory);
++                }
++            }
+         }
+         if shed_units {
+-            return self
+-                .aging(class, Pass::At(Stamp::default()))
+-                .0
+-                .map(|(_, memory)| memory);
++            if let Some((since, memory)) = self.aging(class, Pass::At(Stamp::default())).0 {
++                if now_ns.saturating_sub(since.at) >= min_idle_nanos {
++                    return Some(memory);
++                }
++            }
+         }
+         None
+     }
+@@ -3664,7 +3679,7 @@ impl State {
+     /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
+     #[allow(dead_code)]
+     fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
+-        self.over_bound_with(class, IDLE_LONG_BYTES, false)
++        self.over_bound_with(class, 0, IDLE_LONG_BYTES, false, 0)
+     }
+ 
+     /// Takes the allocation of `class` whose memory is `memory` out of the pool, for the caller to
+@@ -5854,15 +5869,18 @@ mod pressure_tests {
+ 
+     #[test]
+     fn idle_pressure_policy_tiers() {
+-        assert_eq!(idle_pressure_policy(None), (IDLE_LONG_BYTES, false));
++        assert_eq!(idle_pressure_policy(None), (IDLE_LONG_BYTES, false, 0));
+         assert_eq!(
+-            idle_pressure_policy(Some(2048 << 20)),
+-            (IDLE_LONG_BYTES, false)
++            idle_pressure_policy(Some(768 << 20)),
++            (IDLE_LONG_BYTES, false, 0)
+         );
+         assert_eq!(
+-            idle_pressure_policy(Some(768 << 20)),
+-            (IDLE_LONG_BYTES_MODERATE, false)
++            idle_pressure_policy(Some(512 << 20)),
++            (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++        );
++        assert_eq!(
++            idle_pressure_policy(Some(320 << 20)),
++            (IDLE_LONG_BYTES_HIGH, true, PRESSURE_MIN_IDLE_NANOS)
+         );
+-        assert_eq!(idle_pressure_policy(Some(320 << 20)), (0, true));
+     }
+ }
