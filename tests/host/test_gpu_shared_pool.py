@@ -101,6 +101,8 @@ std::string g_host = "@pool-test";
 std::mutex g_lock, g_connect_lock, g_ordered_lock, g_plain_lock, g_ram_lock, g_calls_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
+bool g_ram_polling = false;
+bool g_ram_dma_heap = false;
 struct CallStats {};
 CallStats g_calls{};
 std::vector<int> g_idle, g_busy, g_connecting;

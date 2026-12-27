@@ -71,7 +71,9 @@ struct Queue {
 };
 struct Client { uint64_t context = 1; std::string name; std::vector<Queue> queues; };
 struct SurfaceBlock {
-  uint64_t offset = 0, serial = 1, cpu_gen = 0;
+  uint64_t offset = 0, serial = 1, cpu_gen = 0, ram_offset = 0, length = 0;
+  uint32_t owner_context = 0;
+  bool deferred = false;
   bool making = false, releasing = false, syncing = false, written = false;
   SurfaceWrites::List writes;
 };
@@ -84,7 +86,11 @@ struct Host {
   SurfaceWrites surface_writes_;
   uint64_t region_words[8] = {};
   volatile uint8_t* region_ = reinterpret_cast<volatile uint8_t*>(region_words);
-  uint64_t surface_locks_ = 0, surface_downloads_ = 0;
+  uint64_t surface_locks_ = 0, surface_downloads_ = 0, surface_attached_ = 0;
+  template <class Gone>
+  int32_t attach_deferred_pages(uint32_t, uint64_t, uint64_t, uint64_t, Gone) {
+    return kIOReturnSuccess;
+  }
   std::mutex trace_lock_;
   uint64_t trace_base_ns_ = 0;
   std::map<std::pair<uint64_t, uint64_t>, std::string> posted_text_;
