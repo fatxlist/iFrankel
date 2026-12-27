@@ -285,11 +285,7 @@ jobs:
                      AppCrashesTest \
                      CameraSelectionTest CameraLensGeometryTest CameraFlashTest \
                      PenStateTest \
-<<<<<<< ours
-                     BootStatsTest GpuCacheKeyTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest CameraFlashTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
-=======
-                     BootStatsTest GpuCacheKeyTest GpuDriverOrderTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
->>>>>>> theirs
+                     BootStatsTest GpuCacheKeyTest GpuDriverOrderTest LocalSocketInputTest BootWaitTest CameraYuvTest CameraMeteringTest CameraFlashTest ExitSummaryTest HapticDetectorTest RichTapWorkerTest NetworkReportTest \
                      UpdateSiteTest UpdateFeedTest UpdateVersionTest NetworkSummaryTest ThermalSnapshotTest MacKeyMapCharTest PhantomGuideTest BatteryPromptTest LockScreenTest CellularMappingTest BluetoothSbcTest BluetoothRfcommTest PinTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"
           done
