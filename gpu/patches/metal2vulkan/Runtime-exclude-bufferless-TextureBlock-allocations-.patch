@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:30:55 +0400
+Subject: [PATCH] Runtime: exclude bufferless TextureBlock allocations from
+ Private BDA pressure policy
+
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 96 ++++++++++++++++++++---
+ 1 file changed, 83 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 82be653cdc34603da9f5535d00e143ad91df1481..8d888dc3363b9198881e8f83070475c4c901f296 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -126,10 +126,11 @@ const IDLE_LONG_BYTES_HIGH: u64 = 32 << 20;
+ const PRESSURE_MIN_IDLE_NANOS: u64 = 500_000_000;
+ const MEMINFO_CACHE_NANOS: u64 = 250_000_000;
+ 
+-/// Soft ceilings for `MemoryClass::Private` total allocated bytes (live texture blocks + idle pool
+-/// allocations). PowerVR hits an internal ~900-950 MiB limit well before host `/proc/meminfo`
+-/// runs low, so shedding idle Private allocations proactively avoids synchronous `Pass::Short`
+-/// stalls on `vkQueueSubmit`.
++/// Soft ceilings for buffer-backed (`VkBuffer`/BDA) `MemoryClass::Private` allocated bytes,
++/// excluding bufferless `Site::TextureBlock` allocations that do not consume PowerVR's BDA VA
++/// heap. PowerVR hits an internal ~900-950 MiB limit well before host `/proc/meminfo` runs low, so
++/// shedding idle Private allocations proactively avoids synchronous `Pass::Short` stalls on
++/// `vkQueueSubmit`.
+ const POOL_SOFT_MODERATE_BYTES: u64 = 640 << 20;
+ const POOL_SOFT_HIGH_BYTES: u64 = 768 << 20;
+ const POOL_SOFT_CRITICAL_BYTES: u64 = 880 << 20;
+@@ -160,8 +161,9 @@ fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool, Option<u64>) {
+     }
+ }
+ 
+-/// Returns `(idle_long_limit_bytes, shed_idle_units, pressure_min_idle_nanos)` for `Private`
+-/// pool total allocated bytes (`None` when no pressure tier is active).
++/// Returns `(idle_long_limit_bytes, shed_idle_units, pressure_min_idle_nanos)` for buffer-backed
++/// (`VkBuffer`/BDA) `Private` pool allocated bytes, excluding bufferless `Site::TextureBlock`
++/// allocations (`None` when no pressure tier is active).
+ fn private_pool_pressure_policy(private_bytes: u64) -> (u64, bool, Option<u64>) {
+     if private_bytes >= POOL_SOFT_CRITICAL_BYTES {
+         (IDLE_LONG_BYTES_HIGH, true, Some(POOL_CRITICAL_MIN_IDLE_NANOS))
+@@ -2924,11 +2926,7 @@ impl Pool {
+         let mut state = self.lock();
+         state.push(allocation);
+         if class == MemoryClass::Private && state.shares[class.index()].idle > 0 {
+-            let private_bytes: u64 = state.allocations[class.index()]
+-                .iter()
+-                .map(|a| a.len)
+-                .sum();
+-            if private_bytes >= POOL_SOFT_CRITICAL_BYTES {
++            if state.private_bda_bytes() >= POOL_SOFT_CRITICAL_BYTES {
+                 self.wake(&mut state);
+             }
+         }
+@@ -3081,10 +3079,9 @@ impl Pool {
+             Pass::At(now) => {
+                 let ram_policy = idle_pressure_policy(host_mem_available_bytes(now.at));
+                 let (long_bound, shed_units, min_idle_nanos) = if class == MemoryClass::Private {
+-                    let private_bytes: u64 = allocations.iter().map(|allocation| allocation.len).sum();
+                     combine_pressure_policies(
+                         ram_policy,
+-                        private_pool_pressure_policy(private_bytes),
++                        private_pool_pressure_policy(state.private_bda_bytes()),
+                     )
+                 } else {
+                     ram_policy
+@@ -3778,6 +3775,16 @@ impl State {
+     /// the call wants. In a quiet `pass` ([`Pass::Quiet`]) a class that holds a block keeps its
+     /// reserve, so the take that ends the quiet lands in memory made ahead, and a class that holds
+     /// none has no reserve, and the rule weighs every idle allocation of it.
++    /// Total bytes held by buffer-backed (`VkBuffer`/BDA) `Private` allocations.
++    /// Bufferless `Site::TextureBlock` allocations do not consume PowerVR's BDA VA heap.
++    fn private_bda_bytes(&self) -> u64 {
++        self.allocations[MemoryClass::Private.index()]
++            .iter()
++            .filter(|allocation| allocation.has_buffer())
++            .map(|allocation| allocation.len)
++            .sum()
++    }
++
+     fn aging(&self, class: MemoryClass, pass: Pass) -> (Option<(Stamp, vk::DeviceMemory)>, u64) {
+         let index = class.index();
+         let idle = (self.allocations[index].iter())
+@@ -6353,4 +6360,67 @@ mod dmabuf_fit_tests {
+         assert_eq!(buf_carve.allocation, AllocationId(10));
+         assert!(!state.whole(MemoryClass::Private));
+     }
++
++    #[test]
++    fn private_bda_bytes_excludes_bufferless_texture_blocks() {
++        let pool = Pool::new(None, Counters::new(), 64 << 10, 64 << 10);
++        let mut state = pool.lock();
++        let make_private = |id: u64, has_buffer: bool| Allocation {
++            id: AllocationId(id),
++            class: MemoryClass::Private,
++            memory: vk::DeviceMemory::from_raw(id),
++            buffer: if has_buffer {
++                vk::Buffer::from_raw(id)
++            } else {
++                vk::Buffer::null()
++            },
++            address: if has_buffer {
++                id * PRIVATE_ALLOCATION_LEN
++            } else {
++                0
++            },
++            opaque: Opaque::default(),
++            len: PRIVATE_ALLOCATION_LEN,
++            mapping: None,
++            dmabuf: None,
++            device_local: true,
++            memory_type: 0,
++            exported_dmabuf: false,
++            spilled: false,
++            free: Ranges::new(PRIVATE_ALLOCATION_LEN),
++            live: 0,
++            placed: 0,
++            texture: !has_buffer,
++            idle_since: Stamp { at: id, events: id },
++            wait: Wait::Progress(0),
++            made: (0, 0),
++            retiring: false,
++            reused: false,
++            ahead: false,
++        };
++
++        state.push(make_private(1, true));
++        for id in 2..=33 {
++            state.push(make_private(id, false));
++        }
++        assert_eq!(state.private_bda_bytes(), PRIVATE_ALLOCATION_LEN);
++        assert_eq!(
++            private_pool_pressure_policy(state.private_bda_bytes()),
++            (IDLE_LONG_BYTES, false, None)
++        );
++
++        let needed = (POOL_SOFT_CRITICAL_BYTES / PRIVATE_ALLOCATION_LEN) as u64;
++        for id in 100..(100 + needed) {
++            state.push(make_private(id, true));
++        }
++        assert!(state.private_bda_bytes() >= POOL_SOFT_CRITICAL_BYTES);
++        assert_eq!(
++            private_pool_pressure_policy(state.private_bda_bytes()),
++            (
++                IDLE_LONG_BYTES_HIGH,
++                true,
++                Some(POOL_CRITICAL_MIN_IDLE_NANOS)
++            )
++        );
++    }
+ }
