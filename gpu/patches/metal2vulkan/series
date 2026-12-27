@@ -114,3 +114,7 @@ Runtime-persist-render-records-for-draw-bound-and-in.patch
 Runtime-persist-and-pre-warm-observed-line-and-point.patch
 Runtime-skip-m2v-form-helper-thread-when-pipeline-cr.patch
 Runtime-raise-Private-pool-unit-to-32-MiB-and-widen-.patch
+AIR-translate-scalar-OpenGL-ES-air.mod.f32.patch
+Runtime-add-bounded-in-memory-LRU-cache-for-render-r.patch
+Runtime-shed-idle-Private-pool-allocations-past-640-.patch
+Runtime-record-per-source-Shared-reach-byte-breakdow.patch

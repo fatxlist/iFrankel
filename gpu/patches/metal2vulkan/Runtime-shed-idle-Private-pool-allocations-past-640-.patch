@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:13:48 +0400
+Subject: [PATCH] Runtime: shed idle Private pool allocations past 640/768 MiB
+ soft ceilings
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 86 ++++++++++++++++++++++-
+ 1 file changed, 84 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index cf4c3ea964d4d903cff1b3323461bbcea10dab21..adf1a7f6ce31e8bd8769c5f51cd1b1bdca743333 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -126,6 +126,13 @@ const IDLE_LONG_BYTES_HIGH: u64 = 32 << 20;
+ const PRESSURE_MIN_IDLE_NANOS: u64 = 500_000_000;
+ const MEMINFO_CACHE_NANOS: u64 = 250_000_000;
+ 
++/// Soft ceilings for `MemoryClass::Private` total allocated bytes (live texture blocks + idle pool
++/// allocations). PowerVR hits an internal ~900-950 MiB limit well before host `/proc/meminfo`
++/// runs low, so shedding idle Private allocations proactively avoids synchronous `Pass::Short`
++/// stalls on `vkQueueSubmit`.
++const POOL_SOFT_MODERATE_BYTES: u64 = 640 << 20;
++const POOL_SOFT_HIGH_BYTES: u64 = 768 << 20;
++
+ /// Parses `MemAvailable: <KiB> kB` from `/proc/meminfo` content, returning bytes.
+ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+     for line in meminfo.lines() {
+@@ -151,6 +158,31 @@ fn idle_pressure_policy(mem_avail: Option<u64>) -> (u64, bool, u64) {
+     }
+ }
+ 
++/// Returns `(idle_long_limit_bytes, shed_idle_units, pressure_min_idle_nanos)` for `Private`
++/// pool total allocated bytes.
++fn private_pool_pressure_policy(private_bytes: u64) -> (u64, bool, u64) {
++    if private_bytes >= POOL_SOFT_HIGH_BYTES {
++        (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++    } else if private_bytes >= POOL_SOFT_MODERATE_BYTES {
++        (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++    } else {
++        (IDLE_LONG_BYTES, false, 0)
++    }
++}
++
++/// Picks the stricter bound, enables unit shedding if either tier requests it, and takes the
++/// shortest non-zero minimum idle age from active pressure tiers.
++fn combine_pressure_policies(a: (u64, bool, u64), b: (u64, bool, u64)) -> (u64, bool, u64) {
++    let limit = a.0.min(b.0);
++    let shed = a.1 || b.1;
++    let min_idle = match (a.2, b.2) {
++        (0, y) => y,
++        (x, 0) => x,
++        (x, y) => x.min(y),
++    };
++    (limit, shed, min_idle)
++}
++
+ /// Reads host `MemAvailable` bytes at most once per [`MEMINFO_CACHE_NANOS`] (background thread).
+ #[cfg(any(target_os = "android", target_os = "linux"))]
+ fn host_mem_available_bytes(now_ns: u64) -> Option<u64> {
+@@ -3024,14 +3056,34 @@ impl Pool {
+             Pass::Short => Rule::Free(memory, Cause::Short),
+             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
+             Pass::At(now) => {
+-                let (long_bound, shed_units, min_idle_nanos) =
+-                    idle_pressure_policy(host_mem_available_bytes(now.at));
++                let ram_policy = idle_pressure_policy(host_mem_available_bytes(now.at));
++                let (long_bound, shed_units, min_idle_nanos) = if class == MemoryClass::Private {
++                    let private_bytes: u64 = allocations.iter().map(|allocation| allocation.len).sum();
++                    combine_pressure_policies(
++                        ram_policy,
++                        private_pool_pressure_policy(private_bytes),
++                    )
++                } else {
++                    ram_policy
++                };
+                 match (
+                     state.over_bound_with(class, now.at, long_bound, shed_units, min_idle_nanos),
+                     idle_due(since, now),
+                 ) {
+                     (Some(long), _) => Rule::Free(long, Cause::OverBound),
+                     (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
++                    (None, due) if shed_units => {
++                        let target = since.at.saturating_add(min_idle_nanos);
++                        let wake = if now.at < target {
++                            Wake::of(due).min(Wake {
++                                at: Some(target),
++                                events: None,
++                            })
++                        } else {
++                            Wake::of(due)
++                        };
++                        Rule::KeepUntil(wake)
++                    }
+                     (None, due) => Rule::KeepUntil(Wake::of(due)),
+                 }
+             }
+@@ -6018,6 +6070,36 @@ mod pressure_tests {
+             (IDLE_LONG_BYTES_HIGH, true, PRESSURE_MIN_IDLE_NANOS)
+         );
+     }
++
++    #[test]
++    fn private_pool_pressure_policy_tiers_and_combine() {
++        assert_eq!(
++            private_pool_pressure_policy(512 << 20),
++            (IDLE_LONG_BYTES, false, 0)
++        );
++        assert_eq!(
++            private_pool_pressure_policy(POOL_SOFT_MODERATE_BYTES),
++            (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS)
++        );
++        assert_eq!(
++            private_pool_pressure_policy(POOL_SOFT_HIGH_BYTES),
++            (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++        );
++        assert_eq!(
++            combine_pressure_policies(
++                (IDLE_LONG_BYTES, false, 0),
++                (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++            ),
++            (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++        );
++        assert_eq!(
++            combine_pressure_policies(
++                (IDLE_LONG_BYTES_MODERATE, false, PRESSURE_MIN_IDLE_NANOS),
++                (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++            ),
++            (IDLE_LONG_BYTES_HIGH, true, IDLE_AGE_NANOS)
++        );
++    }
+ }
+ 
+ #[cfg(all(test, unix))]

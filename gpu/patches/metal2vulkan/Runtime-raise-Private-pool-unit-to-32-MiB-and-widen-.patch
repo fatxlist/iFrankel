@@ -1,37 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: weishu <twsxtd@gmail.com>
-Date: Sun, 27 Dec 2026 17:23:06 +0800
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:08:15 +0400
 Subject: [PATCH] Runtime: raise Private pool unit to 32 MiB and widen active
  idle event window
 
-On 3x Retina displays (e.g. 1170x2550), 64-bpp HDR/XR/Float16 render
-targets require 23.25 MiB (24,379,392 B), exceeding the 16 MiB
-ALLOCATION_LEN unit. As a result, Places::place could not carve them
-from pooled units, Pool::await_unit skipped waiting, m2v-blocks never
-pre-allocated them, and idle eviction after 250 ms / 1,024 events freed
-them between short animations and app launches (rt-private-remade-after-
-frees 82-101), causing 25-87 ms synchronous vkAllocateMemory stalls on
-ring-0 threads that blocked backboardd's kEventExport and command buffer
-submission.
-
-Raise MemoryClass::Private's allocation unit to 32 MiB
-(PRIVATE_ALLOCATION_LEN) while keeping MemoryClass::Shared at 16 MiB so
-guest Shared pool slabs keep their 16 MiB granularity, update Pool and
-Counters to use class.block_len() instead of hardcoded ALLOCATION_LEN,
-bump replay CAPTURE_VERSION to 2, and widen IDLE_EVENTS from 1,024 to
-4,096 so recently freed units stay warm across active 120 Hz bursts
-while QUIET_NANOS (1 s) still reclaims idle allocations once quiet.
-
-Upstream-Status: Pending
-Signed-off-by: weishu <twsxtd@gmail.com>
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/counters.rs   |  7 +-
- crates/metal2vulkan-runtime/src/memory.rs     | 94 +++++++++++++++----
+ crates/metal2vulkan-runtime/src/memory.rs     | 96 +++++++++++++++----
  crates/metal2vulkan-runtime/src/replay.rs     |  2 +-
  .../src/tests/capture_replay.rs               | 38 +++++---
  crates/metal2vulkan-runtime/src/tests/idle.rs | 11 ++-
  .../src/tests/retirement.rs                   |  8 +-
- 6 files changed, 117 insertions(+), 43 deletions(-)
+ 6 files changed, 117 insertions(+), 45 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
 index 2bd3014358bcf96e270812a8cb2873a07baf0608..7c3a83873e669db9520b5546733d6ccf3eb5308a 100644
@@ -53,7 +34,7 @@ index 2bd3014358bcf96e270812a8cb2873a07baf0608..7c3a83873e669db9520b5546733d6ccf
              false => {
                  1 + (MAKE_LENS_MIB.iter())
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0500c2254 100644
+index d15c6933419f5913ca1761f0f4832311a9776ac0..cf4c3ea964d4d903cff1b3323461bbcea10dab21 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -43,6 +43,12 @@ use std::time::{Duration, Instant};
@@ -69,11 +50,13 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
  /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
  /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
  /// granularity with another, so a block of buffers lies beside a block of optimal images.
-@@ -84,7 +90,10 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
- /// length about two frames after it gave the length back. Both bounds must pass, so every free of
- /// this rule is one that the idle age alone also makes: a device fast enough to run more than
- /// these events within the idle age frees nothing sooner than the idle age frees it.
--pub(crate) const IDLE_EVENTS: u64 = 1024;
+@@ -79,9 +85,10 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ /// these events keeps its allocation however slowly the device runs each frame, where a rule of
+ /// time alone frees on a slow device what its next frame takes.
+ ///
+-/// 512: lowered from 1,024 to release idle allocations sooner on memory-constrained mobile hosts
+-/// (~5-8 frames on a UI burst) without thrashing per-frame reuse.
+-pub(crate) const IDLE_EVENTS: u64 = 512;
 +/// 4,096: keeps recently freed unit allocations warm across active multi-frame bursts (such as
 +/// 120 Hz app-launch/home animations) while `QUIET_NANOS` still reclaims idle allocations once the
 +/// device becomes quiet.
@@ -81,7 +64,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
  
  /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
  /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
-@@ -340,7 +349,7 @@ impl MemoryClass {
+@@ -396,7 +403,7 @@ impl MemoryClass {
      const ALL: [MemoryClass; 2] = [MemoryClass::Private, MemoryClass::Shared];
  
      /// No Metal counterpart: the length of the allocations the device makes for the class ahead
@@ -90,7 +73,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
      ///
      /// A [`Device::take_block`](crate::Device::take_block) is a range of one of the class's
      /// allocations, the first with room; the block-maker thread makes another while none of the
-@@ -348,7 +357,10 @@ impl MemoryClass {
+@@ -404,7 +411,10 @@ impl MemoryClass {
      /// allocation of this length, which later takes share, or of its own where it is longer, which
      /// only later takes of that length share.
      pub const fn block_len(self) -> u64 {
@@ -102,7 +85,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
      }
  
      /// The gauge of the bytes of the class's live allocations.
-@@ -1106,11 +1118,11 @@ struct Allocation {
+@@ -1162,11 +1172,11 @@ struct Allocation {
  }
  
  impl Allocation {
@@ -118,7 +101,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
      }
  
      /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
-@@ -2590,7 +2602,7 @@ impl Pool {
+@@ -2646,7 +2656,7 @@ impl Pool {
              if texture
                  && !state.unmapped
                  && state.shares[index].idle >= len
@@ -127,7 +110,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
              {
                  fit = state.fit(class, len, align, texture, need_dmabuf);
              }
-@@ -2663,7 +2675,7 @@ impl Pool {
+@@ -2719,7 +2729,7 @@ impl Pool {
          started: u64,
          need_dmabuf: bool,
      ) -> Result<Option<Memory>, Error> {
@@ -136,7 +119,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
              return Ok(None);
          }
          let texture = matches!(site, Site::TextureBlock);
-@@ -2743,6 +2755,7 @@ impl Pool {
+@@ -2799,6 +2809,7 @@ impl Pool {
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fn stock_for_test(&self, class: MemoryClass, count: u64) {
          use ash::vk::Handle;
@@ -144,7 +127,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
          let mut state = self.lock();
          for _ in 0..count {
              let id = allocation_number(&mut state);
-@@ -2751,9 +2764,9 @@ impl Pool {
+@@ -2807,9 +2818,9 @@ impl Pool {
                  class,
                  memory: vk::DeviceMemory::from_raw(id.0),
                  buffer: vk::Buffer::from_raw(id.0),
@@ -156,7 +139,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
                  mapping: None,
                  #[cfg(unix)]
                  dmabuf: None,
-@@ -2761,7 +2774,7 @@ impl Pool {
+@@ -2817,7 +2828,7 @@ impl Pool {
                  memory_type: 0,
                  exported_dmabuf: false,
                  spilled: false,
@@ -165,7 +148,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
                  live: 0,
                  placed: 0,
                  texture: false,
-@@ -2789,7 +2802,7 @@ impl Pool {
+@@ -2845,7 +2856,7 @@ impl Pool {
          site: Site,
      ) -> Result<Memory, Error> {
          let started = make.started;
@@ -174,7 +157,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
          let mut allocation =
              make_allocation(core, class, length, Some(site), make.allocation, None)?;
          let made = crate::host_time();
-@@ -3143,11 +3156,11 @@ impl Pool {
+@@ -3206,11 +3217,11 @@ impl Pool {
          let index = class.index();
          // The blocks the pool makes: some bytes at a multiple of the granule, inside a unit
          // allocation, or the whole of a long one ([`own`](Self::own)).
@@ -189,7 +172,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
              }
          };
          let granular = [offset, len, alloc_len].map(|bytes| bytes.is_multiple_of(self.granule));
-@@ -3767,7 +3780,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+@@ -3861,7 +3872,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
  fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
      let started = crate::host_time();
      let id = allocation_number(&mut core.pool.lock());
@@ -198,7 +181,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..c81803e220891ea00f95bb95ee4d84f0
          Ok(allocation) => allocation,
          Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
          Err(_) => return Err(None),
-@@ -5924,4 +5937,51 @@ mod dmabuf_fit_tests {
+@@ -6065,4 +6076,51 @@ mod dmabuf_fit_tests {
          assert_eq!(carve.allocation, AllocationId(3));
          assert!(carve.exported_dmabuf);
      }

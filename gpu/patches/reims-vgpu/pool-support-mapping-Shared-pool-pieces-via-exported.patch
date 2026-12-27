@@ -42,7 +42,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  15 files changed, 370 insertions(+), 15 deletions(-)
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
-index 41042130d22b2c14a740d6e884c66cbd0c62f884..b6d7cb254e0b1e278dda164bcd8502b6de1051ec 100644
+index 9ebbe0f26c2bb14f35a142e116aae1019866bdcd..9d5da6df71cbfcf9917853f2acd886c879504727 100644
 --- a/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ b/crates/reims-vgpu-c/include/reims_vgpu.h
 @@ -524,6 +524,17 @@ typedef void (*RvgGraphicsPoolAddFn)(void *ctx,
@@ -87,7 +87,7 @@ index faf18d4e8a0af25ac522a3eb47475d7144823b43..f276cf03a92413dac4d9cacb46789432
          let config = crate::graphics::RvgGraphicsDeviceConfig {
              struct_size: crate::sized::size_u32::<crate::graphics::RvgGraphicsDeviceConfig>(),
 diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
-index 97e4b08b955d9e1653570d5ffafbc73447a81d97..ed2c4bbdd41388dd1a0828409fe8162321f876ca 100644
+index 75abf217922b56dc0ba5c9ec290328ea47073009..82410c69ee32d142564abf455242ee6d7d1a0aef 100644
 --- a/crates/reims-vgpu-c/src/graphics.rs
 +++ b/crates/reims-vgpu-c/src/graphics.rs
 @@ -12,7 +12,7 @@ use std::sync::Arc;

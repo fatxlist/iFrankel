@@ -58,3 +58,5 @@ rt_platform-expose-per-point-Shared-flush-byte-break.patch
 Vulkan-forward-the-GL-provoking-vertex-mode.patch
 Android-present-directly-via-AHardwareBuffer-and-SYN.patch
 pool-support-mapping-Shared-pool-pieces-via-exported.patch
+guest-rotate-late-resolves-that-need-a-conversion-pa.patch
+rt_platform-expose-per-source-Shared-reach-byte-brea.patch

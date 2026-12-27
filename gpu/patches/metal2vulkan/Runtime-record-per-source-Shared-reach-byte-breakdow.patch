@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:16:57 +0400
+Subject: [PATCH] Runtime: record per-source Shared reach byte breakdown in
+ Ranges::of
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 51 ++++++++++++++++----
+ crates/metal2vulkan-runtime/src/command.rs   | 11 +++--
+ crates/metal2vulkan-runtime/src/counters.rs  | 32 ++++++++++++
+ 3 files changed, 81 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 079619c4c7b306728fcaf18ab75799f1af1d94be..bc863a9b7715e5437f9ed3907516b3774a573d8a 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -290,6 +290,8 @@ impl Recorded {
+ pub(crate) struct Ranges {
+     pub(crate) reached: Vec<Range>,
+     pub(crate) written: Vec<Range>,
++    /// Per-source merged byte totals: `[reads, written, heaps, textures]`.
++    pub(crate) sources: [u64; 4],
+ }
+ 
+ impl Ranges {
+@@ -313,32 +315,61 @@ impl Ranges {
+         let atom = recorded.atom;
+         let mut written = recorded.writes.ranges.clone();
+         let mut reached = recorded.reads.ranges.clone();
++        let mut reads_src = recorded.reads.ranges.clone();
++        let mut written_src = recorded.writes.ranges.clone();
++        let mut heaps_src = Vec::new();
++        let mut textures_src = Vec::new();
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+             if !declared || writes_unbound {
+-                written.extend(range());
++                if let Some(r) = range() {
++                    written.push(r);
++                    heaps_src.push(r);
++                }
+             } else if reads_unbound {
+-                reached.extend(range());
++                if let Some(r) = range() {
++                    reached.push(r);
++                    heaps_src.push(r);
++                }
++            }
++        }
++        for block in read_blocks.iter() {
++            if let Some(r) = Range::of_block(&block.memory, 0, block.memory.len, atom) {
++                reached.push(r);
++                heaps_src.push(r);
+             }
+         }
+-        let read_heaps = (read_blocks.iter())
+-            .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
+-        reached.extend(read_heaps);
+         for texture in kept.textures.iter() {
+-            let range = texture.shared_range(atom);
+-            if writes_unbound && texture.copied_shared() {
+-                written.extend(range);
++            if let Some(range) = texture.shared_range(atom) {
++                if writes_unbound && texture.copied_shared() {
++                    written.push(range);
++                }
++                reached.push(range);
++                textures_src.push(range);
+             }
+-            reached.extend(range);
+         }
+         reached.extend_from_slice(&written);
+         if reached.is_empty() {
+             return None;
+         }
++        merge(&mut reads_src);
++        merge(&mut written_src);
++        merge(&mut heaps_src);
++        merge(&mut textures_src);
++        let sources = [
++            bytes(&reads_src),
++            bytes(&written_src),
++            bytes(&heaps_src),
++            bytes(&textures_src),
++        ];
+         merge(&mut reached);
+         merge(&mut written);
+-        Some(Ranges { reached, written })
++        Some(Ranges {
++            reached,
++            written,
++            sources,
++        })
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index e93401dd33385cfe22f3d06c6d7448843757f82f..42ed140d81ce04a64e8ed52d16594fed23eebbe3 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1984,9 +1984,14 @@ impl Building {
+                 reads_unbound,
+                 writes_unbound,
+             );
+-            held.reach = reach.map(Arc::new);
+-            if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
+-                coherence.committed(reach);
++            if let Some(reach) = reach {
++                core.counters.reach_sources(reach.sources);
++                held.reach = Some(Arc::new(reach));
++                if let Some(coherence) = &core.coherence {
++                    coherence.committed(held.reach.as_ref().unwrap());
++                }
++            } else {
++                held.reach = None;
+             }
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 7c3a83873e669db9520b5546733d6ccf3eb5308a..4d2bce46b1f4cc3b87bf4d5f4a48746ecac7cc2e 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1569,6 +1569,10 @@ struct Atomics {
+     shared_retire_flushed_bytes: AtomicU64,
+     shared_event_flushed_bytes: AtomicU64,
+     shared_staging_flushed_bytes: AtomicU64,
++    shared_reach_reads_bytes: AtomicU64,
++    shared_reach_written_bytes: AtomicU64,
++    shared_reach_heaps_bytes: AtomicU64,
++    shared_reach_textures_bytes: AtomicU64,
+     shared_flush_nanos: AtomicU64,
+     shared_invalidate_nanos: AtomicU64,
+     /// Segment ends whose barrier reaches the host, for the tests.
+@@ -1962,6 +1966,24 @@ impl Counters {
+         self.atomics.submit_infos.fetch_add(infos, Relaxed);
+     }
+ 
++    /// Per-source merged byte totals accumulated at `Ranges::of`:
++    /// `[reads, written, heaps, textures]`.
++    pub(crate) fn reach_sources(&self, sources: [u64; 4]) {
++        let a = &self.atomics;
++        if sources[0] != 0 {
++            a.shared_reach_reads_bytes.fetch_add(sources[0], Relaxed);
++        }
++        if sources[1] != 0 {
++            a.shared_reach_written_bytes.fetch_add(sources[1], Relaxed);
++        }
++        if sources[2] != 0 {
++            a.shared_reach_heaps_bytes.fetch_add(sources[2], Relaxed);
++        }
++        if sources[3] != 0 {
++            a.shared_reach_textures_bytes.fetch_add(sources[3], Relaxed);
++        }
++    }
++
+     /// A `vkFlushMappedMemoryRanges` or `vkInvalidateMappedMemoryRanges` call over `bytes` bytes
+     /// of Shared memory ([`Metrics::shared_flushes`] and the three after it) that took `nanos`
+     /// nanoseconds ([`Metrics::shared_flush_nanos`], [`Metrics::shared_invalidate_nanos`]), a
+@@ -3000,6 +3022,10 @@ impl Counters {
+             shared_retire_flushed_bytes: a.shared_retire_flushed_bytes.load(Relaxed),
+             shared_event_flushed_bytes: a.shared_event_flushed_bytes.load(Relaxed),
+             shared_staging_flushed_bytes: a.shared_staging_flushed_bytes.load(Relaxed),
++            shared_reach_reads_bytes: a.shared_reach_reads_bytes.load(Relaxed),
++            shared_reach_written_bytes: a.shared_reach_written_bytes.load(Relaxed),
++            shared_reach_heaps_bytes: a.shared_reach_heaps_bytes.load(Relaxed),
++            shared_reach_textures_bytes: a.shared_reach_textures_bytes.load(Relaxed),
+             shared_flush_nanos: a.shared_flush_nanos.load(Relaxed),
+             shared_invalidate_nanos: a.shared_invalidate_nanos.load(Relaxed),
+             submit_call_nanos: a.submit_call_nanos.load(Relaxed),
+@@ -3598,6 +3624,12 @@ pub struct Metrics {
+     /// accesses named: the staging span `Texture::replace_region` writes and the staging span
+     /// `Texture::get_bytes` reads (flushed, then invalidated).
+     pub shared_staging_flushed_bytes: u64,
++    /// Per-source merged byte totals accumulated inside `Ranges::of`:
++    /// buffer reads, buffer writes, heap blocks (`blocks` + `read_blocks`), and kept textures.
++    pub shared_reach_reads_bytes: u64,
++    pub shared_reach_written_bytes: u64,
++    pub shared_reach_heaps_bytes: u64,
++    pub shared_reach_textures_bytes: u64,
+     /// No Metal counterpart, the runtime's own measure: the nanoseconds of
+     /// [`host_time`](crate::host_time) the `vkFlushMappedMemoryRanges` calls over Shared memory
+     /// took, from each call to its return, in total: the time inside the driver, on the thread

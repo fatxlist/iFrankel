@@ -57,7 +57,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  create mode 100644 crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
-index 75b04f8b8dee3c1faf8f77c0728f58ade5cf79f2..41042130d22b2c14a740d6e884c66cbd0c62f884 100644
+index 8658650626dc0948f343dce831d8382758933592..9ebbe0f26c2bb14f35a142e116aae1019866bdcd 100644
 --- a/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ b/crates/reims-vgpu-c/include/reims_vgpu.h
 @@ -1079,6 +1079,32 @@ void rvg_android_set_native_window(void *a_native_window);
@@ -1656,10 +1656,10 @@ index 0000000000000000000000000000000000000000..6f172c36fc5867763c8a7c0f6a841eb1
 +    }
 +}
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..00c8729c40501f438df6e369a26fa0a7044caf77 100644
+index e425ff6ef168ad84fa4def2ace7f8aee44d8d88b..467af678bfdccd70953e98868d97c3e8edd4f3f1 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -3244,6 +3244,13 @@ pub(crate) fn shared_options(
+@@ -3260,6 +3260,13 @@ pub(crate) fn shared_options(
          };
          (options.extensions).push(rt::DeviceExtension::with_features(name, wanted, needs));
      }

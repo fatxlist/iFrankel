@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:11:03 +0400
+Subject: [PATCH] Runtime: add bounded in-memory LRU cache for render records
+ and raise compiled cap to 512
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs  | 58 ++++++++++++++++++-----
+ crates/metal2vulkan-runtime/src/render.rs |  1 +
+ 2 files changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 5d2adc064dbcd3931c31efc2a8dd18d1f3b453d1..9a1f43d99ba7675c8480c2348b992149d8505cf7 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -188,6 +188,7 @@ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+ use metal2vulkan::error::PartialThreadgroupsCause;
+ use metal2vulkan::library::CompiledFunction;
+ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
++use std::hash::Hash;
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+@@ -1405,18 +1406,18 @@ pub(crate) fn read_topologies(bytes: &[u8], digest: &Hash256) -> Option<u8> {
+     .then_some(mask)
+ }
+ 
+-/// Bound for the in-memory LRU cache of decoded `CompiledFunction` artifacts on `Caches`.
+-/// Keeps hot vertex/fragment lowerings (and their `LastRelocation` slots) resident across
+-/// pipeline creations without re-reading or re-decoding them from the on-disk store.
+-const COMPILED_CACHE_CAP: usize = 256;
++/// Bounds for the in-memory LRU caches of decoded `CompiledFunction` artifacts and render content
++/// `Lowerings` records on `Caches` (only active when an on-disk store is configured).
++const COMPILED_CACHE_CAP: usize = 512;
++const HOT_RECORDS_CAP: usize = 1024;
+ 
+-struct LruCache<V> {
++struct LruCache<K, V> {
+     cap: usize,
+     tick: u64,
+-    entries: HashMap<Hash256, (u64, V)>,
++    entries: HashMap<K, (u64, V)>,
+ }
+ 
+-impl<V: Clone> LruCache<V> {
++impl<K: Eq + Hash + Copy, V: Clone> LruCache<K, V> {
+     fn new(cap: usize) -> Self {
+         Self {
+             cap,
+@@ -1430,14 +1431,14 @@ impl<V: Clone> LruCache<V> {
+         self.tick
+     }
+ 
+-    fn get(&mut self, key: &Hash256) -> Option<V> {
++    fn get(&mut self, key: &K) -> Option<V> {
+         let tick = self.next_tick();
+         let entry = self.entries.get_mut(key)?;
+         entry.0 = tick;
+         Some(entry.1.clone())
+     }
+ 
+-    fn insert(&mut self, key: Hash256, value: V) {
++    fn insert(&mut self, key: K, value: V) {
+         if self.cap == 0 {
+             return;
+         }
+@@ -1459,6 +1460,10 @@ impl<V: Clone> LruCache<V> {
+         }
+         self.entries.insert(key, (tick, value));
+     }
++
++    fn remove(&mut self, key: &K) {
++        self.entries.remove(key);
++    }
+ }
+ 
+ /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
+@@ -1466,7 +1471,9 @@ impl<V: Clone> LruCache<V> {
+ pub(crate) struct Caches {
+     store: Option<Arc<Store>>,
+     /// In-memory LRU of decoded compiled functions, keyed by `FunctionCompileKey` digest.
+-    compiled: Mutex<LruCache<CompiledFunction>>,
++    compiled: Mutex<LruCache<Hash256, CompiledFunction>>,
++    /// In-memory LRU of render content `Lowerings` records keyed by `(content, extended)`.
++    hot_records: Mutex<LruCache<(Hash256, bool), Lowerings>>,
+     /// The cache directory, where there is one.
+     dir: Option<PathBuf>,
+     /// The device's blob in it, named once the reaper has read the device's header.
+@@ -1675,6 +1682,7 @@ pub(crate) fn keep_record(
+     (content, extended): (&Hash256, bool),
+     lowerings: &Lowerings,
+ ) {
++    core.caches.remember_record((*content, extended), *lowerings);
+     keep(
+         core,
+         Caches::record_file(content, extended),
+@@ -1947,6 +1955,7 @@ impl Caches {
+             store: dir
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
+             compiled: Mutex::new(LruCache::new(COMPILED_CACHE_CAP)),
++            hot_records: Mutex::new(LruCache::new(HOT_RECORDS_CAP)),
+             dir: dir.map(Path::to_owned),
+             blob: OnceLock::new(),
+             header: OnceLock::new(),
+@@ -2144,8 +2153,25 @@ impl Caches {
+     /// where the store holds one that reads as its record ([`read_record`]); bytes that do not are
+     /// removed, a miss.
+     pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<Lowerings> {
++        let store = self.store.as_ref()?;
++        let key = (*content, extended);
++        if let Some(hit) = lock(&self.hot_records).get(&key) {
++            return Some(hit);
++        }
+         let file = Caches::record_file(content, extended);
+-        (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
++        let found = store.get(&file, |bytes| read_record(bytes, content))?;
++        lock(&self.hot_records).insert(key, found);
++        Some(found)
++    }
++
++    pub(crate) fn remember_record(&self, key: (Hash256, bool), lowerings: Lowerings) {
++        if self.store.is_some() {
++            lock(&self.hot_records).insert(key, lowerings);
++        }
++    }
++
++    pub(crate) fn evict_record(&self, content: &Hash256, extended: bool) {
++        lock(&self.hot_records).remove(&(*content, extended));
+     }
+ 
+     /// The file, under a generation, holding observed secondary topologies for a render content
+@@ -2166,11 +2192,16 @@ impl Caches {
+     }
+ 
+     pub(crate) fn compiled_function(&self, key: &Hash256) -> Option<CompiledFunction> {
++        if self.store.is_none() {
++            return None;
++        }
+         lock(&self.compiled).get(key)
+     }
+ 
+     pub(crate) fn cache_compiled_function(&self, key: Hash256, func: CompiledFunction) {
+-        lock(&self.compiled).insert(key, func);
++        if self.store.is_some() {
++            lock(&self.compiled).insert(key, func);
++        }
+     }
+ 
+     /// What `decode` makes of the bytes kept for a lowered kernel of key digest `key`, where they
+@@ -2917,4 +2948,7 @@ fn compiled_lru_promotes_hits_evicts_oldest_and_updates_in_place() {
+     assert_eq!(cache.entries.len(), 2);
+     assert_eq!(cache.get(&key(1)), Some(11));
+     assert_eq!(cache.get(&key(3)), Some(30));
++    cache.remove(&key(3));
++    assert_eq!(cache.get(&key(3)), None);
++    assert_eq!(cache.entries.len(), 1);
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 11ba55e93a208ab562e6065eaa64c844e3ec84e6..092d6ee52ceeb6afdb9e0d2f3a56ba14631b1278 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3054,6 +3054,7 @@ fn recorded(
+         .iter()
+         .any(|s| matches!(s, Some(None)))
+     {
++        core.caches.evict_record(content, extended);
+         core.counters.count(Metric::RenderRecordsStale);
+         return None;
+     }

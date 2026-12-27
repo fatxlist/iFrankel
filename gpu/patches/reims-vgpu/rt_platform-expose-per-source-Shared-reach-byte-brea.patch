@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:16:57 +0400
+Subject: [PATCH] rt_platform: expose per-source Shared reach byte breakdown
+ counters
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../reims-vgpu-vulkan/src/rt_platform/device.rs  | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 467af678bfdccd70953e98868d97c3e8edd4f3f1..97c8edc72b97ca42f44dd7dbd846d366c1255819 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1109,6 +1109,12 @@ pub const SHARED_EVENT_FLUSHED_BYTES_CODE: &str = "rt-shared-event-flushed-bytes
+ /// Bytes flushed for staging spans (`Point::Staging`).
+ pub const SHARED_STAGING_FLUSHED_BYTES_CODE: &str = "rt-shared-staging-flushed-bytes";
+ 
++/// Per-source merged byte totals feeding `Ranges::of` before submission deduplication.
++pub const SHARED_REACH_READS_BYTES_CODE: &str = "rt-shared-reach-reads-bytes";
++pub const SHARED_REACH_WRITTEN_BYTES_CODE: &str = "rt-shared-reach-written-bytes";
++pub const SHARED_REACH_HEAPS_BYTES_CODE: &str = "rt-shared-reach-heaps-bytes";
++pub const SHARED_REACH_TEXTURES_BYTES_CODE: &str = "rt-shared-reach-textures-bytes";
++
+ /// The code of rt's `vkInvalidateMappedMemoryRanges` calls over Shared memory
+ /// (`Metrics::shared_invalidates`), an amount on the counts line ([`fold_metrics`]).
+ pub const SHARED_INVALIDATES_CODE: &str = "rt-shared-invalidates";
+@@ -1622,7 +1628,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// copy-ins and those draws took for rows, the rows' contents, their time, those no dispatch
+ /// runs and the dispatches that reached rows, and the imports held and rt's submissions that
+ /// settled them, and the coherence calls' wall time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 150;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 154;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -2314,6 +2320,10 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (SHARED_RETIRE_FLUSHED_BYTES_CODE, m.shared_retire_flushed_bytes),
+         (SHARED_EVENT_FLUSHED_BYTES_CODE, m.shared_event_flushed_bytes),
+         (SHARED_STAGING_FLUSHED_BYTES_CODE, m.shared_staging_flushed_bytes),
++        (SHARED_REACH_READS_BYTES_CODE, m.shared_reach_reads_bytes),
++        (SHARED_REACH_WRITTEN_BYTES_CODE, m.shared_reach_written_bytes),
++        (SHARED_REACH_HEAPS_BYTES_CODE, m.shared_reach_heaps_bytes),
++        (SHARED_REACH_TEXTURES_BYTES_CODE, m.shared_reach_textures_bytes),
+         (SHARED_INVALIDATES_CODE, m.shared_invalidates),
+         (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
+         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
+@@ -5018,6 +5028,10 @@ mod tests {
+             SHARED_RETIRE_FLUSHED_BYTES_CODE,
+             SHARED_EVENT_FLUSHED_BYTES_CODE,
+             SHARED_STAGING_FLUSHED_BYTES_CODE,
++            SHARED_REACH_READS_BYTES_CODE,
++            SHARED_REACH_WRITTEN_BYTES_CODE,
++            SHARED_REACH_HEAPS_BYTES_CODE,
++            SHARED_REACH_TEXTURES_BYTES_CODE,
+             SHARED_INVALIDATES_CODE,
+             SHARED_INVALIDATED_BYTES_CODE,
+             SHARED_COHERENCE_FAILURES_CODE,

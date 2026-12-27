@@ -33,7 +33,7 @@ Signed-off-by: weishu <twsxtd@gmail.com>
  1 file changed, 27 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..23e45e040530da2ff4a548ecf863768db74cc83e 100644
+index 1ef191e4aeba8d990ae5690a87ffb244e92f482d..7d34ff7814fb471321bbde9c7c39ad8ad7f7db87 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -269,6 +269,10 @@ pub(crate) struct Core {
@@ -47,7 +47,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..23e45e040530da2ff4a548ecf863768d
      pub(crate) memory_types: floor::MemoryTypes,
      /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
      /// device's atom, and the command buffers in flight that may write Shared memory
-@@ -1031,12 +1035,18 @@ impl Device {
+@@ -1041,12 +1045,18 @@ impl Device {
              }
              None => families,
          };
@@ -70,7 +70,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..23e45e040530da2ff4a548ecf863768d
          // Every structure of the floor's features goes in the chain: a structure added to
          // `floor::Features` fails to compile here until it is chained.
          // SAFETY: as for the floor check.
-@@ -1320,8 +1330,10 @@ impl Device {
+@@ -1334,8 +1344,10 @@ impl Device {
              }
          };
  
@@ -82,7 +82,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..23e45e040530da2ff4a548ecf863768d
          let unified_memory = matches!(
              properties.properties.device_type,
              vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
-@@ -1528,6 +1540,7 @@ impl Device {
+@@ -1569,6 +1581,7 @@ impl Device {
              extensions,
              consumer_features,
              queue,
@@ -90,7 +90,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..23e45e040530da2ff4a548ecf863768d
              memory_types,
              coherence,
              device_local,
-@@ -1931,7 +1944,13 @@ impl Device {
+@@ -1977,7 +1990,13 @@ impl Device {
      /// `every_device_is_made_with_one_queue_however_many_its_family_offers` and
      /// `every_device_gets_one_queue_and_presents_and_submits_on_it` hold it.
      pub fn with_present_queue<R>(&self, f: impl FnOnce(vk::Queue) -> R) -> R {
@@ -105,7 +105,7 @@ index 1b56bf8f952c67437ffd3be3b3c2977a62dd91f3..23e45e040530da2ff4a548ecf863768d
          f(*queue)
      }
  
-@@ -3042,7 +3061,8 @@ impl Core {
+@@ -3111,7 +3130,8 @@ impl Core {
          complete::wait_through(self, || {
              // `vkDeviceWaitIdle` needs every queue of the device externally synchronized.
              let _queue = lock(&self.queue);

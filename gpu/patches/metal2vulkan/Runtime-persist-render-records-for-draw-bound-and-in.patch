@@ -41,10 +41,10 @@ index 414911ab4226004c9182512feae2676e0d334264..10f5775d773912293eac55679e6bcba0
      pub(crate) fn state(self, of: usize) -> XrSrgbState {
          let bits = self.0 >> (Kinds::STATES as usize + 4 * of);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..bc33bb97a7f10c9b12c0f99f6c5db9e1f04c1d70 100644
+index cf2373901976b92d8643f5ec5a7fa446cefeed54..b8b06703c4cb7db2bcec47ee4b7b724905f3898b 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -1836,7 +1836,7 @@ fn render_pipeline_state(
+@@ -1908,7 +1908,7 @@ fn render_pipeline_state(
                  // change the tile-read choice without changing the device profile.
                  let digest = key.pipeline.digest();
                  let alternate: Hash256;
@@ -53,7 +53,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..bc33bb97a7f10c9b12c0f99f6c5db9e1
                      && !core.tile_reads(descriptor.raster_sample_count)
                  {
                      use sha2::{Digest, Sha256};
-@@ -1849,20 +1849,32 @@ fn render_pipeline_state(
+@@ -1921,20 +1921,32 @@ fn render_pipeline_state(
                  } else {
                      digest
                  };
@@ -97,7 +97,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..bc33bb97a7f10c9b12c0f99f6c5db9e1
                  let (lowered, bare, mut lowerings, kept) = match record {
                      Some((lowered, bare, lowerings)) => (lowered, bare, lowerings, true),
                      None => {
-@@ -1884,7 +1896,8 @@ fn render_pipeline_state(
+@@ -1956,7 +1968,8 @@ fn render_pipeline_state(
                          }
                          let inputs = (Fold::default(), false);
                          let mut bare_descriptor;
@@ -107,7 +107,7 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..bc33bb97a7f10c9b12c0f99f6c5db9e1
                              bare_descriptor = descriptor.clone();
                              bare_descriptor.vertex = lowered.vertex.clone();
                              &bare_descriptor
-@@ -1893,10 +1906,12 @@ fn render_pipeline_state(
+@@ -1965,10 +1978,12 @@ fn render_pipeline_state(
                          };
                          let (bare, made) =
                              lowered_content(core, bare_base, &made_for, inputs, &budget)?;
@@ -122,11 +122,10 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..bc33bb97a7f10c9b12c0f99f6c5db9e1
                      cache::keep_record(core, content, &lowerings);
                  }
                  Ok((core.kernels).keep_render(key, Arc::new(compiled), &core.counters))
-@@ -5204,3 +5219,42 @@ pub(crate) fn bare_vertex_untouched(words: u64, aliases: &Aliases, chroma: Chrom
-         && (slots, planes) == (0, 0)
+@@ -5299,6 +5314,45 @@ pub(crate) fn bare_vertex_untouched(words: u64, aliases: &Aliases, chroma: Chrom
          && kinds.handles() == Kinds::default()
  }
-+
+ 
 +/// Record digest for a non-`own` render content (one with 2D array fetches, word-bound buffers,
 +/// storage-image aliases, chroma/two-plane/XR10 decoding, or indirect command records), distinct
 +/// from the descriptor's own record digest.
@@ -165,6 +164,10 @@ index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..bc33bb97a7f10c9b12c0f99f6c5db9e1
 +    hasher.update(kinds.raw().to_le_bytes());
 +    hasher.finalize().into()
 +}
++
+ #[cfg(test)]
+ mod vertex_span_tests {
+     use super::*;
 diff --git a/crates/metal2vulkan-runtime/src/tests/main_cells.rs b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
 index 41fb146007a140e160d01cf721fa43ffe2951c60..12492f976b7bf9376e9f61c2079fe26e47d1f2b5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/main_cells.rs
