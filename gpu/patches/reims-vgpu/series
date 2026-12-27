@@ -60,3 +60,4 @@ Android-present-directly-via-AHardwareBuffer-and-SYN.patch
 pool-support-mapping-Shared-pool-pieces-via-exported.patch
 guest-rotate-late-resolves-that-need-a-conversion-pa.patch
 rt_platform-expose-per-source-Shared-reach-byte-brea.patch
+os-linux-record-external-dma-bufs-in-files-table-for.patch

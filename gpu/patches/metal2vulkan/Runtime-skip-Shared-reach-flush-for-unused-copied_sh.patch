@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:57:11 +0400
+Subject: [PATCH] Runtime: skip Shared reach flush for unused copied_shared
+ textures
+
+Keep copied_shared textures out of Ranges::of when reads_unbound is false,
+and instead flush their Shared range only when an OverCopy actually runs
+(lead batch.overs after MappedOvers filtering or mid-segment record_overs)
+or when a compute shader reads them through texel_rows.
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs |  9 ++++++---
+ crates/metal2vulkan-runtime/src/command.rs   | 16 ++++++++++++++++
+ crates/metal2vulkan-runtime/src/encoder.rs   |  9 +++++++++
+ crates/metal2vulkan-runtime/src/submit.rs    | 11 +++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs   | 13 +++++++++++++
+ 5 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index bc863a9b7715e5437f9ed3907516b3774a573d8a..7f892023ccd1f1564e951f412dccdf81f8fc184e 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -342,11 +342,14 @@ impl Ranges {
+         }
+         for texture in kept.textures.iter() {
+             if let Some(range) = texture.shared_range(atom) {
+-                if writes_unbound && texture.copied_shared() {
++                let copied = texture.copied_shared();
++                if writes_unbound && copied {
+                     written.push(range);
+                 }
+-                reached.push(range);
+-                textures_src.push(range);
++                if !copied || reads_unbound {
++                    reached.push(range);
++                    textures_src.push(range);
++                }
+             }
+         }
+         reached.extend_from_slice(&written);
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 42ed140d81ce04a64e8ed52d16594fed23eebbe3..54f6e0b4fec27b5fa10d275d6290cc1fa07e1f63 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -3327,6 +3327,15 @@ impl Building {
+         }
+     }
+ 
++    /// Marks `texture`'s Shared range as read for non-coherent Shared coherence (used when a
++    /// compute shader reads a `copied_shared` texture directly through its `texel_rows` buffer).
++    #[inline(always)]
++    pub(crate) fn read_texture_shared(&mut self, texture: &impl TextureObject) {
++        if let Some(held) = self.coherence() {
++            held.read(texture.shared_range(held.atom));
++        }
++    }
++
+     /// Lists `buffer`, kept now for the first time by itself or through a texture over it, among
+     /// those the commit looks up for ranges named (`ByKind::managed`) where it is a Managed buffer
+     /// with a device copy.
+@@ -3791,6 +3800,13 @@ impl Building {
+         }
+         if !copies.into.is_empty() {
+             self.shadow_invalidate_all();
++            if let Some(held) = self.coherence() {
++                for copy in &copies.into {
++                    if let Some(range) = copy.shared_range {
++                        held.read(Some(range));
++                    }
++                }
++            }
+         }
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 29bcfd2838de5a4eaac9e3bbb1f4b3061d681153..d9d67cb3f6260e2b3d2b69a497225a50c5e9c300 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1945,6 +1945,15 @@ impl ComputeCommandEncoder {
+                         }
+                     }
+                 }
++                for &(slot, access) in &interface.textures {
++                    if access.reads() && (self.facts.rows >> slot & 1) != 0 {
++                        if let Some(Some(texture)) = self.textures.get(slot as usize) {
++                            if texture.texel_rows().is_some() {
++                                building.read_texture_shared(&**texture);
++                            }
++                        }
++                    }
++                }
+             }
+         }
+         let accesses = Accesses {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index dc663f33e70dbb8a5d4ecf397bbd39d7a78a86f3..c5e1cae7695a95bb32e2af70e56f538e2be18884 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -3141,6 +3141,17 @@ impl WorkState {
+         let completed = core.done.completed();
+         let mapped = &mut self.mapped_overs;
+         (batch.overs).retain(|copy| copy.on_events || mapped.takes(core, copy, completed));
++        if core.coherence.is_some() {
++            for copy in &batch.overs {
++                if let Some(range) = copy.shared_range {
++                    batch
++                        .flushes
++                        .get_or_insert_with(Box::default)
++                        .copied
++                        .push(range);
++                }
++            }
++        }
+         // The copy-ins captured at or before the number of a command buffer that goes first in
+         // it, each ahead of the first such one, and the copies back owed to the textures over
+         // their ranges by writes submitted before, which its upload makes first
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2207ea59bfacc5c0f5f63636f645e8d492b058de..91193190b23d41af9778486c6da70fea672e5a4c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -11714,6 +11714,16 @@ pub(crate) trait TextureObject {
+             class: device_copy.is_none().then_some(block.memory.class),
+             imported: device_copy.is_none() && block.memory.imported(),
+             on_events: device_copy.is_none() && block.copies_on_events(),
++            shared_range: device_copy
++                .is_none()
++                .then(|| {
++                    inner
++                        .core
++                        .coherence
++                        .as_ref()
++                        .and_then(|coherence| self.shared_range(coherence.atom))
++                })
++                .flatten(),
+             draw_rows: false,
+             kind: OverCopyKind {
+                 cause,
+@@ -13216,6 +13226,9 @@ pub(crate) struct OverCopy {
+     /// (`crate::memory::Block::copies_on_events`), whose copies in wait for an event that changes
+     /// them (`crate::over::PrivateOvers`).
+     pub(crate) on_events: bool,
++    /// Non-coherent Shared range of the texture's source buffer bytes when `core.coherence` is
++    /// active and this copy reads from a Shared buffer directly (`crate::coherence`).
++    pub(crate) shared_range: Option<crate::coherence::Range>,
+     /// A copy in a draw at slots the texture's rows would serve takes, or a leading copy where
+     /// every use of the texture in the segments that lean on it was such a draw's
+     /// (`crate::over::Reached::Rows`), counted in `Metrics::over_copies_draw_rows`: false in the

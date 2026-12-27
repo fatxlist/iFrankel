@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:58:30 +0400
+Subject: [PATCH] os/linux: record external dma-bufs in files table for
+ SurfaceView remaps
+
+Record externally registered dma-bufs in os::files as runs over the
+underlying ram_fd_ registration so map_view (remap_runs_shared_overwrite)
+maps the dma-buf fd instead of the memfd, and match external dma-bufs by
+Arc<HostFile> inside dma_buf_of_host with the piece backing offset.
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/os/linux/device_lend.rs               | 18 +++++++
+ .../reims-vgpu-vulkan/src/os/linux/dma_buf.rs | 49 +++++++++++++++----
+ 2 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+index 44295054aa11a4dff89a258f5ead289c8503cea1..1db695f58a71c72dd6275094766992f957bdfa94 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+@@ -89,6 +89,24 @@ pub fn dma_buf_of_host(
+     }
+     let (pages, offsets) = pages_of(first, length, vm::page_size(), ranges)
+         .map_err(|why| LendRefusal::Refused(why.to_owned()))?;
++    if let Ok(pieces) = crate::os::files::view_pieces(&pages)
++        && pieces.len() == 1
++        && let Some((fd, ext_size)) = super::dma_buf::external_for_file(&pieces[0].backing.file)
++    {
++        let shift = pieces[0].backing.offset;
++        let mut ext_offsets = Vec::with_capacity(offsets.len());
++        for off in offsets {
++            ext_offsets.push(
++                off.checked_add(shift)
++                    .ok_or_else(|| LendRefusal::Refused("offset past dma-buf".to_owned()))?,
++            );
++        }
++        return Ok(LentDmaBuf {
++            fd,
++            size: ext_size,
++            offsets: ext_offsets,
++        });
++    }
+     let size = pages.iter().map(|&(_, length)| length).sum();
+     match dma_buf::of_ranges(&pages) {
+         Ok(fd) => Ok(LentDmaBuf { fd, size, offsets }),
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs b/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
+index 040e6be9c5c082ef52fabcd889029dd009207185..27cbaa2523976374637f5e33b7fcb08fca3f8be1 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
+@@ -306,7 +306,7 @@ pub(super) fn opens() -> bool {
+ struct ExternalDmaBuf {
+     start: u64,
+     end: u64,
+-    fd: Arc<OwnedFd>,
++    file: Arc<crate::os::HostFile>,
+ }
+ 
+ static EXTERNAL: Mutex<Vec<ExternalDmaBuf>> = Mutex::new(Vec::new());
+@@ -318,13 +318,24 @@ pub(crate) fn register_external(base: u64, len: u64, fd: OwnedFd) {
+     if len == 0 {
+         return;
+     }
+-    let mut list = EXTERNAL.lock();
+-    list.retain(|e| !(e.start == base && e.end == end));
+-    list.push(ExternalDmaBuf {
+-        start: base,
+-        end,
+-        fd: Arc::new(fd),
+-    });
++    let file = Arc::new(fd);
++    {
++        let mut list = EXTERNAL.lock();
++        list.retain(|e| !(e.start == base && e.end == end));
++        list.push(ExternalDmaBuf {
++            start: base,
++            end,
++            file: Arc::clone(&file),
++        });
++    }
++    // Record a run in the backing table so map_view (remap_runs_shared_overwrite) maps the
++    // dma-buf fd instead of the underlying memfd Registration.
++    files::record(
++        base,
++        len,
++        files::Backing { file, offset: 0 },
++        VmProt::READ | VmProt::WRITE,
++    );
+ }
+ 
+ pub(crate) fn unregister_external(base: u64, len: u64) {
+@@ -332,6 +343,8 @@ pub(crate) fn unregister_external(base: u64, len: u64) {
+         return;
+     };
+     EXTERNAL.lock().retain(|e| !(e.start == base && e.end == end));
++    // Drop only the run so lookups fall back to the underlying ram_fd_ Registration.
++    files::forget(base, len);
+ }
+ 
+ pub(crate) fn external_for_ranges(ranges: &[(u64, u64)]) -> Option<(OwnedFd, u64, u64)> {
+@@ -344,13 +357,24 @@ pub(crate) fn external_for_ranges(ranges: &[(u64, u64)]) -> Option<(OwnedFd, u64
+             first >= ext.start && first.checked_add(length).is_some_and(|end| end <= ext.end)
+         });
+         if all_in {
+-            let fd = ext.fd.try_clone().ok()?;
++            let fd = ext.file.try_clone().ok()?;
+             return Some((fd, ext.start, ext.end - ext.start));
+         }
+     }
+     None
+ }
+ 
++pub(crate) fn external_for_file(file: &Arc<crate::os::HostFile>) -> Option<(OwnedFd, u64)> {
++    let list = EXTERNAL.lock();
++    for ext in list.iter() {
++        if Arc::ptr_eq(&ext.file, file) {
++            let fd = ext.file.try_clone().ok()?;
++            return Some((fd, ext.end - ext.start));
++        }
++    }
++    None
++}
++
+ /// A run of file pages: `length` bytes of `file` from `offset`.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct Run<F> {
+@@ -1447,7 +1471,14 @@ mod tests {
+         let hit = external_for_ranges(&[(base + 512, 1024)]).expect("subrange hits");
+         assert_eq!((hit.1, hit.2), (base, 4096));
+         assert!(external_for_ranges(&[(base + 4096, 64)]).is_none());
++        let pieces = files::pieces(base, 4096).expect("run recorded in files");
++        assert_eq!(pieces.len(), 1);
++        assert_eq!(pieces[0].backing.offset, 0);
++        let (_, ext_len) =
++            external_for_file(&pieces[0].backing.file).expect("external_for_file matches");
++        assert_eq!(ext_len, 4096);
+         unregister_external(base, 4096);
+         assert!(external_for_ranges(&[(base + 512, 1024)]).is_none());
++        assert!(files::pieces(base, 4096).is_none());
+     }
+ }
