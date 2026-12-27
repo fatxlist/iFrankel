@@ -3595,8 +3595,8 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   Address peer;
   int conn = pthread_cancel::use_cancel_syscall()
                  ? static_cast<int>(pthread_cancel::raw_or_cancel(
-                       SYS_accept, fd, reinterpret_cast<long>(peer.ptr()),
-                       reinterpret_cast<long>(&peer.len)))
+                       SYS_accept4, fd, reinterpret_cast<long>(peer.ptr()),
+                       reinterpret_cast<long>(&peer.len), 0))
                  : accept(fd, peer.ptr(), &peer.len);
   if (conn < 0) return Sys::fail(d::err(errno));
   // Through the loopback interface everything is the device's own, whatever address it used.
