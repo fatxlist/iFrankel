@@ -55,7 +55,8 @@ static std::function<void()> recovery_probe;
 namespace hostlink {
 struct Picture { unsigned surface=0; };
 int g_refresh_hz=120;
-void changed(){++scans;}
+unsigned resends=0;  // the link's next picture goes to its clients though it is the last one
+void changed(bool shown_by_host=false){if(shown_by_host)++resends;else ++scans;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
 }
 namespace iosurface {
@@ -85,6 +86,7 @@ struct SwapEvent{uint64_t name,value;};
 struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; bool retired=false,missed_scan=false; }g_front;
 std::atomic<bool> g_front_on_host{false};
+std::atomic<bool> g_host_layer_up{true},g_link_took_over{false};
 thread_local uint32_t t_front_read=0;
 bool prepare_picture(uint32_t,uint32_t surface,hostlink::Picture* picture){
  ++iosurface::holds[surface];picture->surface=surface;return true;
@@ -102,6 +104,7 @@ int main(){
   iosurface::holds.clear();if(old)iosurface::holds[old]=1;
   auto pinned=iosurface::holds;if(old!=7)++pinned[7];
   waits=hides=view_posts=scans=scanouts=0;
+  g_host_layer_up=false;
   wait_ok=producer_ok;hide_ok=hidden;
   answer_status=kind==0 ? -2 : 0;
   answer_value=kind==0 ? static_cast<uint64_t>(Result::Released) : kind==1 ? 0 : 999;
