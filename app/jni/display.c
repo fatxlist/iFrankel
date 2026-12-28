@@ -178,6 +178,32 @@ static int64_t g_hint_applied_ns;             // the target the session was told
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
 static const int64_t kHintIdleGapNs = 250000000LL;  // 250 ms: matches FrameHint::kIdleGapNs
 
+// Presentation skip and unlatched-frame telemetry (lock-free relaxed atomics; flushed periodically
+// in serve()).
+static _Atomic uint64_t g_skipped_late;
+static _Atomic uint64_t g_skipped_superseded;
+static _Atomic uint64_t g_unlatched;
+static const int64_t kStatsWindowNs = 2000000000LL;  // 2 s
+
+static void report_display_stats(int64_t now_ns, int64_t* since_ns, int force) {
+  if (!*since_ns) {
+    *since_ns = now_ns;
+    return;
+  }
+  const int64_t elapsed_ns = now_ns - *since_ns;
+  if (!force && elapsed_ns < kStatsWindowNs) return;
+  const uint64_t late = atomic_exchange_explicit(&g_skipped_late, 0, memory_order_relaxed);
+  const uint64_t sup = atomic_exchange_explicit(&g_skipped_superseded, 0, memory_order_relaxed);
+  const uint64_t unlatched = atomic_exchange_explicit(&g_unlatched, 0, memory_order_relaxed);
+  if (late || sup || unlatched) {
+    LOGI("display link: skipped %llu (late %llu, superseded %llu), unlatched %llu in %.2f s",
+         (unsigned long long)(late + sup), (unsigned long long)late,
+         (unsigned long long)sup, (unsigned long long)unlatched,
+         elapsed_ns > 0 ? (double)elapsed_ns / 1e9 : 0.0);
+  }
+  *since_ns = now_ns;
+}
+
 static int64_t mono_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -744,6 +770,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     const int fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
     if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence, shown->timing);
     else {
+      atomic_fetch_add_explicit(&g_unlatched, 1, memory_order_relaxed);
       if (fence >= 0) close(fence);
       if (shown->timing.submitted && shown->timing.acquire >= 0) close(shown->timing.acquire);
     }
@@ -1073,49 +1100,64 @@ static void populate_and_apply_locked(ASurfaceTransaction* t, struct PendingTx* 
       timing.acquire = tx->fence >= 0 ? fcntl(tx->fence, F_DUPFD_CLOEXEC, 0) : -1;
       if (tx->fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
     }
+    int buffer_set = 1;
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
-      *frame = (struct FrameRelease){.generation = g_generation, .seq = tx->seq,
-                                     .forward_fence = (tx->flags & kDisplayReleaseFences) != 0};
-      set(t, g_layer->control, tx->buffer, tx->fence, frame, on_buffer_release);
-      // The first frame, or the first since the host hid the layer; and any the host asks the
-      // time of.
-      if (!g_on_screen || g_hidden || timed) {
-        struct Shown* shown = calloc(1, sizeof *shown);
-        if (shown) {
-          shown->generation = g_generation;
-          shown->seq = tx->seq;
-          shown->timing = timing;
-          shown->timed = timed;
-          shown->layer = g_layer;
-          ++g_layer->holds;
-          ASurfaceTransaction_setOnComplete(t, shown, on_complete);
-        } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
+      if (frame) {
+        *frame = (struct FrameRelease){.generation = g_generation, .seq = tx->seq,
+                                       .forward_fence = (tx->flags & kDisplayReleaseFences) != 0};
+        set(t, g_layer->control, tx->buffer, tx->fence, frame, on_buffer_release);
+        // The first frame, or the first since the host hid the layer; and any the host asks the
+        // time of.
+        if (!g_on_screen || g_hidden || timed) {
+          struct Shown* shown = calloc(1, sizeof *shown);
+          if (shown) {
+            shown->generation = g_generation;
+            shown->seq = tx->seq;
+            shown->timing = timing;
+            shown->timed = timed;
+            shown->layer = g_layer;
+            ++g_layer->holds;
+            ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+          } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
+        }
+      } else {
+        if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
+        release_frame(g_generation, tx->seq, tx->fence, (tx->flags & kDisplayReleaseFences) != 0);
+        buffer_set = 0;
       }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, tx->buffer, tx->fence);
       struct Shown* shown = calloc(1, sizeof *shown);
-      shown->generation = g_generation;
-      shown->timing = timing;
-      shown->replaced = g_on_screen;
-      shown->replaced_seq = g_on_screen_seq;
-      shown->seq = tx->seq;
-      shown->timed = timed;
-      shown->layer = g_layer;
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      if (shown) {
+        shown->generation = g_generation;
+        shown->timing = timing;
+        shown->replaced = g_on_screen;
+        shown->replaced_seq = g_on_screen_seq;
+        shown->seq = tx->seq;
+        shown->timed = timed;
+        shown->layer = g_layer;
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      } else {
+        if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
+        // shortcut: under OOM on the legacy !set path no on_complete fires, release replaced frame now to avoid hanging the host
+        if (g_on_screen) release_frame(g_generation, g_on_screen_seq, -1, 0);
+      }
     }
-    g_on_screen = 1;
-    g_hidden = 0;
-    g_color_applied = (tx->flags & kDisplayColorApplied) != 0;
-    if (g_color_applied && tx->baked_color) {
-      memcpy(g_baked_color, tx->baked_color, sizeof g_baked_color);
-    } else {
-      memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
+    if (buffer_set) {
+      g_on_screen = 1;
+      g_hidden = 0;
+      g_color_applied = (tx->flags & kDisplayColorApplied) != 0;
+      if (g_color_applied && tx->baked_color) {
+        memcpy(g_baked_color, tx->baked_color, sizeof g_baked_color);
+      } else {
+        memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
+      }
+      g_on_screen_seq = tx->seq;
+      if (tx->width != g_frame_width || tx->height != g_frame_height) g_size_changed = 1;
+      g_frame_width = tx->width, g_frame_height = tx->height;
     }
-    g_on_screen_seq = tx->seq;
-    if (tx->width != g_frame_width || tx->height != g_frame_height) g_size_changed = 1;
-    g_frame_width = tx->width, g_frame_height = tx->height;
   }
   // The layer's place and look go with the transaction only where they are not what
   // SurfaceFlinger was last told, so a frame's transaction is as a rule its buffer and nothing
@@ -1230,11 +1272,15 @@ static void serve(int fd) {
   send_display_refresh();
   pthread_mutex_unlock(&g_lock);
   if (color_changed_start) tell_java(g_on_color_applied);
+  atomic_store_explicit(&g_skipped_late, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_skipped_superseded, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_unlatched, 0, memory_order_relaxed);
   LOGI("display link: the host is here");
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
   int64_t timed_ns = 0;
   int64_t last_frame_ns = 0;
+  int64_t stats_since_ns = 0;
   // The row-major 3x3 colour matrix baked into subsequent GPU frames ('IDFC').
   float pending_color[9];
   memcpy(pending_color, kIdentityColor, sizeof pending_color);
@@ -1355,11 +1401,16 @@ static void serve(int fd) {
       const int64_t guest_period_ns = g_guest_period_ns > 0 ? g_guest_period_ns
                                                             : (g_rate > 10.0f ? g_hint_target_ns : 0);
       pthread_mutex_unlock(&g_lock);
-      if (not_before_ns && display_rate_is_throttled(guest_period_ns, live_period_ns)) not_before_ns = 0;
-      int skip = not_before_ns
-                     ? display_should_skip_late_frame(not_before_ns, t0,
-                                                      peek_next_frame(fd, &timed_seq, &timed_ns))
-                     : superseded(fd);
+      const int throttled = display_rate_is_throttled(guest_period_ns, live_period_ns);
+      if (throttled) not_before_ns = 0;
+      const int skip_late = not_before_ns
+                                ? display_should_skip_late_frame(
+                                      not_before_ns, t0, peek_next_frame(fd, &timed_seq, &timed_ns))
+                                : 0;
+      const int skip_superseded = throttled
+                                      ? peek_next_frame(fd, &timed_seq, &timed_ns)
+                                      : (!not_before_ns ? superseded(fd) : 0);
+      const int skip = skip_late || skip_superseded;
       t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
@@ -1378,6 +1429,10 @@ static void serve(int fd) {
       } else {
         uint32_t generation = g_generation;
         pthread_mutex_unlock(&g_lock);
+        if (had_frame && skip) {
+          atomic_fetch_add_explicit(skip_late ? &g_skipped_late : &g_skipped_superseded, 1,
+                                    memory_order_relaxed);
+        }
         release_frame(generation, p.c, fence, (p.d & kDisplayReleaseFences) != 0);
       }
       // ADPF, every call of it made here on the listener: it created the session, it retargets
@@ -1412,6 +1467,7 @@ static void serve(int fd) {
       }
       if (resized) tell_java(g_on_frame_size);
       if (color_changed) tell_java(g_on_color_applied);
+      report_display_stats(t0, &stats_since_ns, 0);
     } else {
       if (fence >= 0) close(fence);
       break;
@@ -1446,6 +1502,7 @@ static void serve(int fd) {
   g_on_screen = 0;
   pthread_mutex_unlock(&g_lock);
   if (color_changed_end) tell_java(g_on_color_applied);
+  if (stats_since_ns) report_display_stats(mono_ns(), &stats_since_ns, 1);
   close(fd);
   LOGI("display link: the host is gone");
 }
@@ -1627,10 +1684,14 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
         struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
-                                .layer = g_layer};
-        ++g_layer->holds;
-        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        if (shown) {
+          *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
+                                  .layer = g_layer};
+          ++g_layer->holds;
+          ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        } else {
+          release_frame(g_generation, g_on_screen_seq, -1, 0);
+        }
       }
       ASurfaceTransaction_apply(t);
       ASurfaceTransaction_delete(t);
@@ -1660,8 +1721,9 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     memcpy(g_told_baked_color, kIdentityColor, sizeof g_told_baked_color);
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
-      if (control) {
-        g_layer = calloc(1, sizeof *g_layer);
+      struct Layer* layer = control ? calloc(1, sizeof *layer) : NULL;
+      if (layer) {
+        g_layer = layer;
         g_layer->control = control;
         g_layer->holds = 1;
         g_parent = new_parent;
@@ -1676,6 +1738,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
           ASurfaceTransaction_delete(t);
         }
       } else {
+        if (control) ASurfaceControl_release(control);
         ASurfaceControl_release(new_parent);
         if (new_window) ANativeWindow_release(new_window);
       }

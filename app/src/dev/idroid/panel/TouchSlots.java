@@ -13,13 +13,12 @@ import java.util.Arrays;
  * {@code UIScreenEdgePanGestureRecognizer} (and {@link RimTouch}'s {@code alone} check) to fail
  * until the panel link reconnects.
  */
-abstract class TouchSlots implements Runnable {
+abstract class TouchSlots {
     static final int MAX_FINGERS = 5;
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     /** Where a committed back's finger leaves the glass, at least: past iOS's halfway. */
     static final float BACK_COMMIT_X = 0.6f;
-    static final int BACK_END_STEPS = 4;
-    static final long BACK_END_STEP_MS = 12;
+    static final long BACK_END_DURATION_NS = 48_000_000L;
 
     /** Bottom-edge Home gesture mapped from an Android right-edge swipe (API 34+). */
     static final float HOME_CENTER_X = 0.5f;
@@ -31,8 +30,7 @@ abstract class TouchSlots implements Runnable {
     static final float HOME_COMMIT_MIN_TRAVEL = 0.15f;
     /** Highest Y (0 = top, 1 = bottom) reached by a committed Home flick at least. */
     static final float HOME_COMMIT_Y = 0.65f;
-    static final int HOME_END_STEPS = 3;
-    static final long HOME_END_STEP_MS = 10;
+    static final long HOME_END_DURATION_NS = 30_000_000L;
     /** Physical inward-travel multiplier relative to panel height, and BackEvent progress fallback. */
     static final float HOME_SWIPE_GAIN = 1.4f;
     static final float HOME_PROGRESS_LIFT = 0.35f;
@@ -49,7 +47,8 @@ abstract class TouchSlots implements Runnable {
     final float[] fingerY = new float[MAX_FINGERS];
 
     private int backFinger = -1;
-    private int backStep;  // 0 while following; 1..steps while animating to completion
+    private boolean backEnding;  // false while following; true while animating to completion
+    private long backStartNs;
     private int backMode = MODE_NONE;
     private float backX, backY, backFromX, backToX, backFromY, backToY;
     private int switcherPointer = FIRST_SWITCHER_ID;
@@ -64,8 +63,13 @@ abstract class TouchSlots implements Runnable {
     /** Cancels an active non-synthetic finger (including any held {@link RimTouch} contact). */
     abstract void cancelFinger(long nanos, int finger, float x, float y);
 
-    /** Schedules the next step timer after {@code delayMs} (> 0), or cancels it ({@code <= 0}). */
-    abstract void scheduleBackStep(long delayMs);
+    /** Requests the next display-frame callback ({@code start=true}), or cancels it. */
+    abstract void scheduleBackFrame(boolean start);
+
+    /** Monotonic clock matching {@code Choreographer.FrameCallback}'s {@code frameTimeNanos}. */
+    long monotonicNanos() {
+        return System.nanoTime();
+    }
 
     /**
      * Converts inward horizontal drag from Android's right edge into normalized upward lift
@@ -140,7 +144,7 @@ abstract class TouchSlots implements Runnable {
     void onPrimaryDown(long nanos) {
         cancelPhysical(nanos);
         if (backHeld()) {
-            if (backStep > 0) {
+            if (backEnding) {
                 finishBackNow();
             } else {
                 cancelActiveBack();
@@ -164,7 +168,7 @@ abstract class TouchSlots implements Runnable {
 
     /**
      * Cancels all non-synthetic contacts and any uncommitted synthetic back swipe. When
-     * {@code flushEndingBack} is true (such as view detach, where delayed callbacks stop running),
+     * {@code flushEndingBack} is true (such as view detach, where frame callbacks stop running),
      * an already-ending back swipe is flushed to its lift immediately.
      */
     void cancelAll(long nanos, boolean flushEndingBack) {
@@ -174,7 +178,7 @@ abstract class TouchSlots implements Runnable {
             pointerOfFinger[f] = -1;
         }
         if (backHeld()) {
-            if (backStep == 0) {
+            if (!backEnding) {
                 cancelActiveBack();
             } else if (flushEndingBack) {
                 finishBackNow();
@@ -182,12 +186,13 @@ abstract class TouchSlots implements Runnable {
         }
     }
 
-    /** Clears all slot and timer state across a panel-link connection boundary. */
+    /** Clears all slot and frame-callback state across a panel-link connection boundary. */
     void reset() {
-        scheduleBackStep(0);
+        scheduleBackFrame(false);
         Arrays.fill(pointerOfFinger, -1);
         backFinger = -1;
-        backStep = 0;
+        backEnding = false;
+        backStartNs = 0L;
         backMode = MODE_NONE;
     }
 
@@ -202,7 +207,8 @@ abstract class TouchSlots implements Runnable {
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger slot is genuinely occupied
         backFinger = f;
-        backStep = 0;
+        backEnding = false;
+        backStartNs = 0L;
         backMode = fromRight ? MODE_BACK_RIGHT : MODE_BACK_LEFT;
         backX = fromRight ? 1f : 0f;
         backY = clamp01(y);
@@ -212,7 +218,7 @@ abstract class TouchSlots implements Runnable {
     }
 
     void backMove(float x, float y) {
-        if (!backHeld() || backStep != 0 || backMode == MODE_HOME) return;
+        if (!backHeld() || backEnding || backMode == MODE_HOME) return;
         backX = clamp01(x);
         backY = clamp01(y);
         backTouch(backFinger, MOVE, backX, backY);
@@ -229,7 +235,8 @@ abstract class TouchSlots implements Runnable {
         int f = fingerOf(SYNTHETIC, true);
         if (f < 0) return true;  // every finger slot is genuinely occupied
         backFinger = f;
-        backStep = 0;
+        backEnding = false;
+        backStartNs = 0L;
         backMode = MODE_HOME;
         backX = HOME_CENTER_X;
         backY = 1f;
@@ -240,7 +247,7 @@ abstract class TouchSlots implements Runnable {
 
     /** Updates the interactive bottom-edge Home swipe; {@code lift} is normalized height from bottom. */
     void homeMove(float lift) {
-        if (!backHeld() || backStep != 0 || backMode != MODE_HOME) return;
+        if (!backHeld() || backEnding || backMode != MODE_HOME) return;
         float clamped = Math.max(0f, Math.min(HOME_MAX_DRAG_LIFT, lift));
         backX = HOME_CENTER_X;
         backY = 1f - clamped;
@@ -248,7 +255,7 @@ abstract class TouchSlots implements Runnable {
     }
 
     void backEnd(boolean commit) {
-        if (!backHeld() || backStep != 0) return;
+        if (!backHeld() || backEnding) return;
         if (backMode == MODE_HOME) {
             backFromX = backToX = HOME_CENTER_X;
             backFromY = backY;
@@ -261,8 +268,9 @@ abstract class TouchSlots implements Runnable {
                     return;
                 }
             }
-            backStep = 1;
-            scheduleBackStep(HOME_END_STEP_MS);
+            backStartNs = monotonicNanos();
+            backEnding = true;
+            scheduleBackFrame(true);
             return;
         }
         backFromX = backX;
@@ -270,36 +278,40 @@ abstract class TouchSlots implements Runnable {
                 ? (commit ? Math.min(backX, 1f - BACK_COMMIT_X) : 1f)
                 : (commit ? Math.max(backX, BACK_COMMIT_X) : 0f);
         backFromY = backToY = backY;
-        backStep = 1;
-        scheduleBackStep(BACK_END_STEP_MS);
+        backStartNs = monotonicNanos();
+        backEnding = true;
+        scheduleBackFrame(true);
     }
 
-    @Override
-    public void run() {
-        if (!backHeld() || backStep <= 0) {
-            backStep = 0;
+    /** Advances an active completion swipe using the frame's monotonic timestamp. */
+    void onBackFrame(long frameTimeNanos) {
+        if (!backHeld() || !backEnding) {
+            backEnding = false;
+            backStartNs = 0L;
+            scheduleBackFrame(false);
             return;
         }
-        int steps = backMode == MODE_HOME ? HOME_END_STEPS : BACK_END_STEPS;
-        long delay = backMode == MODE_HOME ? HOME_END_STEP_MS : BACK_END_STEP_MS;
-        int f = backFinger;
-        int step = backStep;
-        backX = backFromX + (backToX - backFromX) * step / steps;
-        backY = backFromY + (backToY - backFromY) * step / steps;
-        if (step >= steps) {
+        long durationNs = backMode == MODE_HOME ? HOME_END_DURATION_NS : BACK_END_DURATION_NS;
+        long elapsedNs = Math.max(0L, frameTimeNanos - backStartNs);
+        if (elapsedNs >= durationNs) {
             completeBack(backToX, backToY);
-        } else {
-            backTouch(f, MOVE, backX, backY);
-            backStep = step + 1;
-            scheduleBackStep(delay);
+            return;
         }
+        if (elapsedNs > 0L) {
+            float t = (float) elapsedNs / durationNs;
+            backX = backFromX + (backToX - backFromX) * t;
+            backY = backFromY + (backToY - backFromY) * t;
+            backTouch(backFinger, MOVE, backX, backY);
+        }
+        scheduleBackFrame(true);
     }
 
     private void cancelActiveBack() {
-        scheduleBackStep(0);
+        scheduleBackFrame(false);
         int f = backFinger;
         backFinger = -1;
-        backStep = 0;
+        backEnding = false;
+        backStartNs = 0L;
         backMode = MODE_NONE;
         if (f >= 0 && f < MAX_FINGERS && pointerOfFinger[f] == SYNTHETIC) {
             pointerOfFinger[f] = -1;
@@ -308,18 +320,20 @@ abstract class TouchSlots implements Runnable {
     }
 
     private void finishBackNow() {
-        scheduleBackStep(0);
-        if (!backHeld() || backStep <= 0) {
-            backStep = 0;
+        scheduleBackFrame(false);
+        if (!backHeld() || !backEnding) {
+            backEnding = false;
+            backStartNs = 0L;
             return;
         }
         completeBack(backToX, backToY);
     }
 
     private void completeBack(float x, float y) {
-        scheduleBackStep(0);
+        scheduleBackFrame(false);
         int f = backFinger;
-        backStep = 0;
+        backEnding = false;
+        backStartNs = 0L;
         backFinger = -1;
         backMode = MODE_NONE;
         if (f >= 0 && f < MAX_FINGERS && pointerOfFinger[f] == SYNTHETIC) {
@@ -334,7 +348,8 @@ abstract class TouchSlots implements Runnable {
     private boolean backHeld() {
         if (backFinger >= 0 && pointerOfFinger[backFinger] != SYNTHETIC) {
             backFinger = -1;
-            backStep = 0;
+            backEnding = false;
+            backStartNs = 0L;
             backMode = MODE_NONE;
         }
         return backFinger >= 0;

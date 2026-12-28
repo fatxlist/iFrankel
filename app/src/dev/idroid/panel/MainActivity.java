@@ -513,6 +513,11 @@ public class MainActivity extends Activity {
                     () -> { if (panel != null) panel.resyncOrientation(); });
         }
         panel = new PanelView(this);
+        panel.onPowerSaveChanged(() -> {
+            if (!started || isFinishing() || isDestroyed()) return;
+            refreshPowerState();
+            syncDisplayRefreshRate();
+        });
         if (phone) getSharedPreferences("panel", MODE_PRIVATE)
                 .registerOnSharedPreferenceChangeListener(lockPrefChanged);
         if (orientationLock != null) {
@@ -1457,6 +1462,7 @@ public class MainActivity extends Activity {
             batteryDialog = null;
         }
         refreshPowerState();
+        if (panel != null) panel.syncPowerSave(powerSave);
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
         syncDisplayRefreshRate();
@@ -1573,6 +1579,7 @@ public class MainActivity extends Activity {
         else registerReceiver(powerSaveMode, powerSaveFilter);
         registerLockReceiver();
         refreshPowerState();
+        if (panel != null) panel.syncPowerSave(powerSave);
         if (orientationLock != null) orientationLock.start();
         android.view.Display startDisplay = currentDisplay();
         lastDisplayRotationState = displayRotationState(startDisplay);
@@ -1739,6 +1746,7 @@ public class MainActivity extends Activity {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
             powerSave = powerManager != null && powerManager.isPowerSaveMode();
+            if (panel != null) panel.syncPowerSave(powerSave);
             syncDisplayRefreshRate();
         }
     };

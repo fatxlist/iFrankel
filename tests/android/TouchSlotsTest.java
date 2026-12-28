@@ -6,7 +6,11 @@ import java.util.Locale;
 
 /** Verifies finger slot self-healing and synthetic edge-back swipe lifecycle in {@link TouchSlots}. */
 public final class TouchSlotsTest extends TouchSlots {
-    private long timerDelay;
+    private static final long FRAME_120HZ_NS = 8_333_333L;
+    private static final long FRAME_60HZ_NS = 16_666_667L;
+
+    private boolean frameScheduled;
+    private long nowNs = 1_000_000_000L;
     private String events = "";
 
     @Override
@@ -21,65 +25,104 @@ public final class TouchSlotsTest extends TouchSlots {
     }
 
     @Override
-    void scheduleBackStep(long delayMs) {
-        timerDelay = delayMs > 0 ? delayMs : 0;
+    void scheduleBackFrame(boolean start) {
+        frameScheduled = start;
     }
 
-    private void tick() {
-        if (timerDelay <= 0) throw new AssertionError("expected active back-end timer");
-        timerDelay = 0;
-        run();
+    @Override
+    long monotonicNanos() {
+        return nowNs;
     }
 
-    private void expect(String expected, boolean expectedTimer) {
-        boolean hasTimer = timerDelay > 0;
-        if (!events.equals(expected) || hasTimer != expectedTimer) {
-            throw new AssertionError("expected '" + expected + "' timer=" + expectedTimer
-                    + ", got '" + events + "' timer=" + hasTimer);
+    private void frame(long dtNs) {
+        if (!frameScheduled) throw new AssertionError("expected active back-end frame callback");
+        frameScheduled = false;
+        nowNs += dtNs;
+        onBackFrame(nowNs);
+    }
+
+    private void drainFrames(long dtNs) {
+        int guard = 0;
+        while (frameScheduled) {
+            if (++guard > 32) throw new AssertionError("frame callback did not complete");
+            frame(dtNs);
+        }
+    }
+
+    private void expect(String expected, boolean expectedFrame) {
+        if (!events.equals(expected) || frameScheduled != expectedFrame) {
+            throw new AssertionError("expected '" + expected + "' frame=" + expectedFrame
+                    + ", got '" + events + "' frame=" + frameScheduled);
         }
         events = "";
     }
 
     private void testNormalCommitAndCancel() {
-        // Left-edge predictive back swipe committed past halfway across 4 steps.
+        // Left-edge predictive back swipe committed at 120 Hz (~8.33 ms per frame) over 48 ms.
         if (!backStart(10L, 0.10f, 0.50f, false)) throw new AssertionError("backStart");
         if (!alone(0)) throw new AssertionError("single synthetic finger is alone");
         backMove(0.20f, 0.50f);
         expect("bd0:0.00,0.50 bm0:0.10,0.50 bm0:0.20,0.50 ", false);
         backEnd(true);
         expect("", true);
-        tick();
-        tick();
-        tick();
-        tick();
-        expect("bm0:0.30,0.50 bm0:0.40,0.50 bm0:0.50,0.50 bm0:0.60,0.50 bu0:0.60,0.50 ", false);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        expect("bm0:0.27,0.50 bm0:0.34,0.50 bm0:0.41,0.50 bm0:0.48,0.50 bm0:0.55,0.50 bm0:0.60,0.50 bu0:0.60,0.50 ", false);
         if (!isEmpty()) throw new AssertionError("slots must be empty after backEnd finishes");
 
-        // Right-edge predictive back swipe cancelled returns to 1.00.
+        // Right-edge predictive back swipe cancelled at 60 Hz (~16.67 ms per frame) returns to 1.00.
         backStart(20L, 0.80f, 0.40f, true);
         expect("bd0:1.00,0.40 bm0:0.80,0.40 ", false);
         backEnd(false);
-        for (int i = 0; i < BACK_END_STEPS; ++i) tick();
-        expect("bm0:0.85,0.40 bm0:0.90,0.40 bm0:0.95,0.40 bm0:1.00,0.40 bu0:1.00,0.40 ", false);
+        expect("", true);
+        frame(FRAME_60HZ_NS);
+        frame(FRAME_60HZ_NS);
+        frame(FRAME_60HZ_NS);
+        expect("bm0:0.87,0.40 bm0:0.94,0.40 bm0:1.00,0.40 bu0:1.00,0.40 ", false);
         if (!isEmpty()) throw new AssertionError("slots must be empty after cancelled backEnd");
+
+        // Exact completion boundary (elapsed == BACK_END_DURATION_NS) ends immediately.
+        backStart(25L, 0.20f, 0.50f, false);
+        events = "";
+        backEnd(true);
+        frame(BACK_END_DURATION_NS);
+        expect("bm0:0.60,0.50 bu0:0.60,0.50 ", false);
+        if (!isEmpty()) throw new AssertionError("slots must be empty at exact duration boundary");
+
+        // Non-positive elapsed time emits no duplicate MOVE and keeps the callback scheduled.
+        backStart(28L, 0.20f, 0.50f, false);
+        events = "";
+        backEnd(true);
+        frameScheduled = false;
+        onBackFrame(nowNs - 1_000_000L);
+        expect("", true);
+        frame(0L);
+        expect("", true);
+        frame(BACK_END_DURATION_NS + 5_000_000L);
+        expect("bm0:0.60,0.50 bu0:0.60,0.50 ", false);
+        if (!isEmpty()) throw new AssertionError("slots must be empty past duration");
     }
 
     private void testOverlappingAndStalledBackEnd() {
         // A second back swipe starting before the 48 ms tail completes flushes the first swipe
-        // cleanly and starts the new swipe instead of dropping it behind backStep != 0.
+        // cleanly and starts the new swipe instead of dropping it behind backEnding.
         backStart(30L, 0.20f, 0.50f, false);
         events = "";
         backEnd(true);
-        tick();  // step 1 of 4 -> 0.30
+        frame(FRAME_120HZ_NS);
         events = "";
 
-        // Second swipe arrives while timer is still pending (or even if View.postDelayed stalled).
+        // Second swipe arrives while frame callback is still pending.
         backStart(40L, 0.15f, 0.60f, false);
         expect("bm0:0.60,0.50 bu0:0.60,0.50 bd0:0.00,0.60 bm0:0.15,0.60 ", false);
         backMove(0.25f, 0.60f);
         expect("bm0:0.25,0.60 ", false);
         backEnd(true);
-        for (int i = 0; i < BACK_END_STEPS; ++i) tick();
+        drainFrames(FRAME_120HZ_NS);
         if (!isEmpty()) throw new AssertionError("slots must be empty after overlapping backEnd");
         events = "";
     }
@@ -155,7 +198,7 @@ public final class TouchSlotsTest extends TouchSlots {
         expect("cf1@700:0.85,0.35 bd0:0.00,0.50 bm0:0.12,0.50 ", false);
         if (!alone(0)) throw new AssertionError("synthetic back finger must be alone after clearing physical orphan");
         backEnd(true);
-        for (int i = 0; i < BACK_END_STEPS; ++i) tick();
+        drainFrames(FRAME_60HZ_NS);
         if (!isEmpty()) throw new AssertionError("slots must be empty after recovered backEnd");
         events = "";
 
@@ -171,52 +214,79 @@ public final class TouchSlotsTest extends TouchSlots {
         release(swSlot);
     }
 
-    private void testDetachFlushesEndingBack() {
+    private void testMidCompletionCancellation() {
+        // Detach mid-flick: cancelAll(..., true) cancels the frame callback and flushes lift.
         backStart(850L, 0.25f, 0.50f, false);
         events = "";
         backEnd(true);
-        tick();  // step 1
+        frame(FRAME_120HZ_NS);
         events = "";
-        // View detaches mid-flick: cancelAll(..., true) flushes the lift instead of leaking SYNTHETIC.
         cancelAll(900L, true);
         expect("bm0:0.60,0.50 bu0:0.60,0.50 ", false);
         if (!isEmpty()) throw new AssertionError("detach must flush ending back and free slot");
+
+        // Stale frame callback after cancellation is a safe no-op.
+        onBackFrame(nowNs + FRAME_120HZ_NS);
+        expect("", false);
+
+        // Reset mid-completion immediately cancels the frame callback and clears state.
+        backStart(920L, 0.20f, 0.50f, false);
+        events = "";
+        backEnd(true);
+        frame(FRAME_60HZ_NS);
+        events = "";
+        if (!frameScheduled) throw new AssertionError("expected active frame before reset");
+        reset();
+        expect("", false);
+        if (!isEmpty()) throw new AssertionError("reset must clear slot immediately");
+        onBackFrame(nowNs + FRAME_60HZ_NS);
+        expect("", false);
     }
 
     private void testHomeSwipeCommitCancelAndHealing() {
         // Bottom-edge Home swipe starts at (0.50, 1.00) with at least HOME_START_LIFT, tracks
-        // upward progress interactively, and flicks cleanly past HOME_COMMIT_Y over 3 steps.
+        // upward progress interactively, and flicks cleanly past HOME_COMMIT_Y over 30 ms at 120 Hz.
         if (!homeStart(1000L, 0.0f)) throw new AssertionError("homeStart");
         if (!alone(0)) throw new AssertionError("synthetic home finger must be alone");
         homeMove(0.11f);
         expect("bd0:0.50,1.00 bm0:0.50,0.98 bm0:0.50,0.89 ", false);
         backEnd(true);
-        if (timerDelay != HOME_END_STEP_MS) throw new AssertionError("expected HOME_END_STEP_MS, got " + timerDelay);
         expect("", true);
-        tick();
-        tick();
-        tick();
-        expect("bm0:0.50,0.81 bm0:0.50,0.73 bm0:0.50,0.65 bu0:0.50,0.65 ", false);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        frame(FRAME_120HZ_NS);
+        expect("bm0:0.50,0.82 bm0:0.50,0.76 bm0:0.50,0.69 bm0:0.50,0.65 bu0:0.50,0.65 ", false);
         if (!isEmpty()) throw new AssertionError("slots must be empty after home commit");
 
-        // Deep drag (> 0.35 lift) still gets at least HOME_COMMIT_MIN_TRAVEL upward flick on commit.
+        // Deep drag (> 0.35 lift) still gets at least HOME_COMMIT_MIN_TRAVEL upward flick on commit (60 Hz).
         homeStart(1050L, 0.40f);
         homeMove(0.50f);
         expect("bd0:0.50,1.00 bm0:0.50,0.60 bm0:0.50,0.50 ", false);
         backEnd(true);
-        for (int i = 0; i < HOME_END_STEPS; ++i) tick();
-        expect("bm0:0.50,0.45 bm0:0.50,0.40 bm0:0.50,0.35 bu0:0.50,0.35 ", false);
+        frame(FRAME_60HZ_NS);
+        frame(FRAME_60HZ_NS);
+        expect("bm0:0.50,0.42 bm0:0.50,0.35 bu0:0.50,0.35 ", false);
         if (!isEmpty()) throw new AssertionError("slots must be empty after deep home commit");
 
-        // Cancel from mid-drag animates back down to the bottom edge (1.00) and lifts.
+        // Exact completion boundary (elapsed == HOME_END_DURATION_NS) ends immediately.
+        homeStart(1075L, 0.11f);
+        events = "";
+        backEnd(true);
+        frame(HOME_END_DURATION_NS);
+        expect("bm0:0.50,0.65 bu0:0.50,0.65 ", false);
+        if (!isEmpty()) throw new AssertionError("slots must be empty at exact home duration boundary");
+
+        // Cancel from mid-drag animates back down to the bottom edge (1.00) and lifts (60 Hz).
         homeStart(1100L, 0.21f);
         expect("bd0:0.50,1.00 bm0:0.50,0.79 ", false);
         backEnd(false);
-        for (int i = 0; i < HOME_END_STEPS; ++i) tick();
-        expect("bm0:0.50,0.86 bm0:0.50,0.93 bm0:0.50,1.00 bu0:0.50,1.00 ", false);
+        frame(FRAME_60HZ_NS);
+        frame(FRAME_60HZ_NS);
+        expect("bm0:0.50,0.91 bm0:0.50,1.00 bu0:0.50,1.00 ", false);
         if (!isEmpty()) throw new AssertionError("slots must be empty after home cancel");
 
-        // Cancel when already dragged back to the edge finishes immediately without waiting for timers.
+        // Cancel when already dragged back to the edge finishes immediately without waiting for frames.
         homeStart(1150L, 0.10f);
         homeMove(0.01f);
         events = "";
@@ -224,11 +294,11 @@ public final class TouchSlotsTest extends TouchSlots {
         expect("bm0:0.50,1.00 bu0:0.50,1.00 ", false);
         if (!isEmpty()) throw new AssertionError("immediate cancel at rim must free slot");
 
-        // A physical touch arriving mid-flick flushes the Home gesture to its target Y before touching down.
+        // A physical touch arriving mid-flick cancels the frame callback and flushes Home to target Y.
         homeStart(1200L, 0.20f);
         events = "";
         backEnd(true);
-        tick();
+        frame(FRAME_120HZ_NS);
         events = "";
         onPrimaryDown(1250L);
         expect("bm0:0.50,0.65 bu0:0.50,0.65 ", false);
@@ -251,7 +321,7 @@ public final class TouchSlotsTest extends TouchSlots {
         t.testOverlappingAndStalledBackEnd();
         t.testAbandonedOnBackStartedSelfHeals();
         t.testOrphanedMultiTouchSlotSelfHeals();
-        t.testDetachFlushesEndingBack();
+        t.testMidCompletionCancellation();
         t.testHomeSwipeCommitCancelAndHealing();
         System.out.println("TouchSlotsTest: ok");
     }

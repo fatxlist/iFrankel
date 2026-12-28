@@ -71,6 +71,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private volatile int requestedHz;
     private volatile boolean saverOn;  // saver as last applied; any thread
+    private Runnable onPowerSaveChanged;
     // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
     // beat cannot move (kernel/main.cpp baked --refresh into its environment at
@@ -85,6 +86,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (saver == saverOn) return;
             saverOn = saver;
             applyRate(effectiveHz(saver));
+            if (onPowerSaveChanged != null) onPowerSaveChanged.run();
         }
     };
     private final float defaultAspect;
@@ -146,6 +148,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
     private static final float RIM_MM = 3.5f;
     private Choreographer.FrameCallback switcherTick;
+    private boolean backFramePosted;
+    private final Choreographer.FrameCallback backFrame = new Choreographer.FrameCallback() {
+        @Override public void doFrame(long frameTimeNanos) {
+            backFramePosted = false;
+            if (link == null) {
+                slots.reset();
+                return;
+            }
+            slots.onBackFrame(frameTimeNanos);
+        }
+    };
     /** Finger slot table and synthetic back-swipe state machine. Main thread. */
     private final TouchSlots slots = new TouchSlots() {
         @Override void backTouch(int finger, int phase, float u, float v) {
@@ -155,9 +168,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (!rim.cancel(finger))
                 link.touch(nanos, finger, PanelLink.CANCEL, x, y, touchMode != MacTouchMode.TOUCHSCREEN);
         }
-        @Override void scheduleBackStep(long delayMs) {
-            removeCallbacks(this);
-            if (delayMs > 0) postDelayed(this, delayMs);
+        @Override void scheduleBackFrame(boolean start) {
+            if (start) {
+                if (!backFramePosted) {
+                    backFramePosted = true;
+                    Choreographer.getInstance().postFrameCallback(backFrame);
+                }
+            } else if (backFramePosted) {
+                backFramePosted = false;
+                Choreographer.getInstance().removeFrameCallback(backFrame);
+            }
         }
     };
     /** A finger down in a rim's band: a swipe in over the edge or a tap where it is (RimTouch, #2525). Main thread. */
@@ -1997,8 +2017,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
     }
 
+    /** Told on the main thread when saverObserver sees a Battery Saver change. */
+    void onPowerSaveChanged(Runnable r) {
+        onPowerSaveChanged = r;
+    }
+
+    /** Reconciles Battery Saver state and requested refresh rate with MainActivity. */
+    void syncPowerSave(boolean saver) {
+        saverOn = saver;
+        applyRate(effectiveHz(saver));
+    }
+
     int targetRefreshHz() {
-        int hz = effectiveHz(saverOn);
+        int hz = effectiveHz(saverOnNow());
         return hz > 0 ? hz : Gpu.RefreshMode.current(getContext()).hz;
     }
 
