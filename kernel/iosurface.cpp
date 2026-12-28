@@ -771,14 +771,16 @@ bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64
 // its part of the surface RAM from `ram_at` (or its per-surface dma-heap fd when `dma_backed`).
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false,
             uint64_t ram_at = 0, bool dma_backed = false, int prefetched_fd = -1) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) {
-      if (prefetched_fd >= 0) close(prefetched_fd);
-      l.refs++;
-      *out = l;
-      return true;
-    }
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    for (auto& l : g_local)
+      if (l.id == id) {
+        if (prefetched_fd >= 0) close(prefetched_fd);
+        l.refs++;
+        *out = l;
+        return true;
+      }
+  }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
@@ -817,27 +819,50 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
-  memobj::bump_maps_gen();
-  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at, 0, 0, dma_backed});
-  *out = g_local.back();
+  bool duplicate = false;
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    for (auto& l : g_local)
+      if (l.id == id) {
+        l.refs++;
+        *out = l;
+        duplicate = true;
+        break;
+      }
+    if (!duplicate) {
+      memobj::bump_maps_gen();
+      g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at, 0, 0, dma_backed});
+      *out = g_local.back();
+    }
+  }
+  if (duplicate) vm::release(addr, len);
   return true;
 }
 
 // Lets go of one reference to the mapping. A request's (pages_for_gpu) goes once: where the guest
 // let go too often and took it, registration_done finds none, and takes no other's.
 bool detach(uint32_t id, bool request = false) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    Local& l = g_local[i];
-    if (l.id != id || (request ? l.requests : l.refs) <= 0) continue;
-    --l.refs;
-    if (request || l.refs < l.requests) --l.requests;
-    if (l.refs > 0 || l.busy > 0) return true;
-    vm::release(g_local[i].addr, g_local[i].len);
-    g_local.erase(g_local.begin() + static_cast<long>(i));
-    return true;
+  uint64_t rel_addr = 0, rel_len = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    bool found = false;
+    for (size_t i = 0; i < g_local.size(); ++i) {
+      Local& l = g_local[i];
+      if (l.id != id || (request ? l.requests : l.refs) <= 0) continue;
+      --l.refs;
+      if (request || l.refs < l.requests) --l.requests;
+      if (l.refs <= 0 && l.busy <= 0) {
+        rel_addr = l.addr;
+        rel_len = l.len;
+        g_local.erase(g_local.begin() + static_cast<long>(i));
+      }
+      found = true;
+      break;
+    }
+    if (!found) return false;
   }
-  return false;
+  if (rel_addr) vm::release(rel_addr, rel_len);
+  return true;
 }
 
 enum class Access { Attachment, Read, LockWrite, UnlockWrite };
@@ -856,16 +881,21 @@ uint64_t pin_local(uint32_t id, Access access) {
 }
 
 void unpin_local(uint32_t id) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (g_local[i].busy > 0) --g_local[i].busy;
-    if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
-      vm::release(g_local[i].addr, g_local[i].len);
-      g_local.erase(g_local.begin() + static_cast<long>(i));
+  uint64_t rel_addr = 0, rel_len = 0;
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    for (size_t i = 0; i < g_local.size(); ++i) {
+      if (g_local[i].id != id) continue;
+      if (g_local[i].busy > 0) --g_local[i].busy;
+      if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
+        rel_addr = g_local[i].addr;
+        rel_len = g_local[i].len;
+        g_local.erase(g_local.begin() + static_cast<long>(i));
+      }
+      break;
     }
-    return;
   }
+  if (rel_addr) vm::release(rel_addr, rel_len);
 }
 
 void dec_write_locks(uint64_t addr) {
