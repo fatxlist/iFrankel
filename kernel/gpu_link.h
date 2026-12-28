@@ -148,11 +148,16 @@ enum Op : uint32_t {
   // when the host advertised kOpenOneWay in kOpen's reply, on the client's dedicated
   // ordered socket so it executes in strict FIFO order ahead of later client calls.
   kMethodNoReply = 21,
-  // Upgrades an already-open/attached client connection to a shared-memory SPSC RPC ring
-  // (kernel/gpu_shm_rpc.h): replies with out[0] = ring mapping bytes and SCM_RIGHTS memfd,
-  // then serves kMethod / kMethodNoReply records from that mapping while keeping the socket
-  // open for peer-disconnect detection. Only sent when kOpen advertised kOpenShmRpc.
+  // Upgrades an already-open/attached client connection to a v1 shared-memory SPSC RPC ring
+  // (kernel/gpu_shm_rpc.h, ShmRpc): replies with out[0] = ring mapping bytes and SCM_RIGHTS
+  // memfd, then serves kMethod / kMethodNoReply records from that mapping while keeping the
+  // socket open for peer-disconnect detection. Only sent when kOpen advertised kOpenShmRpc.
   kAttachShmRpc = 22,
+  // Upgrades an already-open/attached client connection to a v2 shared-memory SPSC RPC ring
+  // with Shared pool write-protection watch bitmaps (kernel/gpu_shm_rpc.h, ShmRpcWatch).
+  // Only sent when kOpen advertised kOpenShmRpcWatch; older hosts only advertise kOpenShmRpc
+  // and continue to use kAttachShmRpc (v1).
+  kAttachShmRpcWatch = 23,
   // Optional per-IOSurface /dev/dma_heap/system backing (advertised by kSurfaceDmaHeap in
   // kSurfaceRam's out[1]). Allocates and registers [ram_offset, ram_offset + length) in
   // gpu-host and returns a dup'd dma-buf fd over SCM_RIGHTS.
@@ -165,6 +170,7 @@ enum Op : uint32_t {
 };
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;
+inline constexpr uint64_t kOpenShmRpcWatch = 4u;
 // Returned in kPresent's out[0] alongside kIOReturnUnsupported (and in kSwap's optional
 // out[1] alongside SwapResult::Panel) when the Android app explicitly reported
 // kDisplayShowingHidden (distinguishing an intentionally hidden display from fallback
