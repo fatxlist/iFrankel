@@ -1,11 +1,13 @@
 # Session Log
 
 ## Current State
-- [x] Изоляция `Site::TextureBlock` от BDA `VkBuffer`, откат `E3`, защита `Laid::DmaBuf`, компромисс `F4` (`<= 4 MiB` + `MappedOvers 64 MiB`), исключение bufferless `TextureBlock` из D3 BDA-давления, тюнинг `MemAvailable`/`IDLE_EVENTS` (`9faea1c6`, `f0f187b9`, `49c2e39d`)
-- [x] Явный переключатель частоты `120 Гц` / `60 Гц`, фикс LTPO-осцилляции `120↔60 Гц` в `MainActivity`/`PanelView` и `FIXED_SOURCE` на 60 Гц (`6cbbb095`)
-- [x] Фикс `#3647` в `writes_ordered()`, Android-кап `recommendedMaxWorkingSetSize` до `1 GiB` (`maxBufferLength = 768 MiB`), 5 счётчиков причин рестартов (`2add467e`, `versionCode=2469`) и 120 Гц диагностический прогон (доказано: 100% / `21 955` рестартов в минуту — `feedback_move_beyond`, т.е. render-pass blur)
-- [ ] Выяснить причину отказов `CA_DISABLE_COMPUTE_BLUR=0` (467 failed CB на V2 в `docs/baseline.md`) — главный рычаг для разгрузки PowerVR на 120 Гц / Control Center / App Library
-- [ ] Разобраться с пиком `2.38 GiB` (`3.04 GiB` held) живых текстур (iOS видит `11.3 GiB` RAM хоста в `ikernel` и игнорирует мягкий `1 GiB` working set)
+- [x] Изоляция `Site::TextureBlock` от BDA `VkBuffer`, откат `E3`, защита `Laid::DmaBuf`, `F4`, `MappedOvers 64 MiB`, `MemAvailable`/`IDLE_EVENTS` (`9faea1c6`, `f0f187b9`, `49c2e39d`), переключатель `120/60 Гц` (`6cbbb095`), фикс `#3647` + `1 GiB` working-set cap + 5 счётчиков `rt-interrupt-*` (`2add467e`)
+- [x] Диагностика 4 флагов `CA_DISABLE_*_COMPUTE*` и V2 на PowerVR `26.1@6967606` (0 failed CB, 0 артефактов; `COMPUTE_DOWNSAMPLE_BLUR=0` замедляет CC на +46.4% из-за 24 `Render↔Compute` переключений → оставить все 4 флага `=1`)
+- [x] A/B `GlassPerf` (`scale=0.25`: +45% AppLib, −30.6% tex RAM), `390 pt @2` (+100% CC, +70% AppLib, −84.4% tex RAM), `Direct Display` × `Adaptive Phase` (`swap-to-pic med` `37.9 → 11.7 мс`), аудит `R1170x2628/LS` (628/995 сбрасывают scissor на `fixed_frag_lph_cph`) и пика `4.16 GiB` (`Places` 64 MiB + `hw.memsize` 11.3 GiB / `task_limit_bytes` 5.65 GiB)
+- [x] Коммит `033f5851`: учёт применённых кадров в `app/jni/display.c`, включение `IDROID_DISPLAY_DIRECT=1` и `--adaptive-phase` (Android 13+) по умолчанию + `--no-adaptive-phase`, профиль `Native Performance` в `PhoneDisplay`/`SettingsActivity` (en/ru) + `PhoneDisplayTest`; CI `apk.yml` (`52281521046`) `success`, установка и smoke-тест на Pixel 10 (`direct app link`, `--adaptive-phase`, `120.0 Hz`, `0 dropped`, 0 крашей)
+- [ ] Проверить кап `hw.memsize` / `task_limit_bytes()` (`mig.cpp:906`) и размер блока `Places` (`64 MiB`) + циклический стресс-тест памяти (Home → App Library → Control Center → Camera → Safari → Lock/Unlock)
+- [ ] Оптимизировать `RimTouch` (`HOLD_MS = 150` в `RimTouch.java`) и перевести жест App Switcher в `PanelView.java` на `Choreographer`
+- [ ] Провести прогретый 120 Гц контрольный замер `main` (`033f5851`) с FrameTimeline / SurfaceFlinger и проверить переключение `Performance profile` в UI (плюс статус `test.yml` `52281504396`)
 - [ ] Убрать 5 временных диагностических счётчиков `rt-interrupt-*` перед финальной стабилизацией
 - [!] Краш `libsrv_um.so` (`SyncUtilSubmitDataDestroy` `free(-1)`) при открытии Camera HAL под нехваткой RAM — вендорный баг драйвера PowerVR `26.1@6967606`
 
@@ -24,3 +26,20 @@
   - `cargo test -p reims-vgpu-vulkan --lib` падает в предсуществующем `death.rs:2797`; `api_signatures` имеет 17 старых расхождений iFrankel (все 5 новых `interrupt_*` совпали).
   - Переустановка APK сбрасывает кэш шейдеров (`1 523` трансляций) и искажает сравнение 120 Гц прогонов без прогрева.
 - **Файлы:** `gpu/patches/metal2vulkan/*`, `gpu/patches/reims-vgpu/*`, `app/src/dev/idroid/panel/Gpu.java`, `app/src/dev/idroid/panel/MainActivity.java`, `app/src/dev/idroid/panel/PanelView.java`, `app/src/dev/idroid/panel/SettingsActivity.java`, `app/jni/display.c`, `app/res/values/strings.xml`, `app/res/values/settings_help.xml`, `app/res/values-ru/strings.xml`, `app/res/values-ru/settings_help.xml`, `tests/host/test_cpu_refresh_limit.py`, `session-log.md`.
+
+## 2026-12-28 11:18 UTC
+- **Сделано:**
+  - Диагностика 4 флагов `CA_DISABLE_*_COMPUTE*` и V2 на PowerVR DXT-48-1536 (`26.1@6967606`) через `tools/panel.py` + `gpu-host --trace`: `0` failed CB / `0` `rt-refused-*` / `0` артефактов на всех 4 флагах и V2; `CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=0` обнуляет `rt-interrupt-feedback-move-beyond` (`4 048 → 0`), но даёт 24 `Render↔Compute` переключения на кадр CC и замедляет кадры Control Center на +46.4% (`59.9 → 87.7 мс`, max `83.5 → 115.1 мс`).
+  - Раздельные A/B-прогоны: `GlassPerf` (`scale=0.25`: +45% AppLib, −22.7% GPU, −30.6% tex RAM; `blur=12`/`glass=light` ~0%), `390 pt @2` (`780x1752@2`: +100% CC, +70% AppLib, `swap-to-pic med` −77%, −84.4% tex RAM `2620/3008 → 408/512 MiB`), `Direct Display` × `Adaptive Phase` (`swap-to-pic med` `37.9 → 16.6 мс`, вместе `11.7 мс`, `max CB` `92.5 → 75.6 мс`, `stp max` `466.9 → 287.0 мс`).
+  - Аудит `R1170x2628/LS` (`628/995` начинаются с узкого scissor `6.0%` и сбрасываются на неклипированных `fixed_frag_lph_cph` draws; `80` уже сужены `discardable()`) и пика памяти `4.16 GiB` held (`3 581 MiB` live): `MemoryClass::Private.block_len()` = `64 MiB` (`Places`), `ikernel` отдаёт `hw.memsize = 11.3 GiB` и `task_limit_bytes ≈ 5.65 GiB`, поэтому CoreAnimation игнорирует мягкий `recommendedMaxWorkingSetSize = 1 GiB`.
+  - Коммит `033f5851` (rebase поверх `8d068a84..a7d6eb37`, 9 файлов, DCO `-s`): фикс счётчика применённых кадров (`app/jni/display.c`), `IDROID_DISPLAY_DIRECT=1` и `--adaptive-phase` (Android 13+) по умолчанию + `--no-adaptive-phase`, профиль `Native Performance` (`PhoneDisplay.PerfProfile`, `SettingsActivity`, `phone_display.xml` en/ru, `PhoneDisplayTest`).
+  - CI `apk.yml` run `52281521046` (`reuse_ios_cache=true`): `success` за `2m52s` (дубликат `push` `52281504604` отменён; `test.yml` `52281504396` оставался в `queued`). Установка `iDroid-033f5851.apk` и smoke-тест на Pixel 10: чистые дефолты, `direct app link`, `--adaptive-phase`, `live refresh 120.0 Hz`, `59/59` кадров с `0 dropped`, `0` крашей и `device-lost`/`rt-refused`/`fatal`/`panic`.
+- **Решения / идеи / техдолг:**
+  - Оставить все 4 флага `CA_DISABLE_*_COMPUTE*=1` в `Gpu.java`; не сужать `renderArea` в `pass.rs` для неклипированных `fixed_frag_lph_cph` draws и не сливать проходы мимо RAW-зависимых `R256x256/CS`.
+  - `Direct Display` и `--adaptive-phase` включены по умолчанию; добавлен переключаемый профиль `Performance profile` (`Quality` / `Balanced` / `Performance` 2×+`scale=0.25` / `Custom`).
+  - Следующие цели: кап `hw.memsize`/`task_limit_bytes()` и размер блока `Places` (`64 MiB`) + стресс-тест памяти, `RimTouch` (`HOLD_MS = 150`) и `Choreographer` для жеста App Switcher, прогретый 120 Гц контрольный замер `033f5851` и удаление 5 временных счётчиков `rt-interrupt-*`.
+- **Трения / улучшения процесса:**
+  - Android edge `input swipe` конфликтовал с системными жестами → перешли на `tools/panel.py` + `--panel-port 27042`.
+  - Локальные Java-тесты падали с `AccessDeniedException` на `/data/data/com.termux/files/usr/tmp` без `-Djava.io.tmpdir="$PREFIX/tmp/..."`.
+  - Обход `/proc/<pid>/cmdline` всех дочерних `libikernel.so` переполнял вывод `android_shizuku_exec`. Предложено зафиксировать эти 3 правила в `.agents/skills/ifrankel-pixel10/SKILL.md` (без правок без подтверждения).
+- **Файлы:** `app/jni/display.c`, `app/src/dev/idroid/panel/Gpu.java`, `app/src/dev/idroid/panel/BootStats.java`, `app/src/dev/idroid/panel/PhoneDisplay.java`, `app/src/dev/idroid/panel/SettingsActivity.java`, `app/res/values/phone_display.xml`, `app/res/values-ru/phone_display.xml`, `kernel/main.cpp`, `tests/android/PhoneDisplayTest.java`, `session-log.md`, `TODO.md`.
