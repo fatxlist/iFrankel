@@ -18,7 +18,7 @@ abstract class RimTouch implements Runnable {
      * touch-down then says when the finger came down, and ikernel believes a time up to 250 ms
      * old (mach_time_of): the wait stays well under that, the way to iOS being part of it.
      */
-    static final long HOLD_MS = 150;
+    static final long HOLD_MS = 80;
 
     private int finger = -1;  // the finger held, -1: none
     private long at;

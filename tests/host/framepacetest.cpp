@@ -130,6 +130,11 @@ int main() {
     s.beat += 150 * p;
     s.issue();
     check(!s.pace.later() && !s.pace.budget_ns(), "a long idle expires the estimate and tier");
+    for (int i = 0; i < 40; ++i) s.frame(p / 4, p / 8, 1);
+    check(s.pace.later() == FramePace::most(p), "depth rises again after reset");
+    s.beat += 500 * kMs;
+    s.issue();
+    check(!s.pace.later() && !s.pace.budget_ns(), "500 ms idle expires the estimate and tier");
   }
   {
     Stream s(k120);

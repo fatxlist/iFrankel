@@ -144,7 +144,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // Only WatchCase calls pose(). Until then input need not take the native display lock.
     private volatile boolean hasPoseSource;
     /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
-    private static final float RIM_MM = 5f;
+    private static final float RIM_MM = 3.5f;
+    private Choreographer.FrameCallback switcherTick;
     /** Finger slot table and synthetic back-swipe state machine. Main thread. */
     private final TouchSlots slots = new TouchSlots() {
         @Override void backTouch(int finger, int phase, float u, float v) {
@@ -1078,8 +1079,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         cancelContacts(now, false);
     }
 
+    private void cancelAppSwitcher() {
+        if (switcherTick != null) {
+            Choreographer.getInstance().removeFrameCallback(switcherTick);
+            switcherTick = null;
+        }
+    }
+
     private void cancelContacts(long now, boolean flushEndingBack) {
         endFling();
+        cancelAppSwitcher();
         if (menuBar != null) menuBar.cancel();
         if (touchMouse != null) touchMouse.cancel(now);
         if (link == null) {
@@ -2370,26 +2379,45 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void appSwitcher() {
         if (!showsIos() || !slots.isEmpty()) return;
         endFling();
+        cancelAppSwitcher();
         final int id = slots.nextSwitcherId();
         final int f = slots.fingerOf(id, true);
         if (f < 0) return;
+        final long startNs = System.nanoTime();
         slots.fingerX[f] = 0.5f;
         slots.fingerY[f] = 1f;
-        link.touch(System.nanoTime(), f, PanelLink.DOWN, slots.fingerX[f], slots.fingerY[f], false);
-        for (int i = 1; i <= 28; i++) {
-            float remaining = 1f - i / 28f;
-            final float y = 0.62f + 0.38f * remaining * remaining;
-            postDelayed(() -> {
-                if (!slots.matches(f, id)) return;
-                slots.fingerY[f] = y;
-                link.touch(System.nanoTime(), f, PanelLink.MOVE, slots.fingerX[f], y, false);
-            }, i * 16L);
-        }
-        postDelayed(() -> {
-            if (!slots.matches(f, id)) return;
-            link.touch(System.nanoTime(), f, PanelLink.UP, slots.fingerX[f], slots.fingerY[f], false);
-            slots.release(f);
-        }, 28 * 16L + 300);
+        link.touch(startNs, f, PanelLink.DOWN, slots.fingerX[f], slots.fingerY[f], false);
+        switcherTick = new Choreographer.FrameCallback() {
+            private boolean reachedTop;
+
+            @Override public void doFrame(long frameNanos) {
+                if (!slots.matches(f, id) || link == null) {
+                    switcherTick = null;
+                    return;
+                }
+                long nowNs = System.nanoTime();
+                long elapsedNs = Math.max(0L, nowNs - startNs);
+                if (elapsedNs < 448_000_000L) {
+                    float remaining = 1f - elapsedNs / 448_000_000f;
+                    float y = 0.62f + 0.38f * remaining * remaining;
+                    slots.fingerY[f] = y;
+                    link.touch(nowNs, f, PanelLink.MOVE, slots.fingerX[f], y, false);
+                    Choreographer.getInstance().postFrameCallback(this);
+                } else if (!reachedTop) {
+                    reachedTop = true;
+                    slots.fingerY[f] = 0.62f;
+                    link.touch(nowNs, f, PanelLink.MOVE, slots.fingerX[f], 0.62f, false);
+                    Choreographer.getInstance().postFrameCallback(this);
+                } else if (elapsedNs < 748_000_000L) {
+                    Choreographer.getInstance().postFrameCallback(this);
+                } else {
+                    link.touch(nowNs, f, PanelLink.UP, slots.fingerX[f], slots.fingerY[f], false);
+                    slots.release(f);
+                    switcherTick = null;
+                }
+            }
+        };
+        Choreographer.getInstance().postFrameCallback(switcherTick);
     }
 
     void home() {

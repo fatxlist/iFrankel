@@ -13,6 +13,7 @@ namespace idroid {
 class FramePace {
  public:
   static constexpr uint64_t kWayNs = 2 * (1000000000ull / 60);
+  static constexpr uint64_t kIdleResetNs = 500000000ull;
   static constexpr uint32_t kDeepest = 7;
 
   static uint32_t most(uint64_t period) {
@@ -25,7 +26,8 @@ class FramePace {
   // later, after a phase change, or after a different queue depth was chosen.
   uint64_t not_before(uint32_t swap, uint64_t asked, uint64_t given, uint64_t lead, uint64_t period) {
     if (!period || !asked || !lead) return 0;
-    if (period != period_ || given < given_ || given - given_ >= 120 * period) {
+    const uint64_t idle_reset = std::min<uint64_t>(120 * period, kIdleResetNs);
+    if (period != period_ || given < given_ || given - given_ >= idle_reset) {
       *this = {};
       period_ = period;
     } else if (given - given_ >= 4 * period) {
