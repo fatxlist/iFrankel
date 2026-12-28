@@ -156,12 +156,12 @@ enum Op : uint32_t {
   // Optional per-IOSurface /dev/dma_heap/system backing (advertised by kSurfaceDmaHeap in
   // kSurfaceRam's out[1]). Allocates and registers [ram_offset, ram_offset + length) in
   // gpu-host and returns a dup'd dma-buf fd over SCM_RIGHTS.
-  kSurfaceDmaAlloc = 23,
+  kSurfaceDmaAlloc = 0x1000,
   // Returns a dup'd dma-buf fd for an active dma-heap-backed IOSurface id in in[0].
-  kSurfaceDmaFd = 24,
+  kSurfaceDmaFd = 0x1001,
   // Unregisters and releases the dma-heap backing of retired IOSurface id in[0] once no
   // live SurfaceBlock holds it (kIOReturnBusy otherwise).
-  kSurfaceDmaFree = 25,
+  kSurfaceDmaFree = 0x1002,
 };
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;
