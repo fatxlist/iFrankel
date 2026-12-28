@@ -238,6 +238,7 @@ struct MemoryStatus {
   static constexpr uint32_t kPriorityAssertion = 1u << 2;  // P_MEMSTAT_PRIORITY_ASSERTION
   static constexpr uint32_t kElevatedInactive = 1u << 3;   // P_MEMSTAT_USE_ELEVATED_INACTIVE_BAND
   static constexpr uint32_t kEffectiveInit = 1u << 4;      // effective_priority initialized
+  static constexpr uint32_t kMemlimitSet = 1u << 5;        // memlimit_* explicitly set
 
   // posix_spawnattr psa_jetsam_flags bits (XNU bsd/sys/spawn_internal.h).
   static constexpr uint16_t kSpawnJetsamSet = 0x8000;
@@ -251,6 +252,9 @@ struct MemoryStatus {
   static constexpr uint32_t kCmdGetPriorityList = 1;
   static constexpr uint32_t kCmdSetPriorityProperties = 2;
   static constexpr uint32_t kCmdGetJetsamSnapshot = 3;
+  static constexpr uint32_t kCmdSetMemlimitProperties = 7;
+  static constexpr uint32_t kCmdGetMemlimitProperties = 8;
+  static constexpr uint32_t kMemlimitFatal = 1;  // MEMORYSTATUS_MEMLIMIT_ATTR_FATAL
   static constexpr uint32_t kCmdElevatedInactiveEnable = 14;
   static constexpr uint32_t kCmdElevatedInactiveDisable = 15;
   static constexpr uint32_t kCmdSetProcessIsManaged = 16;
@@ -265,6 +269,10 @@ struct MemoryStatus {
   int64_t idle_since_ns;  // steady_clock ns when effective_priority last entered kPrioIdle
   uint64_t user_data;
   uint32_t state;
+  int32_t memlimit_active;
+  int32_t memlimit_inactive;
+  bool memlimit_active_fatal;
+  bool memlimit_inactive_fatal;
   uint8_t relaunch_flags;
 
   bool managed() const { return (state & kManaged) != 0; }

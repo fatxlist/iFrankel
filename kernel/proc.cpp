@@ -5762,6 +5762,14 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
     uint64_t user_data;
   };
   static_assert(sizeof(PriorityProperties) == 16 && offsetof(PriorityProperties, user_data) == 8);
+  // XNU arm64 memorystatus_memlimit_properties_t (bsd/sys/kern_memorystatus.h).
+  struct MemlimitProperties {
+    int32_t memlimit_active;
+    uint32_t memlimit_active_attr;
+    int32_t memlimit_inactive;
+    uint32_t memlimit_inactive_attr;
+  };
+  static_assert(sizeof(MemlimitProperties) == 16);
   // XNU arm64 memorystatus_properties_entry_v1_t (bsd/sys/kern_memorystatus.h).
   struct GroupEntryV1 {
     int32_t version;
@@ -5785,6 +5793,59 @@ trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64
     case MemoryStatus::kCmdGetPriorityList:
     case MemoryStatus::kCmdGetJetsamSnapshot:
       return trap::Sys::ok(0);
+
+    case MemoryStatus::kCmdSetMemlimitProperties: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0 || !buffer || buffersize != sizeof(MemlimitProperties))
+        return trap::Sys::fail(d::EINVAL_);
+      MemlimitProperties props{};
+      if (!trap::copy_in(&props, buffer, sizeof props)) return trap::Sys::fail(d::EFAULT_);
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      p->memstat.memlimit_active = props.memlimit_active;
+      p->memstat.memlimit_inactive = props.memlimit_inactive;
+      p->memstat.memlimit_active_fatal = props.memlimit_active_attr & MemoryStatus::kMemlimitFatal;
+      p->memstat.memlimit_inactive_fatal =
+          props.memlimit_inactive_attr & MemoryStatus::kMemlimitFatal;
+      p->memstat.state |= MemoryStatus::kMemlimitSet;
+      return trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdGetMemlimitProperties: {
+      // JavaScriptCore sizes its heap, WebKit's caches and WebAssembly's memories by this.
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      // XNU arm64 memorystatus_memlimit_properties2_t: the first form, and what a debug kernel
+      // adds to the limit (bsd/sys/kern_memorystatus.h).
+      struct MemlimitProperties2 {
+        MemlimitProperties v1;
+        uint32_t increase_mb, increase_bytes;
+      };
+      static_assert(sizeof(MemlimitProperties2) == 24);
+      if (pid == 0 || !buffer ||
+          (buffersize != sizeof(MemlimitProperties) && buffersize != sizeof(MemlimitProperties2)))
+        return trap::Sys::fail(d::EINVAL_);
+      MemoryStatus own{};
+      {
+        shm::Hold h(g->lock);
+        const Proc* p = lookup(pid);
+        if (!p) return trap::Sys::fail(d::ESRCH_);
+        if (p->memstat.state & MemoryStatus::kMemlimitSet) own = p->memstat;
+      }
+      // Without a limit of its own (0 or less) a process has the system-wide one, which XNU
+      // always marks as fatal, also when it was set by its value.
+      const int32_t system_mb = static_cast<int32_t>(mig::task_limit_bytes() >> 20);
+      auto limit = [&](int32_t mb) { return mb > 0 ? mb : system_mb; };
+      auto attr = [&](int32_t mb, bool fatal) {
+        return fatal || limit(mb) == system_mb ? MemoryStatus::kMemlimitFatal : 0u;
+      };
+      const MemlimitProperties2 props{
+          {limit(own.memlimit_active), attr(own.memlimit_active, own.memlimit_active_fatal),
+           limit(own.memlimit_inactive), attr(own.memlimit_inactive, own.memlimit_inactive_fatal)},
+          0, 0};
+      if (!trap::copy_out(buffer, &props, buffersize)) return trap::Sys::fail(d::EFAULT_);
+      return trap::Sys::ok(0);
+    }
 
     case MemoryStatus::kCmdSetPriorityProperties: {
       if (!may_control()) return trap::Sys::fail(d::EPERM_);
