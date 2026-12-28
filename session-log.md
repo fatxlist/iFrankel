@@ -7,11 +7,10 @@
 - [x] Коммит `033f5851`: учёт применённых кадров в `app/jni/display.c`, включение `IDROID_DISPLAY_DIRECT=1` и `--adaptive-phase` (Android 13+) по умолчанию + `--no-adaptive-phase`, профиль `Native Performance` в `PhoneDisplay`/`SettingsActivity` (en/ru) + `PhoneDisplayTest`; CI `apk.yml` (`52281521046`) `success`, установка и smoke-тест на Pixel 10 (`direct app link`, `--adaptive-phase`, `120.0 Hz`, `0 dropped`, 0 крашей)
 - [x] Выборочный порт апстрима `9d90019b..18620fa0` (19 коммитов без правок `guest/`): приватные GPU ops `0x1000..0x1002`, `#5405`, `#5478`, `#5483`+`#5488`, `#5504`, `#5522`, `#5395` (3-кластерный `home_cores.h`), `#5485`, `#5431` (+ru), `#5469`, `#5474`, `#5426`, `#5433`, `#5482`, PR `#5497`/`#5496`/`#5519`/`#5500`/`#5498`/`#5450`, CI-заглушки `18620fa0`; `apk.yml` `52290363545` (`versionCode=2508`), `test.yml` `52295323628` (все Linux/host/Android джобы зелёные)
 - [x] Прогретый 120 Гц замер `versionCode=2508` на Pixel 10 (`780x1752@2 + scale=0.25`): active мед `86.5 FPS` (`max 121.0`), `swap-to-pic` `7.7–8.1 мс`, `0 dropped`, HWC `DEVICE->DEVICE` (`#5483`), `3 083` файла кэша / `93.4%` hits (`#5504`), `cpu_topo: 8 CPUs (1 prime, 5 mid-P, 2 E)` (`#5395`), `0` крашей, скриншоты чистые
-- [ ] Проверить кап `hw.memsize` / `task_limit_bytes()` (`mig.cpp:906`) и размер блока `Places` (`64 MiB`) + циклический стресс-тест памяти (Home → App Library → Control Center → Camera → Safari → Lock/Unlock)
-- [ ] Оптимизировать `RimTouch` (`HOLD_MS = 150` в `RimTouch.java`), перевести жест App Switcher в `PanelView.java` на `Choreographer` и подкрутить `FramePace` (`frame_pace.h`)
-- [ ] Добавить индикацию пути презентации (`AHardwareBuffer` vs CPU fallback `60 FPS`) и счётчик переполнений HID-очереди в `kernel/iokit.cpp`
-- [ ] *(Опционально)* Тёплый контрольный замер `@3x` (`QUALITY`/`BALANCED`) с непрерывным Perfetto FrameTimeline
-- [ ] Убрать 5 временных диагностических счётчиков `rt-interrupt-*` перед финальной стабилизацией
+- [x] Серия P0/техдолг `65e5209a..26d0a7de`: Android-кап гостевой памяти `4 GiB` (`task_limit_bytes=2 GiB`, `65e5209a`), `RimTouch` `HOLD_MS=80` / `RIM_MM=3.5f` + `appSwitcher()` на `Choreographer` + `FramePace` `500 ms` (`48078b61`), телеметрия `display path` / `hid` (`b41d5f64`, `-Werror` фикс `b64772e8`), удаление 5 счётчиков `rt-interrupt-*` + синхронизация `api_signatures.tsv` (`05f8fef3`), вынос IPC/`mmap`/`vm::release` из-под `g_local_lock` в `kernel/iosurface.cpp` (`7dd493fc`), lock-free fast path в `FrameHint::notify_resume()` (`26d0a7de`); `apk.yml` `52358354254` (`versionCode=2517`), `test.yml` `52358352213` (все Linux/host/Android джобы зелёные)
+- [x] Perfetto/ADPF профилирование (`uid 10409`: `gpu-host`/`guest` на `uclamp_min=719–720/722`, `GPU_LOAD_UP=0`, `1 030` Binder tx/10 с) и тёплые прогоны `versionCode=2517` на Pixel 10 (`@2x`: мед `88.1 FPS`, пик `119.0`, `swap-to-pic 7.2 мс`, `256 MiB` held, `0 dropped`, `0 fallbacks`, `rt-presents 3 103`; `@3x`: мед `67.2 FPS`, пик `101.0`, `1 680 / 2 048 MiB` против `3 581 / 4 160 MiB` до капа, `0` крашей, скриншоты чистые)
+- [ ] Провести 20-минутный тепловой прогон на актуальном `main` (`26d0a7de`)
+- [ ] *(Опционально)* Донастроить `@3x` память (кап `< 4 GiB` или `Places`) и `R1170x2628/LS` scissor в Control Center + приоритизация холодной предкомпиляции SpringBoard
 - [!] Краш `libsrv_um.so` (`SyncUtilSubmitDataDestroy` `free(-1)`) при открытии Camera HAL под нехваткой RAM — вендорный баг драйвера PowerVR `26.1@6967606`
 
 ---
@@ -61,3 +60,26 @@
   - Коллизия номеров GPU-операций `23..25` с апстримом `#5405`/`#5483` (вынесены в `0x1000..0x1002`).
   - 3 устаревшие заглушки в `tests/host/*` (`FolderStream`, `displayFailure`, `trap::copy_out`) обнаружились только в CI `test.yml`.
 - **Файлы:** `kernel/gpu_link.h`, `kernel/home_cores.h`, `kernel/signals.cpp`, `gpu/patches/metal2vulkan/*`, `gpu/patches/reims-vgpu/*`, `app/jni/display.c`, `app/src/dev/idroid/panel/*`, `app/res/values-ru/repair_permissions.xml`, `tests/host/*`, `session-log.md`, `TODO.md`.
+
+## 2026-12-28 20:54 UTC
+- **Сделано:**
+  - Коммиты `65e5209a..26d0a7de` (7 DCO-коммитов, запушены в `origin/main`):
+    - `65e5209a` — Android-кап гостевой памяти `4 GiB` (`hw.memsize` / `_COMM_PAGE_MEMORY_SIZE` / `HOST_BASIC_INFO` → `4 GiB`, `task_limit_bytes()` → `2 GiB` вместо `5.65 GiB`) + тесты в `commpagetest.cpp`.
+    - `48078b61` — `RimTouch.HOLD_MS` `150 → 80 мс`, `PanelView.RIM_MM` `5f → 3.5f`, `appSwitcher()` переведён на `Choreographer.FrameCallback`, `FramePace` `kIdleResetNs = 500 ms` + тесты в `framepacetest.cpp`.
+    - `b41d5f64` + `b64772e8` — телеметрия смены пути презентации (`gpu-host direct` vs `cpu panel-link fallback`) и переполнений HID-очереди в `kernel/iokit.cpp` + `(void)fb;` для `-Werror` в `test_gpu_unconfirmed_swap.py`.
+    - `05f8fef3` — удалены 5 временных диагностических счётчиков `rt-interrupt-*` из `metal2vulkan` (`cad36ab`) и `reims-vgpu` (`5f31010`), синхронизирован `api_signatures.tsv` (`3/3 PASS`), экспортированы `gpu/patches/` (`136` / `73` патчей).
+    - `7dd493fc` — вынос `gpu::surface_dma_fd()`, `gpu::surface_ram()`, `open()`/`ftruncate()`, `vm::allocate()`, `mmap()` и `vm::release()` из-под `g_local_lock` в `kernel/iosurface.cpp`.
+    - `26d0a7de` — lock-free fast path в `FrameHint::notify_resume()` (`std::atomic<int64_t> last_report_at_`).
+  - Perfetto/ADPF профилирование на Pixel 10 (`idroid-adpf-active.pftrace`, `27 MiB`): сессии `gpu-host` и `guest` держатся на `uclamp_min = 719–720 / 722`, `GPU_LOAD_UP = 0.0`, `gpu_duration = 0`, `1 030` Binder tx/10 с от `dev.idroid.panel`.
+  - CI и замеры на Pixel 10 (`versionCode=2517`, `apk.yml` `52358354254` `success`, `test.yml` `52358352213` — все Linux/host/Android/scripts/fwprep джобы зелёные):
+    - `@2x` (`780x1752@2 + scale=0.25 + 120 Гц`, `32.6→29.9 °C`): мед **`88.1 FPS`** (пик **`119.0`**), `swap-to-pic 7.2 мс`, `rt-presents 3 103`, `155.9 / 256.0 MiB`, `0 dropped`, `0 fallbacks`, `DEVICE->DEVICE`, `0` крашей.
+    - `@3x` (`1170x2628@3 + scale=0.25 + 120 Гц`, `29.9→28.3 °C`): мед **`67.2 FPS`** (пик **`101.0`**), `swap-to-pic 22.2 мс`, `rt-presents 1 989`, `1 680 / 2 048 MiB` (`rt-textures-most = 922`, раньше `b41d5f64` было `501.5 / 640.0 MiB` и до капа `3 581 / 4 160 MiB`), `jetsam` штатно сбросил фоновые постеры/виджеты, `MemAvailable 2 444 MiB`, `0 dropped`, `0 fallbacks`, `0` крашей, `rt-interrupt-*` отсутствуют, скриншот чистый.
+- **Решения / идеи / техдолг:**
+  - `PRIVATE_ALLOCATION_LEN = 64 MiB` оставлен ради `eec4f06` для 3× HDR/blur.
+  - На `@3x` в тяжёлом прогоне кэш текстур всё же вырос до `~2.0 GiB` held (прямо в потолок `task_limit_bytes`); при желании в следующей сессии можно проверить более жёсткий Android-кап (`3 GiB` / `2.5 GiB`) или причину `rt-textures-most = 922`.
+  - В открытых задачах остались: 20-минутный тепловой прогон, опциональная донастройка `@3x` / `R1170x2628/LS` scissor и холодной предкомпиляции SpringBoard.
+- **Трения / улучшения процесса:**
+  - `test_gpu_unconfirmed_swap.py` / `test_gpu_refused_swap.py` собирают куски `iokit.cpp` с `-Werror` и пустой `logf()` → добавлено в `SKILL.md` §1.
+  - Устарело примечание в `SKILL.md` §1 про 17 unblessed записей `api_signatures` → обновлено на `3/3 PASS` + `--bless`.
+  - Прямой `simpleperf record -p <child_pid>` запрещён SELinux без root, а `perfetto` требует конфиги в `/data/misc/perfetto-configs/` → добавлено в `SKILL.md` §4.
+- **Файлы:** `kernel/commpage.h`, `kernel/commpage.cpp`, `kernel/bsd_sysctl.cpp`, `kernel/mig.cpp`, `kernel/frame_pace.h`, `kernel/iokit.cpp`, `kernel/iosurface.cpp`, `gpu/host/frame_hint.hpp`, `gpu/patches/*`, `app/src/dev/idroid/panel/RimTouch.java`, `app/src/dev/idroid/panel/PanelView.java`, `tests/host/commpagetest.cpp`, `tests/host/framepacetest.cpp`, `session-log.md`, `TODO.md`, `.agents/skills/ifrankel-pixel10/SKILL.md`.
