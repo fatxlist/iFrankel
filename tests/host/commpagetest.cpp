@@ -352,6 +352,11 @@ int main() {
   check(commpage::ticks_to_ns_saturating(wrap) > 1000000000ull * 3600 * 24 * 365 * 10,
         "and it is years, not nanoseconds");
 
+  check(commpage::guest_memsize_for(12ull << 30, true) == (4ull << 30), "Android caps 12 GiB guest RAM to 4 GiB");
+  check(commpage::guest_memsize_for(4ull << 30, true) == (4ull << 30), "Android keeps 4 GiB guest RAM");
+  check(commpage::guest_memsize_for(3ull << 30, true) == (3ull << 30), "Android keeps 3 GiB guest RAM");
+  check(commpage::guest_memsize_for(12ull << 30, false) == (12ull << 30), "non-Android keeps full guest RAM");
+
   test_wait_until();
 
   printf(g_fails ? "%d failures\n" : "done\n", g_fails);

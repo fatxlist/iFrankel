@@ -18,6 +18,7 @@
 #include <mutex>
 #include <vector>
 
+#include "commpage.h"
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -433,7 +434,7 @@ uint64_t memsize() {
   static const uint64_t cached = [] {
     struct sysinfo si{};
     sysinfo(&si);
-    return static_cast<uint64_t>(si.totalram) * si.mem_unit;
+    return commpage::guest_memsize(static_cast<uint64_t>(si.totalram) * si.mem_unit);
   }();
   return cached;
 }

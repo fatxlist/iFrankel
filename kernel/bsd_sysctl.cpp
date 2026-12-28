@@ -69,7 +69,7 @@ int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
-  return static_cast<int64_t>(si.totalram) * si.mem_unit;
+  return static_cast<int64_t>(commpage::guest_memsize(static_cast<uint64_t>(si.totalram) * si.mem_unit));
 }
 
 Value str(const char* s) { return {T::kStr, s}; }

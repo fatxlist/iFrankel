@@ -40,6 +40,20 @@ void update_fast_time(bool allow);
 void quiescent_tick();
 // CNTVCT_EL0 ticks per second. Validate CNTFRQ_EL0 against CLOCK_MONOTONIC_RAW before
 // forking, since some hosts return inconsistent values across reads.
+// Cap guest-visible RAM on Android so iOS frameworks (CoreAnimation, WebKit, ImageIO) size
+// caches for a 4 GiB phone rather than consuming the host's full 12 GB and triggering LMK.
+inline constexpr uint64_t kAndroidGuestMemCap = 4ull << 30;
+constexpr uint64_t guest_memsize_for(uint64_t host_total, bool is_android) {
+  return (is_android && host_total > kAndroidGuestMemCap) ? kAndroidGuestMemCap : host_total;
+}
+inline uint64_t guest_memsize(uint64_t host_total) {
+#ifdef __ANDROID__
+  return guest_memsize_for(host_total, true);
+#else
+  return guest_memsize_for(host_total, false);
+#endif
+}
+
 uint64_t host_frequency();
 uint64_t reported_frequency();  // original register sample for diagnostics
 }  // namespace idroid::commpage

@@ -164,7 +164,7 @@ void install() {
   uint64_t caps = capabilities(ncpu);
   struct sysinfo si;
   sysinfo(&si);
-  uint64_t mem = static_cast<uint64_t>(si.totalram) * si.mem_unit;
+  uint64_t mem = guest_memsize(static_cast<uint64_t>(si.totalram) * si.mem_unit);
   const cpu_topo::Info& topo = cpu_topo::info();
 
   for (uint8_t* p : {rw, ro}) {
