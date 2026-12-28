@@ -1,91 +1,120 @@
 <p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid-frankel" width="112" height="112">
+  <img src="assets/idroid-logo.svg" width="128" height="128" alt="iFrankel">
 </p>
 
 <h1 align="center">iFrankel</h1>
 
 <p align="center">
-  Run iOS on the <strong>Google Pixel 10</strong> inside an Android app.<br>
-  No root or flashing required.
+  Run <strong>iOS 27.2.1</strong> in an Android app on the <strong>Google Pixel 10</strong>.<br>
+  Keep Android installed. No root or flashing required.
 </p>
 
 <p align="center">
   <strong><a href="https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk">Download beta APK</a></strong> ·
   <a href="https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk.sha256">SHA-256</a> ·
-  <a href="https://github.com/fatxlist/iFrankel/actions/workflows/apk.yml?query=branch%3Amain">Builds from main</a> ·
-  <a href="KNOWN-ISSUES.md">Known issues</a>
+  <a href="https://github.com/fatxlist/iFrankel/releases/tag/beta">Release notes</a>
 </p>
 
-**iFrankel** (iDroid-frankel) is an experimental, independent fork of [iDroid](https://github.com/tiann/iDroid)
-for the base Pixel 10 (`frankel`). It runs ARM64 code directly on Tensor G5 and translates
-Metal graphics to Vulkan for the PowerVR GPU. For other devices, check the upstream project.
+iFrankel is an experimental fork of [iDroid](https://github.com/tiann/iDroid) for the
+**base Pixel 10** (`frankel`). It runs ARM64 code directly on Tensor G5 and translates
+Metal graphics to Vulkan for the Pixel’s PowerVR GPU. For other phones, see the upstream project.
 
-[Install](#install-on-pixel-10) · [First boot](#first-boot) · [Using iDroid](#using-idroid) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
+[Setup](#setup) · [Controls and files](#controls-and-files) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source) · [Documentation](#documentation)
 
-## Target device
+## Before you download
 
-Before you start, free up **50 GB** on your phone. Setup downloads about **11 GB** over
-the network unless you supply the matching IPSW file.
-
-| Component | Target |
+| Check | Pixel 10 target |
 | --- | --- |
-| Phone | Google Pixel 10 (`frankel`), Tensor G5, 12 GB RAM |
-| Android | Android 17 (SDK 37), 4 KiB memory pages |
-| Graphics | PowerVR DXT-48-1536, system Vulkan 1.4 driver |
-| Guest firmware | iOS 27.2.1 (`24B156`) for iPhone 14 (`iPhone14,7`) |
+| Free storage | **50 GB** on your phone |
+| Firmware download | **11.4 GB** from Apple, or use a matching local IPSW |
+| Android | Android 17 (SDK 37) with 4 KiB memory pages |
+| Hardware | Tensor G5, 12 GB RAM, PowerVR DXT-48-1536 with Vulkan 1.4 |
 
-The APK contains no Apple firmware. Setup downloads it directly from Apple.
-You are responsible for complying with Apple's license.
+The APK contains no Apple firmware. You are responsible for complying with Apple’s license.
 
-## Install on Pixel 10
+## Setup
 
 > [!WARNING]
-> This fork and upstream both use `dev.idroid.panel`. Android can update an existing
-> installation only with a compatible signing key and version. If you need to uninstall
-> first, save anything you want to keep. Uninstalling deletes the app's local iOS data.
+> **Already using iDroid?** This fork shares the package name `dev.idroid.panel` with
+> upstream. Android checks the signing key and version before allowing an update.
+> Back up your files before uninstalling. Uninstalling erases the app’s local iOS data.
 
-1. Download **[iDroid-beta.apk](https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk)**
-   and its [checksum](https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk.sha256) from the [beta release](https://github.com/fatxlist/iFrankel/releases/tag/beta).
-2. Open the APK on your Pixel 10 and approve installation, or install it from a computer
-   with USB debugging enabled. For ADB, run these commands in the download directory
-   with only the Pixel connected. Check for a matching checksum and a device status of
-   `device` before running the install command.
+### Install the APK
+
+Open [iDroid-beta.apk](https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk)
+on your Pixel and approve installation. Look for **iDroid** in the app drawer.
+
+<details>
+<summary>Verify the download and install from a computer</summary>
+
+Save the APK and its [checksum](https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk.sha256)
+in the same directory. Enable USB debugging, connect only your Pixel and run these commands
+from the download directory.
 
 ```sh
 shasum -a 256 -c iDroid-beta.apk.sha256
 adb devices
+```
+
+Continue only if the checksum reports `OK` and the Pixel’s status is `device`.
+
+```sh
 adb install -r iDroid-beta.apk
 ```
 
-For a specific commit, open a successful [APK workflow run](https://github.com/fatxlist/iFrankel/actions/workflows/apk.yml)
-while its artifacts are available. Sign in to GitHub and download the `iDroid-<short SHA>`
-artifact. The ZIP contains the APK and its checksum. The beta release may lag behind `main`.
+</details>
 
-## First boot
+<details>
+<summary>Get a build for a specific commit</summary>
 
-Open iDroid and follow the setup guide.
+The beta can lag behind `main`. Sign in to GitHub, find the commit in
+[APK builds from main](https://github.com/fatxlist/iFrankel/actions/workflows/apk.yml?query=branch%3Amain)
+and open a successful run. Download the `iDroid-<short SHA>` artifact before it expires.
+The ZIP contains the APK and its own checksum.
 
-1. Run the device checks for the CPU, kernel, memory, storage and GPU.
-2. Follow the prompts in Android Developer options to lift the child process limit.
-   Allow iDroid to run in the background so Android can keep the iOS processes alive.
-3. Download the firmware or select a local IPSW matching the build above.
-   You can resume an interrupted download.
-4. Let iDroid unpack the firmware and start iOS. The first boot can take several minutes.
-   If startup stalls, [save the logs](#troubleshooting) before retrying.
+</details>
 
-## Using iDroid
+### Start iOS for the first time
 
-| Task | How to do it |
+1. Open **iDroid**, select **iPhone** and run the device checks.
+2. Follow the setup prompts to turn on **Disable child process restrictions** in Android
+   Developer options and allow background activity for iDroid.
+3. Download **iOS 27.2.1** for iPhone 14 (`iPhone14,7`, build `24B156`) or select
+   `iPhone14,7_27.2.1_24B156_Restore.ipsw` on your phone. Interrupted downloads can resume.
+4. Wait for iDroid to unpack the firmware and open the iOS Home Screen. The first boot
+   can take several minutes. If it stalls, [save the logs](#troubleshooting) before retrying.
+
+## Controls and files
+
+| Task | Steps |
 | --- | --- |
-| Return to the iOS Home Screen | Press Android Back or swipe inward from the right edge. |
-| Check connectivity | Open a page in Safari. iOS shares Android's connection even when the guest shows no service. |
-| Adjust sound | Use the Pixel's volume keys to control speaker playback. |
-| Install an app from Android | Open an unencrypted `.ipa` or IPA-format `.tipa` with **Install in iOS**. Encrypted App Store downloads cannot run. |
+| Go to the iOS Home Screen | Press Android Back, or swipe in from the right with **Right-edge back gesture goes Home** enabled. |
+| Check internet access | Open a page in Safari. iOS shares Android’s connection even when it shows no service. |
+| Adjust speaker volume | Use the Pixel’s volume keys. |
+| Install an app from Android | Open an unencrypted `.ipa` or IPA-format `.tipa` with **Install IPA with iDroid**. Encrypted App Store downloads cannot run. |
 | Install from iOS Files | Enable **iDroid Assistant** in settings, share the file from Files and confirm installation. |
-| Share a folder (experimental) | Select **Shared Android folder** in settings, grant read access to one folder and connect it in the assistant. |
+| Share a folder (experimental) | Choose **Shared Android folder** in settings, grant read access and connect in iDroid Assistant. Downloaded copies stay in iOS. |
 
-The Pixel display supports up to 120 Hz. Actual frame rates vary with the app, GPU load
-and temperature. See [Pixel 10 performance checks](docs/gpu/frankel.md) for measurement details.
+## Troubleshooting
+
+**Startup stalled or the app crashed?** Before starting iOS again, long-press the
+iDroid icon and choose **Settings → Share logs**. A new boot replaces the current log.
+The ZIP may include only the last 64 KiB of the previous log. Review the ZIP for private information before attaching it to a
+[bug report](https://github.com/fatxlist/iFrankel/issues/new). Include the APK
+version or commit, your Android build and steps to reproduce the problem.
+
+Check [known issues](KNOWN-ISSUES.md) for current limitations and workarounds.
+
+<details>
+<summary>Why does an app pause the first time it opens?</summary>
+
+The PowerVR driver may pause to compile graphics pipelines when you first open a screen.
+The pipeline cache lets it reuse that work on later visits. The Pixel display supports up
+to 120 Hz, but frame rates vary with the app, GPU load and temperature.
+
+See [Measuring frame rates](gpu/README.md#measuring-frame-rates) for instructions.
+
+</details>
 
 ## How it works
 
@@ -110,21 +139,6 @@ guest components used by CI. For local packaging, run `scripts/build-apk.sh` aft
 building or staging all components. Check its output for missing features before
 installing with `adb install -r build/apk/idroid.apk`.
 
-## Troubleshooting
-
-**Startup stalled or the app crashed?** Before starting iOS again, long-press the
-iDroid icon and choose **Settings → Share logs**. Each boot overwrites the previous
-log. Review the ZIP for private information before attaching it to a
-[bug report](https://github.com/fatxlist/iFrankel/issues/new). Include the APK
-version or commit, your Android build and steps to reproduce the problem.
-
-Check [known issues](KNOWN-ISSUES.md) for current limitations and workarounds.
-
-If an app stalls the first time you open it, the PowerVR driver may be compiling
-graphics pipelines. To measure this, bring the iOS Home Screen to the foreground
-and run [`gpu/perf/first-open.sh X Y`](gpu/perf/first-open.sh) with the app icon’s
-Android screen coordinates. The script taps the icon via ADB and reads the GPU log.
-
 ## Documentation
 
 | Document | Contents |
@@ -133,7 +147,6 @@ Android screen coordinates. The script taps the icon via ADB and reads the GPU l
 | [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
 | [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
 | [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
-| [Pixel 10 performance checks](docs/gpu/frankel.md) | Backport decisions and independent frame timing experiments |
 | [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
 | [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues and Pixel 10 GPU status |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, and clean-room policy |
