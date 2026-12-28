@@ -178,6 +178,7 @@ struct PresentStage{
  void locked(){}
  uint64_t posted(uint64_t n){return n;}
 };
+struct DisplayColorState{};
 struct Out{
  bool visible=true;
  bool keep_hidden=false;
@@ -191,7 +192,7 @@ struct Out{
   visible=true;return true;
  }
  uint64_t display_period_ns(){return 8333333;}
- void note_presented(uint32_t swap,uint64_t target){assert(swap==17 && target==123456);++shows;}
+ void note_presented(uint32_t swap,uint64_t target,const DisplayColorState& = {}){assert(swap==17 && target==123456);++shows;}
 };
 int64_t display_clamp_period_ns(int64_t a,uint64_t){return a;}
 static bool g_frame_hint=false;
@@ -204,6 +205,7 @@ struct Host{
  std::mutex present_lock_;
  std::atomic<uint64_t> hide_epoch_{0};
  uint32_t shown_surface_=7,refused_surface_=0;
+ DisplayColorState sync_display_color_locked(){return {};}
  void present_none(const char*,uint64_t,FrameTrace*){shown_surface_=0;}
  uint64_t post_present(uint32_t surface){shown_surface_=surface;++posts;return posts;}
 """

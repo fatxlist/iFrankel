@@ -158,6 +158,11 @@ enum Op : uint32_t {
   // Only sent when kOpen advertised kOpenShmRpcWatch; older hosts only advertise kOpenShmRpc
   // and continue to use kAttachShmRpc (v1).
   kAttachShmRpcWatch = 23,
+  // Sets the display's 3x3 linear-RGB colour matrix (IOMobileFramebufferSetMatrix, nine floats
+  // row-major as uint32_t bit patterns in in[0..8]). Applied by the host's display presenter on
+  // linear RGB when the display backend defers colour to the GPU layer (kDisplayDefersColor).
+  // Older hosts return kIOReturnUnsupported. Of no client.
+  kDisplayColor = 24,
   // Optional per-IOSurface /dev/dma_heap/system backing (advertised by kSurfaceDmaHeap in
   // kSurfaceRam's out[1]). Allocates and registers [ram_offset, ram_offset + length) in
   // gpu-host and returns a dup'd dma-buf fd over SCM_RIGHTS.
