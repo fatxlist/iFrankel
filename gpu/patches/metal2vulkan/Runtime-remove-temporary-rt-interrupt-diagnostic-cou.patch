@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:50:06 +0400
+Subject: [PATCH] Runtime: remove temporary rt-interrupt-* diagnostic counters
+ and sync api_signatures
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   | 54 -------------------
+ .../src/render_encoder.rs                     | 16 ------
+ crates/metal2vulkan/tests/api_signatures.tsv  | 23 ++++++--
+ 3 files changed, 18 insertions(+), 75 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 074c9aa040f70909ed425e7c3a89b3b7b574d213..c20eaea8cd24ae0c89f9b2fa739d1f8a91d4cc00 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -466,16 +466,6 @@ pub(crate) enum Metric {
+     RenderingInterrupts,
+     /// [`Metrics::fetch_restarts_skipped`].
+     FetchRestartsSkipped,
+-    /// [`Metrics::interrupt_feedback_move_beyond`].
+-    InterruptFeedbackMoveBeyond,
+-    /// [`Metrics::interrupt_feedback_move_own_pixel_owed`].
+-    InterruptFeedbackMoveOwnPixelOwed,
+-    /// [`Metrics::interrupt_feedback_move_own_pixel_clean`].
+-    InterruptFeedbackMoveOwnPixelClean,
+-    /// [`Metrics::interrupt_feedback_ordered_beyond`].
+-    InterruptFeedbackOrderedBeyond,
+-    /// [`Metrics::interrupt_pixel_ordered`].
+-    InterruptPixelOrdered,
+     /// [`Metrics::mesh_threadgroups_past_device`].
+     MeshThreadgroupsPastDevice,
+     /// [`Metrics::mesh_draws_launched`].
+@@ -648,11 +638,6 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::SampleInterpolatingStates,
+     Metric::RenderingInterrupts,
+     Metric::FetchRestartsSkipped,
+-    Metric::InterruptFeedbackMoveBeyond,
+-    Metric::InterruptFeedbackMoveOwnPixelOwed,
+-    Metric::InterruptFeedbackMoveOwnPixelClean,
+-    Metric::InterruptFeedbackOrderedBeyond,
+-    Metric::InterruptPixelOrdered,
+     Metric::MeshThreadgroupsPastDevice,
+     Metric::MeshDrawsLaunched,
+     Metric::MeshObjectGridsWhole,
+@@ -1431,11 +1416,6 @@ struct Atomics {
+     sample_interpolating_states: AtomicU64,
+     rendering_interrupts: AtomicU64,
+     fetch_restarts_skipped: AtomicU64,
+-    interrupt_feedback_move_beyond: AtomicU64,
+-    interrupt_feedback_move_own_pixel_owed: AtomicU64,
+-    interrupt_feedback_move_own_pixel_clean: AtomicU64,
+-    interrupt_feedback_ordered_beyond: AtomicU64,
+-    interrupt_pixel_ordered: AtomicU64,
+     mesh_threadgroups_past_device: AtomicU64,
+     mesh_draws_launched: AtomicU64,
+     mesh_object_grids_whole: AtomicU64,
+@@ -1770,13 +1750,6 @@ impl Counters {
+             Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
+             Metric::RenderingInterrupts => &a.rendering_interrupts,
+             Metric::FetchRestartsSkipped => &a.fetch_restarts_skipped,
+-            Metric::InterruptFeedbackMoveBeyond => &a.interrupt_feedback_move_beyond,
+-            Metric::InterruptFeedbackMoveOwnPixelOwed => &a.interrupt_feedback_move_own_pixel_owed,
+-            Metric::InterruptFeedbackMoveOwnPixelClean => {
+-                &a.interrupt_feedback_move_own_pixel_clean
+-            }
+-            Metric::InterruptFeedbackOrderedBeyond => &a.interrupt_feedback_ordered_beyond,
+-            Metric::InterruptPixelOrdered => &a.interrupt_pixel_ordered,
+             Metric::MeshThreadgroupsPastDevice => &a.mesh_threadgroups_past_device,
+             Metric::MeshDrawsLaunched => &a.mesh_draws_launched,
+             Metric::MeshObjectGridsWhole => &a.mesh_object_grids_whole,
+@@ -3428,15 +3401,6 @@ impl Counters {
+             sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
+             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
+             fetch_restarts_skipped: a.fetch_restarts_skipped.load(Relaxed),
+-            interrupt_feedback_move_beyond: a.interrupt_feedback_move_beyond.load(Relaxed),
+-            interrupt_feedback_move_own_pixel_owed: a
+-                .interrupt_feedback_move_own_pixel_owed
+-                .load(Relaxed),
+-            interrupt_feedback_move_own_pixel_clean: a
+-                .interrupt_feedback_move_own_pixel_clean
+-                .load(Relaxed),
+-            interrupt_feedback_ordered_beyond: a.interrupt_feedback_ordered_beyond.load(Relaxed),
+-            interrupt_pixel_ordered: a.interrupt_pixel_ordered.load(Relaxed),
+             mesh_threadgroups_past_device: a.mesh_threadgroups_past_device.load(Relaxed),
+             mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
+             mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
+@@ -5486,24 +5450,6 @@ pub struct Metrics {
+     /// no intervening ordinary draw could have written a pixel the fetch reads
+     /// (`crate::render_encoder`). No Metal counterpart.
+     pub fetch_restarts_skipped: u64,
+-    /// Of [`rendering_interrupts`](Self::rendering_interrupts), feedback-layout moves where the
+-    /// draw reads beyond the fragment's own pixel (`crate::render_encoder`). No Metal counterpart.
+-    pub interrupt_feedback_move_beyond: u64,
+-    /// Of [`rendering_interrupts`](Self::rendering_interrupts), feedback-layout moves for
+-    /// own-pixel reads while a prior write/barrier is owed (`crate::render_encoder`). No Metal
+-    /// counterpart.
+-    pub interrupt_feedback_move_own_pixel_owed: u64,
+-    /// Of [`rendering_interrupts`](Self::rendering_interrupts), feedback-layout moves for
+-    /// own-pixel reads with no prior write/barrier owed (`crate::render_encoder`). No Metal
+-    /// counterpart.
+-    pub interrupt_feedback_move_own_pixel_clean: u64,
+-    /// Of [`rendering_interrupts`](Self::rendering_interrupts), ordered restarts for feedback
+-    /// reads beyond the fragment's own pixel (`crate::render_encoder`). No Metal counterpart.
+-    pub interrupt_feedback_ordered_beyond: u64,
+-    /// Of [`rendering_interrupts`](Self::rendering_interrupts), restarts taken by
+-    /// `pixel_ordered` when `DriverBug::MidRenderPassBarrier` avoids in-pass barriers
+-    /// (`crate::render_encoder`). No Metal counterpart.
+-    pub interrupt_pixel_ordered: u64,
+     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
+     /// stage and past the state's on this device, which the stage's Vulkan limits hold
+     /// ([`Limit::MeshThreadgroupThreads`](crate::Limit::MeshThreadgroupThreads)): draws the guest
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index cf687b0d16a5bdf0f702bf22192cd8dab6005e2d..cef565bc6e3bb7aa55d4ea03e2b3634796517ae6 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4382,9 +4382,6 @@ impl RenderCommandEncoder {
+             return Ok(());
+         }
+         if self.core.avoid_in_pass_barriers {
+-            if self.begun {
+-                self.building().count(Metric::InterruptPixelOrdered);
+-            }
+             return self.ordered();
+         }
+         self.region_barrier(
+@@ -8141,21 +8138,8 @@ impl RenderCommandEncoder {
+                 // them alone pays it by region, which orders no other pixel, so a later read beyond
+                 // them still owes it.
+                 if !found.moves.is_empty() {
+-                    if self.begun || found.moves.iter().any(|m| self.pass.clears(m.image)) {
+-                        let metric = if found.beyond {
+-                            Metric::InterruptFeedbackMoveBeyond
+-                        } else if self.pixel_owed || self.owed {
+-                            Metric::InterruptFeedbackMoveOwnPixelOwed
+-                        } else {
+-                            Metric::InterruptFeedbackMoveOwnPixelClean
+-                        };
+-                        self.building().count(metric);
+-                    }
+                     self.feedback_moves(found.moves)?;
+                 } else if found.reads && found.beyond && self.owed {
+-                    if self.begun {
+-                        self.building().count(Metric::InterruptFeedbackOrderedBeyond);
+-                    }
+                     self.ordered()?;
+                 } else if found.reads {
+                     // The render pass self-dependency uses the 32-bit SHADER_READ mask.
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index b2a2d29a9eae37a09e1e712e0c5697cc7abb6de5..b1798d8f35f7bfb8a527faa50ef75e5093013c60 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -1747,11 +1747,6 @@ field	metal2vulkan-runtime::Metrics.indirect_execution_commands	pub indirect_exe
+ field	metal2vulkan-runtime::Metrics.indirect_executions	pub indirect_executions: u64
+ field	metal2vulkan-runtime::Metrics.indirect_record_draws	pub indirect_record_draws: u64
+ field	metal2vulkan-runtime::Metrics.indirect_state_runs	pub indirect_state_runs: u64
+-field	metal2vulkan-runtime::Metrics.interrupt_feedback_move_beyond	pub interrupt_feedback_move_beyond: u64
+-field	metal2vulkan-runtime::Metrics.interrupt_feedback_move_own_pixel_clean	pub interrupt_feedback_move_own_pixel_clean: u64
+-field	metal2vulkan-runtime::Metrics.interrupt_feedback_move_own_pixel_owed	pub interrupt_feedback_move_own_pixel_owed: u64
+-field	metal2vulkan-runtime::Metrics.interrupt_feedback_ordered_beyond	pub interrupt_feedback_ordered_beyond: u64
+-field	metal2vulkan-runtime::Metrics.interrupt_pixel_ordered	pub interrupt_pixel_ordered: u64
+ field	metal2vulkan-runtime::Metrics.kernel_makes_dropped	pub kernel_makes_dropped: u64
+ field	metal2vulkan-runtime::Metrics.level_field_commands	pub level_field_commands: u64
+ field	metal2vulkan-runtime::Metrics.libraries_made	pub libraries_made: u64
+@@ -1921,6 +1916,13 @@ field	metal2vulkan-runtime::Metrics.shared_invalidated_bytes	pub shared_invalida
+ field	metal2vulkan-runtime::Metrics.shared_invalidates	pub shared_invalidates: u64
+ field	metal2vulkan-runtime::Metrics.shared_long_reuses	pub shared_long_reuses: u64
+ field	metal2vulkan-runtime::Metrics.shared_reach_flushed_bytes	pub shared_reach_flushed_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_heaps_bytes	pub shared_reach_heaps_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_reads_bytes	pub shared_reach_reads_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_textures_bytes	pub shared_reach_textures_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_textures_heap_bytes	pub shared_reach_textures_heap_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_textures_in_place_bytes	pub shared_reach_textures_in_place_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_textures_other_bytes	pub shared_reach_textures_other_bytes: u64
++field	metal2vulkan-runtime::Metrics.shared_reach_written_bytes	pub shared_reach_written_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_remade_after_frees	pub shared_remade_after_frees: u64
+ field	metal2vulkan-runtime::Metrics.shared_retire_flushed_bytes	pub shared_retire_flushed_bytes: u64
+ field	metal2vulkan-runtime::Metrics.shared_staging_flushed_bytes	pub shared_staging_flushed_bytes: u64
+@@ -2272,6 +2274,7 @@ field	metal2vulkan-runtime::floor::Features.maximal_reconvergence	pub maximal_re
+ field	metal2vulkan-runtime::floor::Features.mesh	pub mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.pipeline_robustness	pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.portability	pub portability: vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static>
++field	metal2vulkan-runtime::floor::Features.provoking	pub provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.quad_control	pub quad_control: vk::PhysicalDeviceShaderQuadControlFeaturesKHR<'static>
+ field	metal2vulkan-runtime::floor::Features.raster_order	pub raster_order: vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.robustness2	pub robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>
+@@ -6302,6 +6305,7 @@ method	metal2vulkan-runtime::BlitCommandEncoder::update_fence	pub fn update_fenc
+ method	metal2vulkan-runtime::BlitCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::announce_host_writes	pub fn announce_host_writes(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::capture_info	pub fn capture_info(&self) -> Result<memory::BlockCaptureInfo, Error>
++method	metal2vulkan-runtime::Block::dmabuf	#[cfg(unix)] pub fn dmabuf(&self) -> Option<(Arc<std::os::fd::OwnedFd>, u64)>
+ method	metal2vulkan-runtime::Block::external_writes_done	pub fn external_writes_done(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::host_writes_done	pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::is_non_coherent_import	pub fn is_non_coherent_import(&self) -> bool
+@@ -6421,6 +6425,8 @@ method	metal2vulkan-runtime::Device::counters	pub fn counters(&self) -> Counters
+ method	metal2vulkan-runtime::Device::default_sample_positions	pub fn default_sample_positions(&self, count: u32) -> Result<Vec<SamplePosition>, Error>
+ method	metal2vulkan-runtime::Device::dma_buf_granule	#[cfg(unix)] pub fn dma_buf_granule(&self) -> Option<u64>
+ method	metal2vulkan-runtime::Device::dma_buf_replay_granule	#[cfg(unix)] pub fn dma_buf_replay_granule(&self) -> Option<u64>
++method	metal2vulkan-runtime::Device::enable_shared_dmabuf	pub fn enable_shared_dmabuf(&self) -> bool
++method	metal2vulkan-runtime::Device::exports_shared_dmabuf	pub fn exports_shared_dmabuf(&self) -> bool
+ method	metal2vulkan-runtime::Device::extensions	pub fn extensions(&self) -> &[CString]
+ method	metal2vulkan-runtime::Device::features	pub fn features(&self) -> &[ConsumerFeature]
+ method	metal2vulkan-runtime::Device::fill_stage	pub fn fill_stage(&self, request: &StageRequest, mut to_helper: impl Write, mut from_helper: impl Read) -> Result<StageSpans, StageFill>
+@@ -6450,6 +6456,8 @@ method	metal2vulkan-runtime::Device::new_drawable_texture	pub unsafe fn new_draw
+ method	metal2vulkan-runtime::Device::new_event	pub fn new_event(&self) -> Result<Event, Error>
+ method	metal2vulkan-runtime::Device::new_exported_block	pub fn new_exported_block(&self, handle: ExportHandle, len: u64) -> Result<(Block, Export), Error>
+ method	metal2vulkan-runtime::Device::new_exported_surface	pub fn new_exported_surface(&self, spec: &SurfaceSpec<'_>) -> Result<(Surface, SurfaceExport), Error>
++method	metal2vulkan-runtime::Device::new_external_drawable_texture	pub unsafe fn new_external_drawable_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, format: vk::Format, image_usage: vk::ImageUsageFlags) -> Result<Texture, Error>
++method	metal2vulkan-runtime::Device::new_external_drawable_texture_with_views	pub unsafe fn new_external_drawable_texture_with_views(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, format: vk::Format, image_usage: vk::ImageUsageFlags, view_formats: &[vk::Format]) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Device::new_fence	pub fn new_fence(&self) -> Fence
+ method	metal2vulkan-runtime::Device::new_heap_buffer	pub fn new_heap_buffer(&self, heap: HeapRange, offset: u64, length: u64) -> Result<Buffer, Error>
+ method	metal2vulkan-runtime::Device::new_heap_texture	pub fn new_heap_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, heap: HeapRange, offset: u64) -> Result<Texture, Error>
+@@ -6612,6 +6620,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::set_object_bytes	pub fn set_o
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_object_sampler_state	pub fn set_object_sampler_state(&mut self, sampler: Option<&SamplerState>, index: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_object_sampler_state_with_lod_clamps	pub fn set_object_sampler_state_with_lod_clamps(&mut self, sampler: Option<&SamplerState>, lod_min_clamp: f32, lod_max_clamp: f32, index: u32) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_object_texture	pub fn set_object_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error>
++method	metal2vulkan-runtime::RenderCommandEncoder::set_provoking_vertex_last	#[must_use] pub fn set_provoking_vertex_last(&mut self, last: bool) -> bool
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_render_pipeline_state	pub fn set_render_pipeline_state(&mut self, state: &RenderPipelineState) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_scissor_rect	pub fn set_scissor_rect(&mut self, rect: ScissorRect)
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_scissor_rects	pub fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error>
+@@ -9504,16 +9513,20 @@ variant	metal2vulkan-runtime::ZerosRefused::Made	Made
+ variant	metal2vulkan-runtime::floor::DriverBug::BlockingSyncFdExport	BlockingSyncFdExport
+ variant	metal2vulkan-runtime::floor::DriverBug::CaptureReplay	CaptureReplay
+ variant	metal2vulkan-runtime::floor::DriverBug::DeclaredSharedHeapCoherence	DeclaredSharedHeapCoherence
++variant	metal2vulkan-runtime::floor::DriverBug::DmaBufExternalQuery	DmaBufExternalQuery
+ variant	metal2vulkan-runtime::floor::DriverBug::DrawlessResolve	DrawlessResolve
+ variant	metal2vulkan-runtime::floor::DriverBug::IndirectPatchInstances	IndirectPatchInstances
+ variant	metal2vulkan-runtime::floor::DriverBug::InputAttachmentReads	InputAttachmentReads
++variant	metal2vulkan-runtime::floor::DriverBug::LinearFilterFeature	LinearFilterFeature
+ variant	metal2vulkan-runtime::floor::DriverBug::LinearPlanePitch	LinearPlanePitch
++variant	metal2vulkan-runtime::floor::DriverBug::MidRenderPassBarrier	MidRenderPassBarrier
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleStencilCopy	MultisampleStencilCopy
+ variant	metal2vulkan-runtime::floor::DriverBug::MultisampleTileRead	MultisampleTileRead
+ variant	metal2vulkan-runtime::floor::DriverBug::OptimalColorAfbc	OptimalColorAfbc
+ variant	metal2vulkan-runtime::floor::DriverBug::PipelineLibraries	PipelineLibraries
+ variant	metal2vulkan-runtime::floor::DriverBug::RasterOrderWrites	RasterOrderWrites
+ variant	metal2vulkan-runtime::floor::DriverBug::SecondaryInDynamicRendering	SecondaryInDynamicRendering
++variant	metal2vulkan-runtime::floor::DriverBug::TileImageColorRead	TileImageColorRead
+ variant	metal2vulkan-runtime::floor::IndirectCommandForm::Draws	Draws { most: u32, tessellation_stages: bool }
+ variant	metal2vulkan-runtime::floor::IndirectCommandForm::Generated	Generated(IndirectCommandLimits)
+ variant	metal2vulkan-runtime::floor::Missing::Extension	Extension(&'static CStr)
