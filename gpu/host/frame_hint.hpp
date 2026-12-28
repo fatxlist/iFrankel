@@ -106,6 +106,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -294,11 +295,14 @@ class FrameHint {
   // ramp up before the swap renders instead of only after frame #1 finishes. Safe to call on
   // every present: does nothing while active and fires at most once per idle resume window.
   void notify_resume() {
+    const int64_t last = last_report_at_.load(std::memory_order_acquire);
+    if (last < 0 || seams_.now() - last <= kIdleGapNs) return;
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || (!session_ && !guest_session_) || !seams_.notify_workload_increase) return;
     const int64_t now = seams_.now();
-    if (last_report_at_ < 0 || now - last_report_at_ <= kIdleGapNs) return;
-    if (resume_notified_at_ >= last_report_at_ && now - resume_notified_at_ <= kIdleGapNs) return;
+    const int64_t last_locked = last_report_at_.load(std::memory_order_relaxed);
+    if (last_locked < 0 || now - last_locked <= kIdleGapNs) return;
+    if (resume_notified_at_ >= last_locked && now - resume_notified_at_ <= kIdleGapNs) return;
     if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
     resume_notified_at_ = now;
@@ -377,18 +381,19 @@ class FrameHint {
     // reaches the idle threshold there. Request headroom once when the cadence
     // picks up, never for the idle updates themselves. A slow frame that spent
     // most of the interval drawing is still work, so it breaks the idle run.
-    const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
+    const int64_t last_report = last_report_at_.load(std::memory_order_relaxed);
+    const int64_t gap = last_report < 0 ? 0 : now - last_report;
     const bool active = active_interval(gap);
     const bool resume = gap > kIdleGapNs ||
-        (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
+        (active && sparse_since_ >= 0 && last_report - sparse_since_ > kIdleGapNs);
     if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
-      sparse_since_ = last_report_at_;
-    const bool pre_notified = last_report_at_ >= 0 && resume_notified_at_ >= last_report_at_ &&
+      sparse_since_ = last_report;
+    const bool pre_notified = last_report >= 0 && resume_notified_at_ >= last_report &&
                               now - resume_notified_at_ <= kIdleGapNs;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
-    last_report_at_ = now;
+    last_report_at_.store(now, std::memory_order_release);
     auto send = [&](void* session, int64_t duration) {
       if (!session) return 0;
       if (resume && !pre_notified && seams_.notify_workload_increase)
@@ -1235,7 +1240,7 @@ class FrameHint {
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t host_pruned_at_ = -1; // last tgkill prune attempt while pending_ is stale
-  int64_t last_report_at_ = -1;
+  std::atomic<int64_t> last_report_at_{-1};
   int64_t resume_notified_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
