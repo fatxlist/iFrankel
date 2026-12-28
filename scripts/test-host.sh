@@ -26,6 +26,7 @@ PREBUILT_TESTS="
   fdownertest
   displaygeometrytest
   displayreleasetest
+  displaystalltest
   glassperftest
   gpuperftest
   iokittest
@@ -175,6 +176,7 @@ HOST_TESTS="
   displayeventstest
   displaygeometrytest
   displayreleasetest
+  displaystalltest
   keygrabtest
   scalertransfertest
   clipboardrestoretest
@@ -388,6 +390,7 @@ if [ -x "$CXX" ]; then
   link_test clonecuttest   -Wl,--wrap=lseek,--wrap=ioctl tests/host/clonecuttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test semopentest    tests/host/semopentest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
+  link_test displaystalltest tests/host/displaystalltest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
   link_test displayeventstest tests/host/displayeventstest.cpp
   # The app's display code, included whole; section GC drops its JNI entry points, and the
@@ -776,6 +779,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/displayrefreshtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/displayrefreshtest.cpp -o build/host/displayrefreshtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/displaystalltest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/displaystalltest.cpp -o build/host/displaystalltest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/displaygatetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

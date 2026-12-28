@@ -45,6 +45,7 @@
 #include "display_link.h"
 #include "display_pace.hpp"
 #include "display_socket.hpp"
+#include "display_stall.hpp"
 #include "gpu_link.h"
 #include "swap_images.hpp"
 
@@ -198,6 +199,12 @@ class DisplayOut {
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
+  // How long the pool may stay full before the host says the app has stopped releasing frames, and
+  // how often the reader's thread looks at it meanwhile (display_stall.hpp). Five seconds is far
+  // longer than any legitimate hold (the pool holds eight images and SurfaceFlinger scans out two
+  // or three) and short enough to show in a log while the screen is still stuck.
+  static constexpr int kStallWindowMs = 5000;
+  static constexpr int kStallCheckMs = 500;
   // One ID scheme per link. Android 11 has no AHardwareBuffer_getId.
   using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
@@ -551,9 +558,33 @@ class DisplayOut {
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
     if (source == reader_ && held_.size() == kImages) {
-      // SurfaceFlinger may still be scanning out the oldest image.
+      // SurfaceFlinger may still be scanning out the oldest image, but only for so long: an app
+      // that has stopped releasing frames would else stop this thread for good, and with it every
+      // frame the guest presents. The frame is not taken back here (that would hand it to a live
+      // producer with no release fence; see display_stall.hpp): the stall is said in the log, so a
+      // stuck picture has a line that says why.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      const auto check = std::chrono::milliseconds(kStallCheckMs);
+      const int64_t window_ns = static_cast<int64_t>(kStallWindowMs) * 1000000;
+      full_since_ns_ = mono_ns();
+      stall_reported_ = false;
+      for (;;) {
+        if (image_released_.wait_for(hold, check, [&] {
+              return held_.size() < kImages || retired_ || source != reader_;
+            }))
+          break;
+        if (source != reader_ || retired_) break;
+        const int64_t now = mono_ns();
+        if (stall_reported_ || !idroid::display_stall::stalled(full_since_ns_, now, window_ns)) continue;
+        stall_reported_ = true;
+        if (++stall_reports_ <= 5)
+          say_("the display: the pool has been full for %lld ms with no frame released: %zu held, %u frames "
+               "sent, %u released, %u waits",
+               static_cast<long long>((now - full_since_ns_) / 1000000), held_.size() + held_ahb_.size(),
+               presented_, released_, waited_);
+      }
+      full_since_ns_ = 0;
+      stall_reported_ = false;
     }
     // The new producer may draw before the replacement call returns. Drain its
     // frames while there is no link. Never acquire from the retired reader.
@@ -907,6 +938,11 @@ class DisplayOut {
   uint64_t next_fallback_id_ = 1;
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence (AImageReader path)
   std::map<uint32_t, HeldAhb> held_ahb_;  // the frames the app has, by sequence (direct AHB path)
+  // When the pool was first seen full and has stayed full, and whether that stall was said
+  // (display_stall.hpp). Nothing is taken back: the app keeps every frame it was sent.
+  int64_t full_since_ns_ = 0;
+  bool stall_reported_ = false;
+  unsigned stall_reports_ = 0;
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.
