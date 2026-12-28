@@ -22,6 +22,7 @@
 #include "nv12.h"
 
 extern bool cameraEncoderStarting(void);
+extern bool cameraEncoderActive(void);
 
 #define TORCH_DEVICE "/dev/idroid-torch"
 #define TORCH_REQUEST_MAGIC 0x52544449u /* 'IDTR' */
@@ -865,6 +866,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     buf = malloc(8 + capacity * 3 / 2);
     int64_t first = 0;
     CMTime base = kCMTimeInvalid;
+    // Keep viewfinder preview shallow to minimize display latency; expand during recording.
+    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @3};
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Bound the backlog without limiting individual still requests.
     NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
@@ -911,7 +914,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           base = CMClockGetTime(CMClockGetHostTimeClock());
         }
         CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
-        NSDictionary *limits = captureLimits;
+        NSDictionary *limits = previewLimits;
         if (tag == 0) {
           NSDictionary *startupLimits = highFps ? startupLimits60 : startupLimits30;
           if (cameraEncoderStarting()) {
@@ -920,6 +923,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           } else if (drainFrames) {
             --drainFrames;
             limits = startupLimits;
+          } else if (cameraEncoderActive()) {
+            limits = captureLimits;
           }
         }
         for (NSDictionary *output in outputs) {

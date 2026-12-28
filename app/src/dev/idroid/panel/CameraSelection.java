@@ -64,6 +64,18 @@ final class CameraSelection<T> {
     }
 
     /**
+     * Minimum guest zoom factor (relative to the source's baseline ratio) that Camera2 can
+     * satisfy optically/in-hardware (e.g. ~0.556x for a logical rear camera with ultra-wide).
+     * Returns 1.0f when sub-1x zoom is unavailable.
+     */
+    static float minGuestZoom(Float baseZoom, Float minZoom, Float maxZoom) {
+        if (minZoom == null || maxZoom == null || maxZoom < minZoom || minZoom <= 0f || maxZoom <= 0f) return 1.0f;
+        float base = baseZoom != null && Float.isFinite(baseZoom) && baseZoom > 0f ? baseZoom : 1.0f;
+        float relativeMin = minZoom / base;
+        return Float.isFinite(relativeMin) && relativeMin > 0f && relativeMin < 1.0f ? relativeMin : 1.0f;
+    }
+
+    /**
      * Maximum guest zoom factor (relative to the source's baseline ratio) that Camera2 can
      * satisfy optically/in-hardware. Returns 1.0f when Camera2 zoom is unavailable.
      */

@@ -41,6 +41,8 @@ static void assertNear(double actual, double expected) {
 - (BOOL)isRampingVideoZoom { return hookedIsRampingVideoZoom(self, _cmd); }
 - (void)setVideoZoomFactor:(double)z { hookedSetVideoZoomFactor(self, _cmd, z); }
 - (void)cancelVideoZoomRamp { hookedCancelVideoZoomRamp(self, _cmd); }
+- (void)rampToVideoZoomFactor:(float)z withTuning:(NSInteger)tuning { (void)z; (void)tuning; }
+- (void)rampExponentiallyToVideoZoomFactor:(float)z withDuration:(double)d { (void)z; (void)d; }
 @end
 
 static double fakeOrigGetZoom(id self, SEL cmd) {
@@ -106,6 +108,8 @@ static void fakeOrigCancelRamp(id self, SEL cmd) {
 
 static int fakePeerFd = -1;
 static float fakeHandshakeMax = 20.0f;
+static float fakeHandshakeMin = 1.0f;
+static BOOL fakeSendHandshakeMin = NO;
 static int fakeConnectCount = 0;
 
 static void closeFakePeerOnCancel(void) {
@@ -126,6 +130,10 @@ static int fakeOpenZoomDevice(void) {
   setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
   ssize_t wn = write(sv[1], &fakeHandshakeMax, sizeof(fakeHandshakeMax));
   assert(wn == (ssize_t)sizeof(fakeHandshakeMax));
+  if (fakeSendHandshakeMin) {
+    wn = write(sv[1], &fakeHandshakeMin, sizeof(fakeHandshakeMin));
+    assert(wn == (ssize_t)sizeof(fakeHandshakeMin));
+  }
   if (fakePeerFd >= 0) close(fakePeerFd);
   fakePeerFd = sv[1];
   fakeConnectCount++;
@@ -141,6 +149,7 @@ static void resetFakeZoomState(void) {
     zoomFd = -1;
   }
   hostMaxZoom = 1.0;
+  hostMinZoom = 1.0;
   pthread_mutex_unlock(&zoomLock);
   if (fakePeerFd >= 0) {
     close(fakePeerFd);
@@ -206,6 +215,23 @@ int main(void) {
 
     splitZoomFactor(NAN, 20.0, &hw, &digital);
     assertNear(hw, 1.0);
+    assertNear(digital, 1.0);
+
+    // Sub-1x hardware zoom range (e.g., Pixel 10 logical rear camera 0.556x..20x).
+    splitZoomFactorRange(0.5, 0.556, 20.0, &hw, &digital);
+    assertNear(hw, 0.556);
+    assertNear(digital, 1.0);
+
+    splitZoomFactorRange(0.7, 0.556, 20.0, &hw, &digital);
+    assertNear(hw, 0.7);
+    assertNear(digital, 1.0);
+
+    splitZoomFactorRange(0.5, 1.0, 20.0, &hw, &digital);
+    assertNear(hw, 1.0);
+    assertNear(digital, 1.0);
+
+    splitZoomFactorRange(5.0, 0.556, 20.0, &hw, &digital);
+    assertNear(hw, 5.0);
     assertNear(digital, 1.0);
 
     // Exponential ramp duration and interpolation.
@@ -386,6 +412,39 @@ int main(void) {
     assertNear([wideDev videoZoomFactor], 2.0);
     assertNear(wideDev.nativeZoom, 1.0);
     fakeHandshakeMax = 20.0f;
+
+    // 7. Unavailable [1.0, 1.0] handshake must close immediately and reconnect later,
+    //    and 8-byte [20.0, 0.556] handshake enables sub-1x optical zoom.
+    resetFakeZoomState();
+    fakeConnectCount = 0;
+    fakeSendHandshakeMin = YES;
+    fakeHandshakeMax = 1.0f;
+    fakeHandshakeMin = 1.0f;
+    uint64_t connGen = 0;
+    assert(!hostSupportsHardwareZoom(YES, 0, &connGen));
+    assert(fakeConnectCount == 1);
+    pthread_mutex_lock(&zoomLock);
+    assert(zoomFd < 0);
+    pthread_mutex_unlock(&zoomLock);
+
+    fakeHandshakeMax = 20.0f;
+    fakeHandshakeMin = 0.556f;
+    assert(hostSupportsHardwareZoom(YES, 0, &connGen));
+    assert(fakeConnectCount == 2);
+    wideDev.nativeZoom = 1.0;
+    [wideDev setVideoZoomFactor:0.5];
+    assertNear([wideDev videoZoomFactor], 0.5);
+    assertNear(wideDev.nativeZoom, 1.0);
+    assert(drainPeerPackets(fakePeerFd, &lastSent) == 1);
+    assertNear(lastSent, 0.556);
+    fakeSendHandshakeMin = NO;
+    fakeHandshakeMin = 1.0f;
+
+    // 8. methodHasSignature matches ARM64-aligned ramp signatures without offset strings.
+    Method tuningM = class_getInstanceMethod([FakeZoomDevice class], @selector(rampToVideoZoomFactor:withTuning:));
+    Method expM = class_getInstanceMethod([FakeZoomDevice class], @selector(rampExponentiallyToVideoZoomFactor:withDuration:));
+    assert(methodHasSignature(tuningM, "v", 4, "f", "qQiI"));
+    assert(methodHasSignature(expM, "v", 4, "f", "d"));
 
     [wideDev removeObserver:obs forKeyPath:@"rampingVideoZoom"];
     resetFakeZoomState();

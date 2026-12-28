@@ -66,8 +66,8 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
     _frameInterval = _frameInterval > 0.0 ? (_frameInterval * 0.75 + dt * 0.25) : dt;
   }
   _lastPts = pts;
-  double cadence = (_frameInterval > 0.010 && _frameInterval < 0.025) ? 0.030 : 0.060;
-  if (now - pts > 0.100 && now - _lastPreview < cadence) return YES;
+  double cadence = (_frameInterval > 0.010 && _frameInterval < 0.025) ? 0.017 : 0.033;
+  if (now - pts > 0.050 && now - _lastPreview < cadence) return YES;
   _lastPreview = now;
   return NO;
 }

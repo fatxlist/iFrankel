@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -37,25 +38,45 @@ static double wideFactor(id self, SEL cmd, NSInteger position) {
 }
 
 // Split a requested iOS zoom factor into the hardware ratio Android Camera2 can
-// apply and any residual digital crop left to iOS so total zoom stays exact.
-static void splitZoomFactor(double requested, double hostMaxZoom,
-                            double *outHardware, double *outDigital) {
-  if (isnan(requested) || isinf(requested) || requested <= 1.0) {
+// apply across [hostMin, hostMax] and any residual digital crop left to iOS so
+// total zoom stays exact.
+static void splitZoomFactorRange(double requested, double hostMin, double hostMax,
+                                 double *outHardware, double *outDigital) {
+  if (isnan(requested) || isinf(requested) || requested <= 0.0) {
     *outHardware = 1.0;
     *outDigital = 1.0;
     return;
   }
-  if (isnan(hostMaxZoom) || isinf(hostMaxZoom) || hostMaxZoom <= 1.001) {
+  double minZ = (!isnan(hostMin) && !isinf(hostMin) && hostMin > 0.0 && hostMin < 1.0)
+                    ? hostMin : 1.0;
+  double maxZ = (!isnan(hostMax) && !isinf(hostMax) && hostMax > 1.0)
+                    ? hostMax : 1.0;
+  if (requested < 1.0) {
+    if (minZ >= 0.999) {
+      *outHardware = 1.0;
+      *outDigital = 1.0;
+      return;
+    }
+    *outHardware = requested > minZ ? requested : minZ;
+    *outDigital = 1.0;
+    return;
+  }
+  if (maxZ <= 1.001) {
     *outHardware = 1.0;
     *outDigital = requested;
     return;
   }
-  double hw = requested < hostMaxZoom ? requested : hostMaxZoom;
+  double hw = requested < maxZ ? requested : maxZ;
   if (hw < 1.0) hw = 1.0;
   double digital = requested / hw;
   if (digital < 1.0) digital = 1.0;
   *outHardware = hw;
   *outDigital = digital;
+}
+
+static void splitZoomFactor(double requested, double hostMaxZoom,
+                            double *outHardware, double *outDigital) {
+  splitZoomFactorRange(requested, 1.0, hostMaxZoom, outHardware, outDigital);
 }
 
 // AVFoundation rampToVideoZoomFactor:withRate: defines rate in powers of two per second.
@@ -96,6 +117,7 @@ static pthread_mutex_t zoomLock = PTHREAD_MUTEX_INITIALIZER;
 static int (*zoomOpenDevice)(void) = defaultOpenZoomDevice;
 static int zoomFd = -1;
 static double hostMaxZoom = 1.0;
+static double hostMinZoom = 1.0;
 static uint64_t zoomConnGen = 0;
 static BOOL hooksInstalled = NO;
 static char hardwareZoomKey;
@@ -110,7 +132,11 @@ static void (*origSetVideoZoomFactor)(id, SEL, double);
 static void (*origRampToVideoZoomFactor)(id, SEL, double, float);
 static void (*origRampToVideoZoomFactorRateD)(id, SEL, double, double);
 static void (*origRampToVideoZoomFactorTuningF)(id, SEL, float, NSInteger);
+static void (*origRampToVideoZoomFactorTuningD)(id, SEL, double, NSInteger);
 static void (*origRampExpToVideoZoomFactorF)(id, SEL, float, double);
+static void (*origRampExpToVideoZoomFactorFF)(id, SEL, float, float);
+static void (*origRampExpToVideoZoomFactorD)(id, SEL, double, double);
+static void (*origRampExpToVideoZoomFactorDF)(id, SEL, double, float);
 static void (*origCancelVideoZoomRamp)(id, SEL);
 static BOOL (*origIsRampingVideoZoom)(id, SEL);
 
@@ -137,7 +163,7 @@ static dispatch_queue_t getRampQueue(void) {
   return rampQueue;
 }
 
-static BOOL readHandshakeFloat(int fd, float *out) {
+static BOOL readHandshakeRange(int fd, float *outMax, float *outMin) {
   uint8_t buf[4];
   size_t got = 0;
   uint64_t deadline = zoomNowNs() + 50000000ULL;
@@ -161,12 +187,43 @@ static BOOL readHandshakeFloat(int fd, float *out) {
     }
     got += (size_t)n;
   }
-  memcpy(out, buf, sizeof(*out));
+  memcpy(outMax, buf, sizeof(*outMax));
+
+  // Second float32 (minGuestZoom) is optional for backward compatibility with 4-byte peers.
+  *outMin = 1.0f;
+  got = 0;
+  deadline = zoomNowNs() + 5000000ULL;
+  while (got < sizeof(buf)) {
+    uint64_t now = zoomNowNs();
+    if (now >= deadline) break;
+    int waitMs = (int)((deadline - now + 999999ULL) / 1000000ULL);
+    struct pollfd pfd = {fd, POLLIN, 0};
+    int pr;
+    do {
+      pr = poll(&pfd, 1, waitMs);
+    } while (pr < 0 && errno == EINTR);
+    if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+    ssize_t n;
+    do {
+      n = recv(fd, buf + got, sizeof(buf) - got, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+      break;
+    }
+    got += (size_t)n;
+  }
+  if (got == sizeof(buf)) {
+    memcpy(outMin, buf, sizeof(*outMin));
+  } else if (got > 0) {
+    return NO;
+  }
   return YES;
 }
 
 static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedConnGen,
-                                       double *outMaxZoom, uint64_t *outConnGen) {
+                                       double *outMaxZoom, double *outMinZoom,
+                                       uint64_t *outConnGen) {
   if (zoomFd >= 0) {
     // Detect host-initiated disconnect (e.g. rear source/baseline switch or link reset)
     // before reusing the cached zoom limit.
@@ -179,6 +236,7 @@ static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedCon
         close(zoomFd);
         zoomFd = -1;
         hostMaxZoom = 1.0;
+        hostMinZoom = 1.0;
       }
     }
   }
@@ -192,23 +250,34 @@ static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedCon
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     float maxZoom = 1.0f;
-    if (!readHandshakeFloat(fd, &maxZoom) || isnan(maxZoom) || isinf(maxZoom)) {
+    float minZoom = 1.0f;
+    if (!readHandshakeRange(fd, &maxZoom, &minZoom) || isnan(maxZoom) || isinf(maxZoom)) {
+      close(fd);
+      return NO;
+    }
+    if (isnan(minZoom) || isinf(minZoom) || minZoom <= 0.0f || minZoom > 1.0f) {
+      minZoom = 1.0f;
+    }
+    if (maxZoom <= 1.001f && minZoom >= 0.999f) {
+      // Do not cache an unavailable handshake so the next zoom request reconnects once a rear stream opens.
       close(fd);
       return NO;
     }
     zoomFd = fd;
     hostMaxZoom = maxZoom > 1.0f ? (double)maxZoom : 1.0;
+    hostMinZoom = minZoom < 1.0f ? (double)minZoom : 1.0;
     zoomConnGen++;
   }
   if (outMaxZoom) *outMaxZoom = hostMaxZoom;
+  if (outMinZoom) *outMinZoom = hostMinZoom;
   if (outConnGen) *outConnGen = zoomConnGen;
-  return hostMaxZoom > 1.001;
+  return hostMaxZoom > 1.001 || hostMinZoom < 0.999;
 }
 
 static BOOL hostSupportsHardwareZoom(BOOL allowReconnect, uint64_t expectedConnGen,
                                      uint64_t *outConnGen) {
   pthread_mutex_lock(&zoomLock);
-  BOOL ok = ensureZoomConnectionLocked(allowReconnect, expectedConnGen, NULL, outConnGen);
+  BOOL ok = ensureZoomConnectionLocked(allowReconnect, expectedConnGen, NULL, NULL, outConnGen);
   pthread_mutex_unlock(&zoomLock);
   return ok;
 }
@@ -251,9 +320,10 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
   int maxAttempts = allowReconnect ? 2 : 1;
   for (int attempt = 0; attempt < maxAttempts && result == ZoomSendUnsupported; ++attempt) {
     double maxZoom = 1.0;
-    if (!ensureZoomConnectionLocked(allowReconnect, expectedConnGen, &maxZoom, &connGen)) break;
+    double minZoom = 1.0;
+    if (!ensureZoomConnectionLocked(allowReconnect, expectedConnGen, &maxZoom, &minZoom, &connGen)) break;
     double hwZoom = 1.0;
-    splitZoomFactor(requested, maxZoom, &hwZoom, &digital);
+    splitZoomFactorRange(requested, minZoom, maxZoom, &hwZoom, &digital);
     float value = (float)hwZoom;
     uint8_t pkt[5];
     pkt[0] = 1;
@@ -283,6 +353,7 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
       close(zoomFd);
       zoomFd = -1;
       hostMaxZoom = 1.0;
+      hostMinZoom = 1.0;
       if (!allowReconnect) break;
     }
   }
@@ -447,7 +518,7 @@ static void scheduleDirectZoomRetry(id self, double factor, uint64_t opGen, uint
 }
 
 static ZoomSendResult startHardwareRamp(id self, double targetFactor, double durationSec) {
-  if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor < 1.0)
+  if (!isRearDevice(self) || isnan(targetFactor) || isinf(targetFactor) || targetFactor <= 0.0)
     return ZoomSendUnsupported;
   pthread_mutex_lock(&rampLock);
   uint64_t opGen = ++activeOpGen;
@@ -459,7 +530,7 @@ static ZoomSendResult startHardwareRamp(id self, double targetFactor, double dur
     origCancelVideoZoomRamp(self, selCancelRamp);
 
   double startFactor = currentDisplayedZoom(self);
-  if (startFactor < 1.0) startFactor = 1.0;
+  if (startFactor <= 0.0) startFactor = 1.0;
   if (durationSec <= 0.016 || fabs(targetFactor - startFactor) < 0.01) {
     ZoomSendResult res = applyHardwareZoomStep(self, targetFactor, YES, 0, opGen, connGen, NULL);
     if (res == ZoomSendBusy) scheduleDirectZoomRetry(self, targetFactor, opGen, connGen, 5);
@@ -626,10 +697,38 @@ static void hookedRampToVideoZoomFactorTuningF(id self, SEL cmd, float factor, N
   }
 }
 
+static void hookedRampToVideoZoomFactorTuningD(id self, SEL cmd, double factor, NSInteger tuning) {
+  if (startHardwareRamp(self, factor, 0.18) == ZoomSendUnsupported) {
+    clearHardwareZoom(self);
+    origRampToVideoZoomFactorTuningD(self, cmd, factor, tuning);
+  }
+}
+
 static void hookedRampExpToVideoZoomFactorF(id self, SEL cmd, float factor, double duration) {
   if (startHardwareRamp(self, (double)factor, duration) == ZoomSendUnsupported) {
     clearHardwareZoom(self);
     origRampExpToVideoZoomFactorF(self, cmd, factor, duration);
+  }
+}
+
+static void hookedRampExpToVideoZoomFactorFF(id self, SEL cmd, float factor, float duration) {
+  if (startHardwareRamp(self, (double)factor, (double)duration) == ZoomSendUnsupported) {
+    clearHardwareZoom(self);
+    origRampExpToVideoZoomFactorFF(self, cmd, factor, duration);
+  }
+}
+
+static void hookedRampExpToVideoZoomFactorD(id self, SEL cmd, double factor, double duration) {
+  if (startHardwareRamp(self, factor, duration) == ZoomSendUnsupported) {
+    clearHardwareZoom(self);
+    origRampExpToVideoZoomFactorD(self, cmd, factor, duration);
+  }
+}
+
+static void hookedRampExpToVideoZoomFactorDF(id self, SEL cmd, double factor, float duration) {
+  if (startHardwareRamp(self, factor, (double)duration) == ZoomSendUnsupported) {
+    clearHardwareZoom(self);
+    origRampExpToVideoZoomFactorDF(self, cmd, factor, duration);
   }
 }
 
@@ -641,6 +740,31 @@ static void hookedCancelVideoZoomRamp(id self, SEL cmd) {
     stopActiveRamp(self, 0);
   }
   if (origCancelVideoZoomRamp) origCancelVideoZoomRamp(self, cmd);
+}
+
+static BOOL typeMatches(const char *type, const char *allowed) {
+  if (!type || !type[0] || !allowed) return NO;
+  return strchr(allowed, type[0]) != NULL;
+}
+
+// Check ObjC argument types directly so 64-bit alignment padding cannot break hook matching.
+static BOOL methodHasSignature(Method m, const char *retChars, unsigned int argCount,
+                               const char *arg2Chars, const char *arg3Chars) {
+  if (!m || method_getNumberOfArguments(m) != argCount) return NO;
+  char ret[16] = {0};
+  method_getReturnType(m, ret, sizeof(ret));
+  if (!typeMatches(ret, retChars)) return NO;
+  if (arg2Chars) {
+    char a2[16] = {0};
+    method_getArgumentType(m, 2, a2, sizeof(a2));
+    if (!typeMatches(a2, arg2Chars)) return NO;
+  }
+  if (arg3Chars) {
+    char a3[16] = {0};
+    method_getArgumentType(m, 3, a3, sizeof(a3));
+    if (!typeMatches(a3, arg3Chars)) return NO;
+  }
+  return YES;
 }
 
 // Forward rear camera zoom changes in Camera.app to Android's Camera2 CONTROL_ZOOM_RATIO
@@ -664,35 +788,51 @@ static void installHardwareZoomForwarding(void) {
   Method rampExpM = class_getInstanceMethod(cls, NSSelectorFromString(@"rampExponentiallyToVideoZoomFactor:withDuration:"));
   Method cancelM = class_getInstanceMethod(cls, selCancelRamp);
   Method rampingM = class_getInstanceMethod(cls, NSSelectorFromString(@"isRampingVideoZoom"));
-  if (!getM || !setM) return;
-  if (strcmp(method_getTypeEncoding(getM), "d16@0:8") ||
-      strcmp(method_getTypeEncoding(setM), "v24@0:8d16")) return;
+  if (!methodHasSignature(getM, "d", 2, NULL, NULL) ||
+      !methodHasSignature(setM, "v", 3, "d", NULL)) return;
   hooksInstalled = YES;
   origGetVideoZoomFactor = (void *)method_setImplementation(getM, (IMP)hookedGetVideoZoomFactor);
   origSetVideoZoomFactor = (void *)method_setImplementation(setM, (IMP)hookedSetVideoZoomFactor);
-  if (rampM) {
-    const char *enc = method_getTypeEncoding(rampM);
-    if (enc && !strcmp(enc, "v28@0:8d16f24"))
-      origRampToVideoZoomFactor = (void *)method_setImplementation(rampM, (IMP)hookedRampToVideoZoomFactor);
-    else if (enc && !strcmp(enc, "v32@0:8d16d24"))
-      origRampToVideoZoomFactorRateD = (void *)method_setImplementation(rampM, (IMP)hookedRampToVideoZoomFactorRateD);
+  int hookedRate = 0, hookedTuning = 0, hookedExp = 0;
+  if (methodHasSignature(rampM, "v", 4, "d", "f")) {
+    origRampToVideoZoomFactor = (void *)method_setImplementation(rampM, (IMP)hookedRampToVideoZoomFactor);
+    hookedRate = 1;
+  } else if (methodHasSignature(rampM, "v", 4, "d", "d")) {
+    origRampToVideoZoomFactorRateD = (void *)method_setImplementation(rampM, (IMP)hookedRampToVideoZoomFactorRateD);
+    hookedRate = 1;
   }
-  if (rampTuningM) {
-    const char *enc = method_getTypeEncoding(rampTuningM);
-    if (enc && !strcmp(enc, "v28@0:8f16q20"))
-      origRampToVideoZoomFactorTuningF =
-          (void *)method_setImplementation(rampTuningM, (IMP)hookedRampToVideoZoomFactorTuningF);
+  if (methodHasSignature(rampTuningM, "v", 4, "f", "qQiI")) {
+    origRampToVideoZoomFactorTuningF =
+        (void *)method_setImplementation(rampTuningM, (IMP)hookedRampToVideoZoomFactorTuningF);
+    hookedTuning = 1;
+  } else if (methodHasSignature(rampTuningM, "v", 4, "d", "qQiI")) {
+    origRampToVideoZoomFactorTuningD =
+        (void *)method_setImplementation(rampTuningM, (IMP)hookedRampToVideoZoomFactorTuningD);
+    hookedTuning = 1;
   }
-  if (rampExpM) {
-    const char *enc = method_getTypeEncoding(rampExpM);
-    if (enc && !strcmp(enc, "v28@0:8f16d20"))
-      origRampExpToVideoZoomFactorF =
-          (void *)method_setImplementation(rampExpM, (IMP)hookedRampExpToVideoZoomFactorF);
+  if (methodHasSignature(rampExpM, "v", 4, "f", "d")) {
+    origRampExpToVideoZoomFactorF =
+        (void *)method_setImplementation(rampExpM, (IMP)hookedRampExpToVideoZoomFactorF);
+    hookedExp = 1;
+  } else if (methodHasSignature(rampExpM, "v", 4, "f", "f")) {
+    origRampExpToVideoZoomFactorFF =
+        (void *)method_setImplementation(rampExpM, (IMP)hookedRampExpToVideoZoomFactorFF);
+    hookedExp = 1;
+  } else if (methodHasSignature(rampExpM, "v", 4, "d", "d")) {
+    origRampExpToVideoZoomFactorD =
+        (void *)method_setImplementation(rampExpM, (IMP)hookedRampExpToVideoZoomFactorD);
+    hookedExp = 1;
+  } else if (methodHasSignature(rampExpM, "v", 4, "d", "f")) {
+    origRampExpToVideoZoomFactorDF =
+        (void *)method_setImplementation(rampExpM, (IMP)hookedRampExpToVideoZoomFactorDF);
+    hookedExp = 1;
   }
-  if (cancelM)
+  if (methodHasSignature(cancelM, "v", 2, NULL, NULL))
     origCancelVideoZoomRamp = (void *)method_setImplementation(cancelM, (IMP)hookedCancelVideoZoomRamp);
-  if (rampingM && !strcmp(method_getTypeEncoding(rampingM), "B16@0:8"))
+  if (methodHasSignature(rampingM, "Bc", 2, NULL, NULL))
     origIsRampingVideoZoom = (void *)method_setImplementation(rampingM, (IMP)hookedIsRampingVideoZoom);
+  fprintf(stderr, "camera-zoom: hooks installed (set=1 rate=%d tuning=%d exp=%d)\n",
+          hookedRate, hookedTuning, hookedExp);
 }
 
 __attribute__((constructor)) static void installCameraZoom(void) {

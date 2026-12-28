@@ -102,6 +102,7 @@ final class CameraLink implements Closeable {
         Boolean sentStillJpeg;
         Float userGuestZoom;
         volatile float maxGuestZoom = -1f;
+        volatile float minGuestZoom = -1f;
         // Written only by the stream's socket reader thread; read by camera handler and mode 8 encoder.
         volatile FpsRequest requestedFps;
         // Written only by camera handler after validating the live Camera2 source and preview size.
@@ -336,7 +337,8 @@ final class CameraLink implements Closeable {
             }
             if (mode == 10) {
                 // Rear zoom channel from /dev/idroid-camera-zoom:
-                //   host -> guest handshake: float32 LE maxGuestZoom (1.0f if unavailable)
+                //   host -> guest handshake: float32 LE maxGuestZoom, float32 LE minGuestZoom
+                //                            (1.0f, 1.0f if unavailable)
                 //   guest -> host commands:  [1, float32 LE guestZoom]
                 final Client owner;
                 final long peerEpoch;
@@ -347,8 +349,8 @@ final class CameraLink implements Closeable {
                     if (owner == null || owner.front) {
                         // Do not advertise hardware zoom or accept commands before a rear stream
                         // exists; closing the socket prompts the guest to renegotiate once ready.
-                        byte[] unavailable = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                                .putFloat(1.0f).array();
+                        byte[] unavailable = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                                .putFloat(1.0f).putFloat(1.0f).array();
                         socket.getOutputStream().write(unavailable);
                         return;
                     }
@@ -356,9 +358,10 @@ final class CameraLink implements Closeable {
                 }
                 try {
                     float maxZoom = rearMaxGuestZoom(owner);
+                    float minZoom = rearMinGuestZoom(owner);
                     if (peerEpoch != currentZoomEpoch) return;
-                    byte[] handshake = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-                            .putFloat(maxZoom).array();
+                    byte[] handshake = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                            .putFloat(maxZoom).putFloat(minZoom).array();
                     socket.getOutputStream().write(handshake);
                     socket.setSoTimeout(0);
                     int tag;
@@ -522,9 +525,13 @@ final class CameraLink implements Closeable {
                         baseZoomRatio = source.zoom;
                         if (!client.front) {
                             float maxGuest = sourceMaxGuestZoom(source);
+                            float minGuest = sourceMinGuestZoom(source);
                             float prevMax = client.maxGuestZoom;
+                            float prevMin = client.minGuestZoom;
                             client.maxGuestZoom = maxGuest;
-                            if (prevMax > 0f && Math.abs(prevMax - maxGuest) > 0.01f)
+                            client.minGuestZoom = minGuest;
+                            if ((prevMax > 0f && Math.abs(prevMax - maxGuest) > 0.01f)
+                                    || (prevMin > 0f && Math.abs(prevMin - minGuest) > 0.01f))
                                 resetZoomPeers();
                         }
                         Float guestZoom = !client.front ? pendingGuestZoom : null;
@@ -581,11 +588,6 @@ final class CameraLink implements Closeable {
     }
 
     private static Size previewSize(Context context, Size[] sizes) {
-        if (!constrainedMemory(context)) {
-            // On 12 GB+ phones, prefer 1920x1440 (2K 4:3) for a sharper viewfinder.
-            Size hiRes = selectSize(sizes, 1920, 1440);
-            if (hiRes != null) return hiRes;
-        }
         return displayPreviewSize(context, sizes);
     }
 
@@ -988,12 +990,39 @@ final class CameraLink implements Closeable {
         return CameraSelection.effectiveZoomRatio(baseZoom, guestZoom, range.getLower(), range.getUpper());
     }
 
+    private static float sourceMinGuestZoom(Source source) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || source == null || source.info == null)
+            return 1.0f;
+        android.util.Range<Float> range = source.info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        if (range == null) return 1.0f;
+        return CameraSelection.minGuestZoom(source.zoom, range.getLower(), range.getUpper());
+    }
+
     private static float sourceMaxGuestZoom(Source source) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || source == null || source.info == null)
             return 1.0f;
         android.util.Range<Float> range = source.info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
         if (range == null) return 1.0f;
         return CameraSelection.maxGuestZoom(source.zoom, range.getLower(), range.getUpper());
+    }
+
+    private float rearMinGuestZoom(Client owner) {
+        if (owner != null && !owner.front && owner.minGuestZoom > 0f) return owner.minGuestZoom;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 1.0f;
+        CameraManager manager = activity.getSystemService(CameraManager.class);
+        if (manager == null) return 1.0f;
+        try {
+            boolean preferWide = Device.current(activity) == Device.PHONE
+                    && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
+            Request req = (owner != null && !owner.front && owner.wide) ? Request.WIDE
+                    : preferWide ? Request.PREFER_WIDE : Request.BACK;
+            Source source = sources(activity, manager, req, owner != null ? owner.sentCameraId : null).selected();
+            float min = sourceMinGuestZoom(source);
+            if (owner != null && !owner.front && owner.minGuestZoom <= 0f) owner.minGuestZoom = min;
+            return min;
+        } catch (CameraAccessException | SecurityException e) {
+            return 1.0f;
+        }
     }
 
     private float rearMaxGuestZoom(Client owner) {
@@ -1179,6 +1208,11 @@ final class CameraLink implements Closeable {
         if (supportsMode(cameraInfo, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON))
             builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+        // Disable HAL electronic video stabilization (EIS) to avoid multi-frame lookahead latency.
+        if (supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF))
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         if (template == CameraDevice.TEMPLATE_STILL_CAPTURE) {
             if (stillReaderIsJpeg) {
                 builder.set(CaptureRequest.JPEG_QUALITY, (byte) 97);
@@ -1531,10 +1565,20 @@ final class CameraLink implements Closeable {
                     header.putLong(1, image.getTimestamp());
                     Image.Plane[] planes = image.getPlanes();
                     Image.Plane y = planes[0], u = planes[1], v = planes[2];
-                    yuv.copy(frame, payload,
-                            y.getBuffer(), y.getRowStride(), y.getPixelStride(),
-                            u.getBuffer(), u.getRowStride(), u.getPixelStride(),
-                            v.getBuffer(), v.getRowStride(), v.getPixelStride());
+                    ByteBuffer yBuf = y.getBuffer(), uBuf = u.getBuffer(), vBuf = v.getBuffer();
+                    int yRow = y.getRowStride(), yPixel = y.getPixelStride();
+                    int uRow = u.getRowStride(), uPixel = u.getPixelStride();
+                    int vRow = v.getRowStride(), vPixel = v.getPixelStride();
+                    if (rotation == 0 && yPixel == 1
+                            && CameraYuv.isInterleavedNv12(uBuf, uRow, uPixel, vBuf, vRow, vPixel,
+                                    width, height, DisplayLink.LOADED)) {
+                        yuv.copyNv12Direct(frame, payload, yBuf, yRow, uBuf, uRow, vBuf, vRow);
+                    } else {
+                        yuv.copy(frame, payload,
+                                yBuf, yRow, yPixel,
+                                uBuf, uRow, uPixel,
+                                vBuf, vRow, vPixel);
+                    }
                     if (tag == 0) {
                         frame[0] = (byte) (shotAtAcquisition ? 1 : 0);
                     }
@@ -1553,6 +1597,19 @@ final class CameraLink implements Closeable {
                             pendingIsShot = false;
                             if (current == client && source == reader) {
                                 client.previewShots.clearPending(readerGen);
+                                if (!latestShot && !client.previewShots.awaitingFlash()) {
+                                    Image fresher = source.acquireLatestImage();
+                                    if (fresher != null) {
+                                        int action = client.previewShots.onFrameAcquired(fresher.getTimestamp(), false);
+                                        if (action == CameraFlash.PreviewShotTracker.ACTION_DROP) {
+                                            fresher.close();
+                                        } else {
+                                            latest.close();
+                                            latest = fresher;
+                                            latestShot = action == CameraFlash.PreviewShotTracker.ACTION_SEND_STILL;
+                                        }
+                                    }
+                                }
                                 shotAtAcquisition = latestShot;
                                 send(source, latest);
                                 if (latestShot && !client.pendingStillShots.isEmpty()

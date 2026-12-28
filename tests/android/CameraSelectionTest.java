@@ -51,6 +51,11 @@ public final class CameraSelectionTest {
         assertClose(CameraSelection.maxGuestZoom(null, 0.6f, 20.0f), 20.0f, "max guest zoom wide");
         assertClose(CameraSelection.maxGuestZoom(0.6f, 0.6f, 12.0f), 20.0f, "max guest zoom ultra-wide");
         assertClose(CameraSelection.maxGuestZoom(null, null, null), 1.0f, "unsupported max guest zoom");
+        assertClose(CameraSelection.minGuestZoom(null, 0.556f, 20.0f), 0.556f, "min guest zoom wide");
+        assertClose(CameraSelection.minGuestZoom(0.556f, 0.556f, 20.0f), 1.0f, "min guest zoom ultra-wide");
+        assertClose(CameraSelection.minGuestZoom(null, 1.0f, 10.0f), 1.0f, "min guest zoom 1x range");
+        assertClose(CameraSelection.minGuestZoom(null, null, null), 1.0f, "unsupported min guest zoom");
+        assertClose(CameraSelection.effectiveZoomRatio(null, 0.5f, 0.556f, 20.0f), 0.556f, "wide sub-1x clamp");
 
         // 60 fps capability advertisement and AE FPS range selection.
         int[] lo60 = {15, 24, 15, 30, 15, 60};

@@ -34,8 +34,14 @@ static OSStatus (*emit)(void *, void *, OSStatus, VTEncodeInfoFlags, CMSampleBuf
 static atomic_uint configuring;
 
 #ifndef IDROID_FTVC_ENCODER
+static atomic_uint activeCameraEncoders;
+
 bool cameraEncoderStarting(void) {
   return atomic_load_explicit(&configuring, memory_order_relaxed) != 0;
+}
+
+bool cameraEncoderActive(void) {
+  return atomic_load_explicit(&activeCameraEncoders, memory_order_relaxed) != 0;
 }
 #endif
 
@@ -59,6 +65,7 @@ struct Encoder {
   int bitrate;
   atomic_int newBitrate;  // 0: as it is
   int interval, sinceSync;
+  atomic_bool countedActive;
 #endif
 };
 
@@ -106,6 +113,8 @@ static int invalidate(CFTypeRef object) {
   pthread_mutex_unlock(&e->submitLock);
 #else
   if (e->queue) dispatch_sync(e->queue, ^{});
+  if (atomic_exchange_explicit(&e->countedActive, false, memory_order_relaxed))
+    atomic_fetch_sub_explicit(&activeCameraEncoders, 1, memory_order_relaxed);
   if (e->socket >= 0) close(e->socket);
   e->socket = -1;
 #endif
@@ -225,6 +234,10 @@ static int start(CFTypeRef object, void *session, CMVideoDimensions size) {
   bool ready = connectCodec(e) && (e->screen || configure(e));
   atomic_fetch_sub_explicit(&configuring, 1, memory_order_relaxed);
   if (!ready) return kVTVideoEncoderNotAvailableNowErr;
+  if (!e->screen) {
+    atomic_store_explicit(&e->countedActive, true, memory_order_relaxed);
+    atomic_fetch_add_explicit(&activeCameraEncoders, 1, memory_order_relaxed);
+  }
   e->queue = dispatch_queue_create("dev.idroid.video-encoder", DISPATCH_QUEUE_SERIAL);
 #endif
   // Accept a full capture pool while the first encoded replies are pending.
@@ -600,6 +613,7 @@ static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
     e->lockReady = true;
 #else
     atomic_init(&e->newBitrate, 0);
+    atomic_init(&e->countedActive, false);
     e->screen = isScreen;
     e->rate = 60;
     e->bitrate = 10 * 1000 * 1000;

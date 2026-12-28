@@ -377,6 +377,7 @@ STUBS = {
         public static final Key<int[]> LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION = new Key<>();
         public static final Key<int[]> CONTROL_AE_AVAILABLE_MODES = new Key<>();
         public static final Key<int[]> CONTROL_AF_AVAILABLE_MODES = new Key<>();
+        public static final Key<int[]> CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES = new Key<>();
         public static final Key<int[]> CONTROL_AWB_AVAILABLE_MODES = new Key<>();
         public static final Key<int[]> EDGE_AVAILABLE_EDGE_MODES = new Key<>();
         public static final Key<int[]> NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES = new Key<>();
@@ -413,6 +414,7 @@ STUBS = {
                 CONTROL_AF_MODE_CONTINUOUS_PICTURE = 4;
         public static final int CONTROL_AF_TRIGGER_START = 1, CONTROL_AF_TRIGGER_CANCEL = 2;
         public static final int CONTROL_AWB_MODE_AUTO = 1;
+        public static final int CONTROL_VIDEO_STABILIZATION_MODE_OFF = 0;
         public static final int EDGE_MODE_HIGH_QUALITY = 2;
         public static final int NOISE_REDUCTION_MODE_HIGH_QUALITY = 2;
         public static final int LENS_OPTICAL_STABILIZATION_MODE_ON = 1;
@@ -427,6 +429,7 @@ STUBS = {
         public static final Key<android.hardware.camera2.params.MeteringRectangle[]> CONTROL_AF_REGIONS = new Key<>();
         public static final Key<Integer> CONTROL_AF_TRIGGER = new Key<>();
         public static final Key<Integer> CONTROL_AWB_MODE = new Key<>();
+        public static final Key<Integer> CONTROL_VIDEO_STABILIZATION_MODE = new Key<>();
         public static final Key<Float> CONTROL_ZOOM_RATIO = new Key<>();
         public static final Key<Integer> EDGE_MODE = new Key<>();
         public static final Key<Integer> FLASH_MODE = new Key<>();
@@ -521,6 +524,7 @@ STUBS = {
         static final Device PHONE = new Device();
         static Device current(android.content.Context c) { return PHONE; }
     """,
+    "dev.idroid.panel.DisplayLink": "static final boolean LOADED = false;",
     "dev.idroid.panel.Kernel": """
         static java.io.File homeDir;
         static java.io.File home(android.content.Context c) { return homeDir; }
