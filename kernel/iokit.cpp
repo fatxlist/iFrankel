@@ -3053,6 +3053,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     const uint64_t fb = next_path == 2
                             ? g_present_fallbacks.fetch_add(1, std::memory_order_relaxed) + 1
                             : g_present_fallbacks.load(std::memory_order_relaxed);
+    (void)fb;
     const uint64_t sw = g_present_switches.fetch_add(1, std::memory_order_relaxed) + 1;
     if (sw <= 8 || (sw & (sw - 1)) == 0) {
       if (on_host)
