@@ -88,6 +88,33 @@ class PanelArgumentsTest(unittest.TestCase):
                 self.assertEqual(touch.call_count, max(2, int(seconds / 0.016)) + 2)
                 self.assertEqual([c.args[1] for c in (touch.call_args_list[0], touch.call_args_list[-1])], [0, 2])
 
+    def test_swipe_steps_default_and_120hz(self):
+        self.assertEqual(panel.DEFAULT_SWIPE_HZ, 62.5)
+        self.assertEqual(panel.swipe_steps(0.3), 18)
+        self.assertEqual(panel.swipe_steps(0.3, 120), 36)
+        self.assertEqual(panel.swipe_steps(0.2), 12)
+        self.assertEqual(panel.swipe_steps(0.2, 120), 24)
+        self.assertEqual(panel.swipe_steps(0.5), 31)
+        self.assertEqual(panel.swipe_steps(0.5, 120), 60)
+        self.assertEqual(panel.swipe_steps(0.001, 120), 2)
+
+    def test_swipe_120hz_uses_monotonic_deadlines(self):
+        clock = iter([10.0, 10.0, 10.012, 10.030])
+        with patch.object(panel, "touch") as touch, patch.object(
+            panel.socket, "create_connection"
+        ), patch.object(panel, "Frames") as frames, patch.object(
+            panel.time, "monotonic", side_effect=lambda: next(clock)
+        ), patch.object(panel.time, "sleep") as sleep:
+            frames.return_value.cond = threading.Condition()
+            panel.main(["--swipe-hz", "120", "swipe", "0", "0", "1", "1", "0.025"])
+        self.assertEqual(touch.call_count, 5)
+        self.assertEqual([c.args[1] for c in touch.call_args_list], [0, 1, 1, 1, 2])
+        sleeps = [c.args[0] for c in sleep.call_args_list]
+        self.assertEqual(len(sleeps), 3)
+        self.assertAlmostEqual(sleeps[0], 0.025 / 3)
+        self.assertAlmostEqual(sleeps[1], 0.050 / 3 - 0.012)
+        self.assertEqual(sleeps[2], 0.05)
+
     def test_save_rejects_zero_stride(self):
         with patch.object(panel.socket, "create_connection"), patch.object(panel, "Frames") as frames:
             frames.return_value.cond = threading.Condition()

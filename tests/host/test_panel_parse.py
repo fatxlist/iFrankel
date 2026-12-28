@@ -81,6 +81,35 @@ class ParseTest(unittest.TestCase):
                 self.assertTrue(code == panel.__doc__ or str(code).endswith(": not a directory"), code)
                 connect.assert_not_called()
 
+    def test_swipe_hz_option_is_parsed(self):
+        self.assertEqual(
+            panel.parse_options(["swipe", "0.5", "0.98", "0.5", "0.4"]),
+            (panel.DEFAULT_SWIPE_HZ, ["swipe", "0.5", "0.98", "0.5", "0.4"]),
+        )
+        self.assertEqual(
+            panel.parse_options(["--swipe-hz", "120", "swipe", "0.5", "0.98", "0.5", "0.4"]),
+            (120.0, ["swipe", "0.5", "0.98", "0.5", "0.4"]),
+        )
+        self.assertEqual(
+            panel.parse_options(["swipe", "0.5", "0.98", "0.5", "0.4", "--swipe-hz=120"]),
+            (120.0, ["swipe", "0.5", "0.98", "0.5", "0.4"]),
+        )
+
+    def test_invalid_swipe_hz_never_opens_the_link(self):
+        for argv in (["--swipe-hz"],
+                     ["--swipe-hz", "abc", "swipe", "0", "0", "1", "1"],
+                     ["--swipe-hz", "0", "swipe", "0", "0", "1", "1"],
+                     ["--swipe-hz", "-120", "swipe", "0", "0", "1", "1"],
+                     ["--swipe-hz", "nan", "swipe", "0", "0", "1", "1"],
+                     ["--swipe-hz", "inf", "swipe", "0", "0", "1", "1"],
+                     ["--swipe-hz", "-inf", "swipe", "0", "0", "1", "1"],
+                     ["--swipe-hz=", "swipe", "0", "0", "1", "1"]):
+            with self.subTest(argv=argv), patch.object(panel.socket, "create_connection") as connect:
+                with self.assertRaises(SystemExit) as caught:
+                    panel.main(list(argv))
+                self.assertEqual(caught.exception.code, panel.__doc__)
+                connect.assert_not_called()
+
     def test_a_good_command_line_still_reaches_the_panel(self):
         sent = []
 

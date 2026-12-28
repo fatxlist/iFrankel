@@ -8,6 +8,7 @@
   tools/panel.py tap 0.5 0.5               # coordinates are 0..1 across the panel
   tools/panel.py hold 0.5 0.5 [seconds]    # press and hold (default 0.6 s)
   tools/panel.py swipe 0.5 0.98 0.5 0.4 [seconds]
+  tools/panel.py --swipe-hz 120 swipe 0.5 0.98 0.5 0.4 [seconds]
   tools/panel.py key power|volup|voldown|home   # press and release a button (home: a watch's crown)
   tools/panel.py crown 200                 # turn a watch's Digital Crown (negative: the other way)
   tools/panel.py wake                      # press the side button if the panel is off
@@ -16,6 +17,7 @@
   tools/panel.py listen out.wav [seconds]  # the speaker (the audio link, port 27043), for 5 s
 
 IDROID_PANEL_PORT sets the panel port (default 27042). The audio link uses the next port.
+--swipe-hz HZ sets the swipe touch-move rate (default 62.5 Hz, ~16 ms step).
 A system scripts/boot.sh started serves the link on TCP. The app's serves it on a private
 socket only, and on TCP too with `--panel-port 27042` in its files/ikernel.args.
 
@@ -51,6 +53,41 @@ def recv_exact(s, n):
 
 
 MAX_FRAME_BYTES = 64 << 20
+DEFAULT_SWIPE_HZ = 62.5  # ~16 ms step interval
+
+
+def swipe_steps(seconds, hz=DEFAULT_SWIPE_HZ):
+    """Number of interpolated touch-move steps for a swipe of `seconds` at `hz`."""
+    return max(2, int(seconds * hz))
+
+
+def _parse_swipe_hz(raw):
+    try:
+        hz = float(raw)
+    except ValueError:
+        sys.exit(__doc__)
+    if not math.isfinite(hz) or hz <= 0:
+        sys.exit(__doc__)
+    return hz
+
+
+def parse_options(argv):
+    """Extract global flags from `argv`, returning `(swipe_hz, commands)`."""
+    swipe_hz = DEFAULT_SWIPE_HZ
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--swipe-hz":
+            swipe_hz = _parse_swipe_hz(argument(argv, i))
+            i += 2
+        elif arg.startswith("--swipe-hz="):
+            swipe_hz = _parse_swipe_hz(arg.split("=", 1)[1])
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return swipe_hz, rest
 
 
 def link_magic(magic):
@@ -363,10 +400,11 @@ def main(argv):
             sys.exit(__doc__)
         listen(argv[1], seconds)
         return
-    actions = parse(argv)
+    swipe_hz, rest = parse_options(argv)
+    actions = parse(rest)
     s = socket.create_connection(("127.0.0.1", panel_port()))
     try:
-        _run_panel(s, actions)
+        _run_panel(s, actions, swipe_hz=swipe_hz)
     finally:
         _close_socket(s)
 
@@ -379,7 +417,7 @@ def _close_socket(s):
     s.close()
 
 
-def _run_panel(s, actions):
+def _run_panel(s, actions, swipe_hz=DEFAULT_SWIPE_HZ):
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     frames = Frames(s)
     frames.start()
@@ -408,10 +446,13 @@ def _run_panel(s, actions):
             acted = True
         elif cmd == "swipe":
             _, x1, y1, x2, y2, seconds = action
-            steps = max(2, int(seconds / 0.016))
+            steps = swipe_steps(seconds, swipe_hz)
             touch(s, 0, x1, y1)
+            t0 = time.monotonic()
             for k in range(1, steps + 1):
-                time.sleep(seconds / steps)
+                remaining = t0 + seconds * k / steps - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
                 touch(s, 1, x1 + (x2 - x1) * k / steps, y1 + (y2 - y1) * k / steps)
             touch(s, 2, x2, y2)
             acted = True
