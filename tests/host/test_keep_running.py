@@ -75,6 +75,7 @@ class BackgroundService {
 class Kernel {
     enum State { NO_FIRMWARE, RUNNING, FAILED }
     static boolean shuttingDown;
+    static Object displayFailure() { return null; }
     static java.util.function.Supplier<State> preparation;
     static boolean panelAnswers(File f) { return true; }
     static State boot(Context c, boolean safe) { return preparation.get(); }
@@ -273,6 +274,7 @@ class Kernel {
     static final String TAG = "test";
     static final Object bootLock = new Object();
     static boolean shuttingDown;
+    static Object displayFailure() { return null; }
     static volatile int generation;
     static volatile EndListener onEnd;
     static Object stats;
