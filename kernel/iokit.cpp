@@ -3045,6 +3045,23 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // A picture the panel link carries (one the CPU made, or one the host refused: it holds no
   // texture of it) is shown only where the host's layer, with the GPU picture before, is hidden.
   g_front_on_host.store(on_host);
+  static std::atomic<uint8_t> g_present_path{0};       // 1 = gpu-host direct, 2 = cpu panel-link
+  static std::atomic<uint64_t> g_present_switches{0};
+  static std::atomic<uint64_t> g_present_fallbacks{0};
+  const uint8_t next_path = on_host ? 1 : 2;
+  if (g_present_path.exchange(next_path, std::memory_order_relaxed) != next_path) {
+    const uint64_t fb = next_path == 2
+                            ? g_present_fallbacks.fetch_add(1, std::memory_order_relaxed) + 1
+                            : g_present_fallbacks.load(std::memory_order_relaxed);
+    const uint64_t sw = g_present_switches.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (sw <= 8 || (sw & (sw - 1)) == 0) {
+      if (on_host)
+        logf("display path: gpu-host direct (fallbacks=%llu)", (unsigned long long)fb);
+      else
+        logf("display path: cpu panel-link fallback (max %d Hz, fallbacks=%llu)",
+             hostlink::kMaxFps, (unsigned long long)fb);
+    }
+  }
   if (on_host) {
     g_host_layer_up.store(true);
   } else if (g_host_layer_up.exchange(false)) {
@@ -3762,7 +3779,14 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // before then would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue || !d.notify_port) return;
-  data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size);  // full: the event is lost
+  static std::atomic<uint64_t> g_hid_drops{0};
+  if (!data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size)) {
+    const uint64_t drops = g_hid_drops.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (drops == 1 || (drops & (drops - 1)) == 0 || drops % 1000 == 0) {
+      logf("hid: queue full, dropped event (size=%u, total_drops=%llu)", size,
+           (unsigned long long)drops);
+    }
+  }
 }
 
 struct HidEventHeader {
