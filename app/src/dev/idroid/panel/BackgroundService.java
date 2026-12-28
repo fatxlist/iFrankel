@@ -19,13 +19,15 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * Keeps the app's process, and with it iOS, running while the app is not on the screen: a
  * foreground service with a quiet notification. Without it the system ended the process
  * soon after the user went elsewhere (seen on the Galaxy S24 Ultra), so iOS's timers and
- * notifications stopped, and the next visit booted iOS again. Started once a boot has the
- * system running, while the app is in the foreground (a background start is refused), and
- * stopped when the system ends: a failed boot, its end, a shut down or a device switch.
+ * notifications stopped, and the next visit booted iOS again. Kernel starts it as a boot
+ * begins, while the app is in the foreground (a background start is refused), and stops it
+ * when the system ends: a failed boot, its end, a shut down or a device switch.
  *
  * With BACKGROUND_AUDIO on, it also holds the panel's speaker link while no panel is on the
  * screen, so that iOS is still heard, and once something plays there the notification has the
@@ -53,6 +55,16 @@ public class BackgroundService extends Service {
      * with a notification for a guest that is gone.
      */
     private static volatile boolean wanted;
+    /**
+     * How often the user asked for the device (main thread). Swiping the panel away ends the iOS of
+     * the opening before it, also one that is still starting, and none asked for since. Android
+     * tells of a swipe only while the service runs.
+     */
+    private static int openings;
+    /** The opening whose iOS runs or starts. A safe mode asked for and then refused never gets here. */
+    private static final AtomicInteger current = new AtomicInteger();
+    private static int swiped = -1;  // the last opening swiped away with STOP_ON_REMOVE on (main thread)
+    private static int ended = -1;  // the last one whose iOS that ended, or would have (under Kernel.class)
 
     // The held link and its controls, on the main thread.
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -60,6 +72,26 @@ public class BackgroundService extends Service {
     private AudioLink audio;
     private MediaSession session;  // from the first sound the held link plays
     private boolean playing;  // what the controls show
+
+    /** The user asks for the device now (main thread). The opening's number, for opened(). */
+    static int ask() {
+        return ++openings;
+    }
+
+    /** What was asked for replaces what ran: a swipe before it no longer counts. */
+    static void opened(int opening) {
+        current.accumulateAndGet(opening, Math::max);
+    }
+
+    /** Whether `asked` was swiped away, and nothing asked for since (main thread). */
+    static boolean swipedSince(int asked) {
+        return swiped >= asked && swiped == openings;
+    }
+
+    /** Whether the panel was swiped away after `asked` and not opened again since (under Kernel.class). */
+    static boolean swipedAway(int asked) {
+        return ended >= Math.max(asked, current.get());
+    }
 
     static void start(Context c) {
         wanted = true;
@@ -206,8 +238,8 @@ public class BackgroundService extends Service {
             else stopSelf(startId);  // a control of a notification that has gone since
             return START_NOT_STICKY;
         }
-        running = this;
         show();  // a foreground start must reach startForeground, even one that ends at once
+        running = this;  // not before: Android ends the app if stop() comes ahead of startForeground
         if (!wanted) stopSelf();
         // Not restarted by the system: a new process has no system running until a boot.
         return START_NOT_STICKY;
@@ -252,12 +284,11 @@ public class BackgroundService extends Service {
         if (rootIntent == null || !new android.content.ComponentName(this, MainActivity.class)
                 .equals(rootIntent.getComponent()) || Device.current(this) != Device.PHONE
                 || !getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
-        int removed = Kernel.generation();
+        int opening = swiped = openings;  // not the boot's number: that moves on while iOS starts or restarts
         Context app = getApplicationContext();
         new Thread(() -> {
             synchronized (Kernel.class) {
-                if (running != this || Kernel.generation() != removed
-                        || Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
+                if (Device.current(app) != Device.PHONE || DownloadService.running() || Installer.busy()
                         || !app.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STOP_ON_REMOVE, false)) return;
                 // The callback can arrive after the user already reopened the panel.
                 try {
@@ -269,9 +300,11 @@ public class BackgroundService extends Service {
                 } catch (RuntimeException e) {
                     return;  // Cannot verify that the panel is gone.
                 }
+                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
+                ended = Math.max(ended, opening);  // also for a safe mode that still waits for this lock
+                if (!wanted || current.get() > opening) return;
                 // A reattached guest has no BootStats. Verify its live panel under the boot lock.
                 if (Kernel.stats == null && !Kernel.panelAnswers(app)) return;
-                if (new InstallJobs(Device.PHONE.home(app)).guestBusy()) return;
                 Kernel.restart(app);  // stops and waits for disconnect, the next launch boots
             }
         }, "removed-panel").start();

@@ -193,7 +193,10 @@ final class Kernel {
 
         // iOS asked for it, in the file or in launchd's status.
         run(marker, "exit 72", nothing, "shutdown, the companion too", "off");
+        check(!BackgroundService.running, "the service outlived a shut down");
+        // In the background Android would refuse the restarted system a new service.
         run(marker, "exit 82", nothing, "shutdown, the companion too", "await", "restarted");
+        check(BackgroundService.running, "a restart gave up the service");
         run(marker, "exit 1", () -> mark(marker, "halt\n"), "shutdown, the companion too", "off");
         check(!marker.exists(), "the marker was left to the next boot");
 
@@ -209,6 +212,7 @@ final class Kernel {
         run(marker, "exit 5", nothing, "kill true false");
         check(!BackgroundService.running, "the service outlived iOS in the background");
         run(marker, "exit 82", nothing, "shutdown, the companion too", "await", "boot");
+        check(BackgroundService.running, "a restart with no activity gave up the service");
         onEnd = activity;
 
         // A system an earlier app process booted has no handle, and had come up.

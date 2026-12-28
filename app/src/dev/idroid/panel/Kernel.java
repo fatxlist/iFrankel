@@ -71,7 +71,7 @@ final class Kernel {
     private static Reattached reattached;  // guarded by Kernel.class; of the past where its boot is not `generation`
     private static volatile int shownBoot = -1;  // the generation whose iOS the panel showed with no BootStats
 
-    enum State { NO_FIRMWARE, RUNNING, FAILED }
+    enum State { NO_FIRMWARE, RUNNING, FAILED, SWIPED_AWAY }
 
     /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
@@ -95,6 +95,26 @@ final class Kernel {
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (shuttingDown) return State.FAILED;
+        return keptRunning(c, () -> startOrReconnect(c));
+    }
+
+    /**
+     * A boot, with the service that keeps iOS running in the background asked for before it: its
+     * preparation can take long, and Android refuses the service to an app that has left the
+     * screen meanwhile. A boot that fails ends the service.
+     */
+    private static State keptRunning(Context c, java.util.function.Supplier<State> boot) {
+        State state = State.FAILED;
+        BackgroundService.start(c);
+        try {
+            state = boot.get();
+        } finally {
+            if (state != State.RUNNING) BackgroundService.stop();
+        }
+        return state;
+    }
+
+    private static State startOrReconnect(Context c) {
         if (WatchActivity.companion) {
             return WatchActivity.locked(c, () -> {
                 if (!WatchActivity.available(c) || !panelAnswers(new File(c.getFilesDir(), "panel.sock")))
@@ -120,8 +140,10 @@ final class Kernel {
         return true;
     }
 
-    static synchronized State safeBoot(Context c) throws IOException {
+    /** `asked`: BackgroundService.ask() as the user asked for it, before the wait for a boot and the GPU's probe. */
+    static synchronized State safeBoot(Context c, int asked) throws IOException {
         if (shuttingDown) return State.FAILED;
+        if (BackgroundService.swipedAway(asked)) return State.SWIPED_AWAY;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
@@ -136,8 +158,9 @@ final class Kernel {
                 throw new IOException(c.getString(!Gpu.supportsHost() ? R.string.gpu_required_android
                         : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
         }
+        BackgroundService.opened(asked);
         offline(c);
-        return boot(c, true);
+        return keptRunning(c, () -> boot(c, true));
     }
 
     private static State boot(Context c, boolean safe) {
@@ -974,8 +997,10 @@ final class Kernel {
         }
         boolean restart = end == End.RESTART;
         Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
-        shutdown(app);
-        if (restart) awaitPanelGone(app);  // both boots below look for a running system first
+        if (restart) {
+            powerOff(app, true);  // the service stays: in the background Android would refuse the next one
+            awaitPanelGone(app);  // both boots below look for a running system first
+        } else shutdown(app);
         EndListener listener = onEnd;
         if (listener != null) listener.onEnd(restart);
         else if (restart) boot(app);

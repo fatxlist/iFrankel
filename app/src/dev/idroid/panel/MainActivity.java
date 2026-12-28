@@ -1553,6 +1553,7 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        BackgroundService.opened(BackgroundService.ask());
         startGeneration++;
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
@@ -1591,8 +1592,8 @@ public class MainActivity extends Activity {
             if (Kernel.ended()) Kernel.awaitPhantomKill(Kernel.generation(), 1500);
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            // The service follows the guest, not the Activity connection. Keep the
-            // decision with boot so an old failure cannot stop a newer guest.
+            // The background service follows the guest, not the Activity connection:
+            // Kernel.boot starts it, and stops it if the boot fails.
             synchronized (Kernel.class) {
                 if (bootAbandoned()) return;
                 if (Kernel.needsSetup(app)) {
@@ -1601,13 +1602,11 @@ public class MainActivity extends Activity {
                 }
                 Kernel.State state = Kernel.boot(app);
                 if (state != Kernel.State.RUNNING) {
-                    BackgroundService.stop();
                     boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
                     runOnUiThread(() -> showBootFailure(startLink, generation, state, gpu));
                     return;
                 }
                 if (bootAbandoned()) return;  // its stop is waiting for this lock
-                BackgroundService.start(app);
                 // Under the lock, as Kernel reports a failure: one of this boot's, however
                 // early, comes after this and stays.
                 panel.clearFailure(first || Kernel.started());
