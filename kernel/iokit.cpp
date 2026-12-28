@@ -2919,6 +2919,7 @@ struct Swap {
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
+  uint64_t seq = 0;        // order number for hidden-display SwapEnd pacing
   bool blank = false;        // no swap: the panel is turned off, and shows no surface
   bool held = false;         // extra queue reference if no layer holds the eventless swap's surface
   bool presentable = false;  // valid_picture_layout() held when enqueued
@@ -2973,7 +2974,8 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
 bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
-             uint64_t not_before_ns = 0) {
+             uint64_t not_before_ns = 0, bool* hidden = nullptr, bool pace_hidden = false) {
+  if (hidden) *hidden = false;
   using Result = gpulink::SwapResult;
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
@@ -2984,7 +2986,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
     result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
-                               swap_id, not_before_ns);
+                               swap_id, not_before_ns, hidden);
     if (result == Result::Unconfirmed) {
       // The source may be writable again, even if it has the same id as the
       // previous front. Retire both holds without publishing or scanning it.
@@ -3038,7 +3040,8 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns, hidden,
+                                   pace_hidden);
   // A picture the panel link carries (one the CPU made, or one the host refused: it holds no
   // texture of it) is shown only where the host's layer, with the GPU picture before, is hidden.
   g_front_on_host.store(on_host);
@@ -3176,6 +3179,18 @@ std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
+std::atomic<bool> g_display_hidden{false};  // host reported kPresentHidden on latest swap
+uint64_t g_swap_enqueued = 0;               // guarded by g_swaps_lock
+uint64_t g_swap_done = 0;                   // guarded by g_swaps_lock
+
+void mark_swap_done(uint64_t seq) {
+  if (!seq) return;
+  {
+    std::lock_guard<std::mutex> hold(g_swaps_lock);
+    if (seq > g_swap_done) g_swap_done = seq;
+  }
+  g_swaps_changed.notify_all();
+}
 
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
@@ -3261,9 +3276,11 @@ void* show_swaps(void*) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
       // and any pending release signals from the previous swap can fire immediately.
       last_present_ms = 0;
+      g_display_hidden.store(false, std::memory_order_release);
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
+      mark_swap_done(swap.seq);
       continue;
     }
     if (superseded_evented) {
@@ -3281,13 +3298,16 @@ void* show_swaps(void*) {
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
       for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
       if (swap.held) iosurface::unhold(swap.surface);
+      swap.layers.clear();
       frame_info_tell(swap.id, 0, 0);
+      mark_swap_done(swap.seq);
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
     bool copied = false;
+    bool hidden = false;
     // The refresh the swap asks for, and the time its picture is not to be shown before
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
     const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
@@ -3316,9 +3336,12 @@ void* show_swaps(void*) {
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
+      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns, &hidden,
+                       g_display_hidden.load(std::memory_order_acquire));
     }
     last_present_ms = frames_now_ms();
+    const bool display_hidden = hidden && !g_front_on_host.load();
+    g_display_hidden.store(display_hidden, std::memory_order_release);
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
       uint64_t budget_ns;
@@ -3334,6 +3357,7 @@ void* show_swaps(void*) {
              (unsigned long long)budget_ns / 1000);
     }
     if (swap.held) iosurface::unhold(swap.surface);
+    swap.layers.clear();
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -3348,6 +3372,7 @@ void* show_swaps(void*) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
     }
+    mark_swap_done(swap.seq);
     settle = true;
   }
   return nullptr;
@@ -3365,7 +3390,6 @@ void release_swaps(std::vector<Swap>& swaps) {
 // evented ones still run, then it shows no surface.
 void swaps_blank() {
   std::vector<Swap> dropped;
-  bool pushed = false;
   {
     std::lock_guard<std::mutex> hold(g_swaps_lock);
     if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
@@ -3373,14 +3397,14 @@ void swaps_blank() {
       dropped.push_back(std::move(g_swaps.back()));
       g_swaps.pop_back();
     }
+    g_display_hidden.store(false, std::memory_order_release);
     if (g_swaps.empty() || !g_swaps.back().blank) {
       Swap blank;
       blank.blank = true;
       g_swaps.push_back(std::move(blank));
-      pushed = true;
     }
   }
-  if (pushed) g_swaps_changed.notify_one();
+  g_swaps_changed.notify_all();
   release_swaps(dropped);
 }
 
@@ -3406,6 +3430,9 @@ void swap_end(Swap swap) {
       return;
     }
     g_swaps.clear();
+    g_display_hidden.store(false, std::memory_order_relaxed);
+    g_swap_enqueued = 0;
+    g_swap_done = 0;
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
@@ -3454,10 +3481,23 @@ void swap_end(Swap swap) {
       g_swaps.pop_back();
     }
   }
+  const uint64_t seq = ++g_swap_enqueued;
+  swap.seq = seq;
+  const bool wait_hidden = !swap.blank && g_display_hidden.load(std::memory_order_acquire);
   g_swaps.push_back(std::move(swap));
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
+  if (wait_hidden) {
+    // While the Android app explicitly has no visible surface, pace SwapEnd to
+    // show_swaps's hidden cadence so an active animation does not keep rendering
+    // at 30-120 FPS into a hidden display. Wakes immediately when the surface
+    // returns (DisplayGate::wait_until_showing) or the panel blanks.
+    hold.lock();
+    g_swaps_changed.wait_for(hold, std::chrono::seconds(2), [&] {
+      return g_swap_done >= seq || !g_display_hidden.load(std::memory_order_acquire);
+    });
+  }
 }
 
 extern std::mutex g_hid_lock;  // (input, below)

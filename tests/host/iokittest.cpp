@@ -156,6 +156,8 @@ static bool g_swap_blocked = false;
 static bool g_swap_release = false;
 static bool (*g_swap_wait_hook)(uint64_t name, uint64_t value, uint32_t timeout_ms) = nullptr;
 static bool (*g_present_surface_hook)(uint32_t surface, bool* copied) = nullptr;
+static bool (*g_present_hidden_hook)(uint32_t surface, bool* copied, bool* hidden, bool pace_hidden) = nullptr;
+static gpulink::SwapResult (*g_swap_surface_hook)(uint32_t surface, bool* hidden) = nullptr;
 
 namespace gpu {
 bool available = false, excluded = false, hosted = false;
@@ -211,11 +213,16 @@ void event_signal(uint64_t name, uint64_t value) {
   }
   g_swap_test_cv.notify_all();
 }
-gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
-                                 uint32_t, uint64_t) {
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t,
+                                 uint64_t, uint32_t, uint64_t, bool* hidden) {
+  if (hidden) *hidden = false;
+  if (g_swap_surface_hook) return g_swap_surface_hook(surface, hidden);
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t, bool* hidden,
+                     bool pace_hidden) {
+  if (hidden) *hidden = false;
+  if (g_present_hidden_hook) return g_present_hidden_hook(surface, copied, hidden, pace_hidden);
   if (g_present_surface_hook) return g_present_surface_hook(surface, copied);
   return false;
 }
@@ -4032,6 +4039,141 @@ int main() {
         }
         g_swap_wait_hook = nullptr;
         g_present_surface_hook = nullptr;
+      }
+
+      // L & M: Explicit hidden display (via kPresent or combined kSwap) paces SwapEnd,
+      // keeps the latest declined frame in g_front for reconnecting/panel viewers while
+      // releasing replaced holds, opts into steady pacing on subsequent hidden presents,
+      // returns to async SwapEnd on resume, and wakes paced SwapEnd early on swaps_blank().
+      {
+        auto wait_unheld = [&](uint32_t surf_id) {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          return g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] { return holds_of(surf_id) == 0; });
+        };
+        auto wait_sig = [&](uint64_t val) {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          return g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+            for (const auto& s : g_swap_signaled)
+              if (s.first == 8 && s.second == val) return true;
+            return false;
+          });
+        };
+        auto has_front_picture = [&]() -> bool {
+          if (!hostlink::g_front_lock || !hostlink::g_front_unlock) return false;
+          hostlink::Picture pic{};
+          if (!hostlink::g_front_lock(&pic)) return false;
+          const bool ok = pic.pixels != nullptr && pic.width > 0 && pic.height > 0;
+          hostlink::g_front_unlock();
+          return ok;
+        };
+        auto send_ms = [&](uint32_t surf, uint64_t sig, int64_t* elapsed_ms) {
+          const auto t0 = std::chrono::steady_clock::now();
+          const int rc = sendFrame(surf, surf, 0x3008, sig);
+          *elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+          return rc;
+        };
+
+        // L: Hidden kPresent pacing, front-picture retention, steady opt-in, and resume.
+        static std::atomic<bool> g_case_l_hidden{true};
+        static std::atomic<int> g_case_l_last_pace{-1};
+        g_case_l_hidden.store(true);
+        g_case_l_last_pace.store(-1);
+        g_present_hidden_hook = [](uint32_t surface, bool* copied, bool* hidden, bool pace_hidden) -> bool {
+          if (surface == 0) return false;
+          g_case_l_last_pace.store(pace_hidden ? 1 : 0);
+          std::this_thread::sleep_for(std::chrono::milliseconds(80));
+          const bool is_hidden = g_case_l_hidden.load();
+          if (copied) *copied = !is_hidden;
+          if (hidden) *hidden = is_hidden;
+          return !is_hidden;
+        };
+        const int changed_before_l = g_changed_calls;
+        check_child("enqueue first hidden swap 173", sendFrame(173, 173, 0x3008, 600) == 0);
+        check_child("first hidden swap 173 kept as panel front", wait_front(173));
+        check_child("first hidden swap 173 sent pace_hidden=false", g_case_l_last_pace.load() == 0);
+        check_child("first hidden swap 173 notified panel link and stays readable",
+                    g_changed_calls > changed_before_l && has_front_picture());
+
+        const int changed_before_174 = g_changed_calls;
+        int64_t hidden_ms = 0;
+        check_child("enqueue paced hidden swap 174", send_ms(174, 601, &hidden_ms) == 0);
+        check_child("hidden SwapEnd paced caller to show_swaps wait (>= 60 ms)", hidden_ms >= 60);
+        check_child("steady hidden swap 174 sent pace_hidden=true", g_case_l_last_pace.load() == 1);
+        check_child("previous hidden swap 173 unheld and signaled when replaced",
+                    wait_unheld(173) && wait_sig(600));
+        check_child("paced hidden swap 174 notified viewer and remains readable on idle",
+                    g_changed_calls > changed_before_174 && holds_of(174) == 1 && has_front_picture());
+
+        // Resume: swap 175 clears hidden pacing; swap 176 returns to async SwapEnd.
+        g_case_l_hidden.store(false);
+        check_child("enqueue resuming swap 175", sendFrame(175, 175, 0x3008, 602) == 0);
+        g_case_l_last_pace.store(-1);
+        int64_t resume_ms = 0;
+        check_child("enqueue foreground swap 176 after resume", send_ms(176, 603, &resume_ms) == 0);
+        check_child("SwapEnd returned to async immediately after resume (< 60 ms)", resume_ms < 60);
+        check_child("resumed swap 176 completed on host with pace_hidden=false",
+                    wait_sig(603) && g_case_l_last_pace.load() == 0);
+
+        // M: Combined kSwap hide transition and swaps_blank() early wakeup.
+        static std::atomic<int> g_case_m_swaps{0};
+        static std::atomic<bool> g_case_m_entered_sleep{false};
+        static std::atomic<bool> g_case_m_release_sleep{false};
+        static std::atomic<bool> g_case_m_exited_sleep{false};
+        g_case_m_swaps.store(0);
+        g_case_l_hidden.store(true);
+        g_case_l_last_pace.store(-1);
+        const int changed_before_m = g_changed_calls;
+        g_swap_surface_hook = [](uint32_t, bool* hidden) -> gpulink::SwapResult {
+          g_case_m_swaps.fetch_add(1);
+          if (hidden) *hidden = true;
+          return gpulink::SwapResult::Panel;
+        };
+        // After Case L's copied swap 176, g_front_on_host is true and shown is empty,
+        // so 1 wait + 1 signal takes the combined kSwap path.
+        check_child("enqueue first hidden swap 177 via combined kSwap",
+                    sendFrame(177, 177, 0x3008, 604, 0x3008, 604) == 0);
+        check_child("combined kSwap hidden frame 177 kept as panel front", wait_front(177));
+        check_child("combined kSwap hook ran, notified viewer, and stays readable",
+                    g_case_m_swaps.load() == 1 && g_changed_calls > changed_before_m &&
+                        holds_of(177) == 1 && has_front_picture());
+
+        int64_t kswap_paced_ms = 0;
+        check_child("enqueue hidden swap 178 paced after kSwap transition",
+                    send_ms(178, 605, &kswap_paced_ms) == 0);
+        check_child("SwapEnd paced immediately after kSwap hide (>= 60 ms) with pace_hidden=true",
+                    kswap_paced_ms >= 60 && g_case_l_last_pace.load() == 1);
+        check_child("combined kSwap hidden frame 177 unheld when replaced by 178", wait_unheld(177));
+
+        // swaps_blank() wakes a paced hidden SwapEnd without waiting out a long hidden sleep.
+        g_case_m_entered_sleep.store(false);
+        g_case_m_release_sleep.store(false);
+        g_case_m_exited_sleep.store(false);
+        g_present_hidden_hook = [](uint32_t surface, bool* copied, bool* hidden, bool) -> bool {
+          if (surface == 0) return false;
+          if (copied) *copied = false;
+          if (hidden) *hidden = true;
+          g_case_m_entered_sleep.store(true);
+          for (int i = 0; i < 120 && !g_case_m_release_sleep.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          g_case_m_exited_sleep.store(true);
+          return false;
+        };
+        std::thread blanker([&] {
+          for (int i = 0; i < 100 && !g_case_m_entered_sleep.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          sendPower(0);
+        });
+        int64_t blank_ms = 0;
+        check_child("enqueue hidden swap 179 interrupted by swaps_blank", send_ms(179, 606, &blank_ms) == 0);
+        g_case_m_release_sleep.store(true);
+        blanker.join();
+        for (int i = 0; i < 100 && !g_case_m_exited_sleep.load(); ++i)
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check_child("swaps_blank woke paced SwapEnd early (< 350 ms)", blank_ms < 350);
+        g_swap_surface_hook = nullptr;
+        g_present_hidden_hook = nullptr;
       }
       sendPower(1);  // restore shared g_panel_on state
       _exit(child_fail ? 1 : 0);
