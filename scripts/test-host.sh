@@ -111,6 +111,7 @@ HOST_TESTS="
   scalertest
   signtest
   sigpendingtest
+  personatest
   semtest
   mutexslottest
   sysvsemtest
@@ -329,6 +330,7 @@ if [ -x "$CXX" ]; then
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
   link_test sigpendingtest tests/host/sigpendingtest.cpp
+  link_test personatest    tests/host/personatest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test knownfiletest tests/host/knownfiletest.cpp
   link_test sigwaittest    tests/host/sigwaittest.cpp
@@ -554,6 +556,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sigpendingtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sigpendingtest.cpp -o build/host/sigpendingtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/personatest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/personatest.cpp -o build/host/personatest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/codesigntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
