@@ -60,6 +60,7 @@ final class BootStats {
         return "--no-qos-nice".equals(arg) || "--packages".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
                 || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
+                || "--no-adaptive-phase".equals(arg)
                 || "--no-frame-pace".equals(arg) ? 1 : 2;
     }
 

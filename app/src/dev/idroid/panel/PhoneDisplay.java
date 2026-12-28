@@ -72,6 +72,30 @@ final class PhoneDisplay {
     /** How an Auto width choice relates to the host panel's physical dimensions. */
     enum AutoFit { NATIVE, FITS, MIN_WIDTH, FALLBACK }
 
+    /** Preset combinations of backing scale and SpringBoard backdrop scale. */
+    enum PerfProfile {
+        QUALITY(3, "off"),
+        BALANCED(3, "scale=0.25"),
+        PERFORMANCE(2, "scale=0.25"),
+        CUSTOM(0, null);
+
+        final int scale;
+        final String sbPerf;
+
+        PerfProfile(int scale, String sbPerf) {
+            this.scale = scale;
+            this.sbPerf = sbPerf;
+        }
+
+        static PerfProfile match(int quality, String sbPerf) {
+            String norm = (sbPerf == null || sbPerf.isEmpty()) ? "off" : sbPerf;
+            for (PerfProfile p : values()) {
+                if (p != CUSTOM && p.scale == quality && p.sbPerf.equals(norm)) return p;
+            }
+            return CUSTOM;
+        }
+    }
+
     /**
      * Picks the largest stock-or-smaller width (<= 390 pt) whose rendered pixels fit within the
      * host panel's short side so iOS does not supersample above the physical screen (e.g. 360 pt

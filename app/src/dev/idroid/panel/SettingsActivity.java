@@ -1104,6 +1104,20 @@ public final class SettingsActivity extends Activity {
                     "lock screen cover sheet passcode wake sleep side button return entry "
                             + "锁屏 锁定 密码 唤醒 返回 进入 鎖定畫面 密碼",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.phone_perf_profile,
+                    "profile quality balanced performance native fast 120 fps gpu memory scale backdrop "
+                            + searchTranslations(R.string.phone_perf_profile_quality,
+                                    R.string.phone_perf_profile_balanced,
+                                    R.string.phone_perf_profile_performance),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            String profileTitle = getString(R.string.phone_perf_profile);
+            for (int profRes : new int[] {R.string.phone_perf_profile_quality,
+                    R.string.phone_perf_profile_balanced,
+                    R.string.phone_perf_profile_performance}) {
+                indexOption(getString(profRes), Page.DISPLAY, profileTitle,
+                        "profile quality balanced performance native " + searchTranslations(profRes),
+                        R.drawable.ic_ui_home_display, indigo);
+            }
             indexSetting(R.string.settings_springboard_perf,
                     "backdrop blur glass liquid glass clock second hand scale fps gpu cpu springboard "
                             + searchTranslations(R.string.settings_springboard_perf_off,
@@ -1640,10 +1654,35 @@ public final class SettingsActivity extends Activity {
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
+            android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            int savedQuality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            String savedSbPerf = panelPrefs.getString(Kernel.SPRINGBOARD_PERF, "off");
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+                    savedQuality);
             phoneDisplay = display;
             LinearLayout screen = group(getString(R.string.phone_display));
+            PhoneDisplay.PerfProfile[] presets = {
+                    PhoneDisplay.PerfProfile.QUALITY,
+                    PhoneDisplay.PerfProfile.BALANCED,
+                    PhoneDisplay.PerfProfile.PERFORMANCE};
+            String[] presetLabels = {
+                    getString(R.string.phone_perf_profile_quality),
+                    getString(R.string.phone_perf_profile_balanced),
+                    getString(R.string.phone_perf_profile_performance)};
+            PhoneDisplay.PerfProfile currentProfile = PhoneDisplay.PerfProfile.match(savedQuality, savedSbPerf);
+            String currentProfileLabel = currentProfile == PhoneDisplay.PerfProfile.CUSTOM
+                    ? getString(R.string.phone_perf_profile_custom)
+                    : presetLabels[currentProfile.ordinal()];
+            int presetIndex = currentProfile == PhoneDisplay.PerfProfile.CUSTOM ? -1 : currentProfile.ordinal();
+            String profileLabel = getString(R.string.phone_perf_profile);
+            row(screen, profileLabel, currentProfileLabel, v -> ui.choose(profileLabel, presetLabels, presetIndex, which -> {
+                PhoneDisplay.PerfProfile chosen = presets[which];
+                if (chosen == currentProfile) return;
+                prefs.edit().putInt(PhoneDisplay.SCALE, chosen.scale).apply();
+                panelPrefs.edit().putString(Kernel.SPRINGBOARD_PERF, chosen.sbPerf).apply();
+                hint = getString(R.string.phone_next_boot);
+                render();
+            }));
             phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
@@ -1662,7 +1701,6 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.phone_pixel_perfect_detail),
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
-            android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
             String islandLabel = getString(R.string.settings_dynamic_island);
             String[] islands = {getString(R.string.settings_dynamic_island_off),
                     getString(R.string.settings_dynamic_island_activities),

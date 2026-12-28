@@ -5,6 +5,7 @@ public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
         cameraHole();
         navigationBar();
+        perfProfiles();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
         float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);
@@ -253,6 +254,18 @@ public final class PhoneDisplayTest {
             throw new AssertionError("immersive ceiling without a bar");
         if (!new PhoneDisplay(390, 3, false, 1080, 2800, 200).standard())
             throw new AssertionError("nav ignored above 21:9 without Immersive");
+    }
+
+    private static void perfProfiles() {
+        if (PhoneDisplay.PerfProfile.match(3, "off") != PhoneDisplay.PerfProfile.QUALITY
+                || PhoneDisplay.PerfProfile.match(3, null) != PhoneDisplay.PerfProfile.QUALITY
+                || PhoneDisplay.PerfProfile.match(3, "") != PhoneDisplay.PerfProfile.QUALITY
+                || PhoneDisplay.PerfProfile.match(3, "scale=0.25") != PhoneDisplay.PerfProfile.BALANCED
+                || PhoneDisplay.PerfProfile.match(2, "scale=0.25") != PhoneDisplay.PerfProfile.PERFORMANCE
+                || PhoneDisplay.PerfProfile.match(2, "off") != PhoneDisplay.PerfProfile.CUSTOM
+                || PhoneDisplay.PerfProfile.match(PhoneDisplay.AUTO, "scale=0.25") != PhoneDisplay.PerfProfile.CUSTOM
+                || PhoneDisplay.PerfProfile.match(3, "scale=0.25,blur=12,glass=light,clock=freeze") != PhoneDisplay.PerfProfile.CUSTOM)
+            throw new AssertionError("PerfProfile.match");
     }
 
     private static void cameraHole() {

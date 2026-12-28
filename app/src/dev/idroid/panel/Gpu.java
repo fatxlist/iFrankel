@@ -857,6 +857,7 @@ final class Gpu {
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         if (WatchActivity.companion) b.environment().put("IDROID_COMPANION_DISPLAY", "1");
+        b.environment().put("IDROID_DISPLAY_DIRECT", "1");
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
@@ -963,6 +964,7 @@ final class Gpu {
         int limit = RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        if (android.os.Build.VERSION.SDK_INT >= 33) o.add("--adaptive-phase");
         return o;
     }
 
