@@ -356,7 +356,7 @@ struct Queue {
   uint64_t completed = 0;      // every command buffer up to this one is complete
   std::set<uint64_t> ahead;    // those past it that finished alone: a failure can come ahead of
                                // earlier buffers that still run, and says nothing of them
-  uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
+  uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look
 };
 
 // A surface's block in place: the region block that names its pages, and who holds it.
@@ -3496,7 +3496,7 @@ class Host {
     volatile uint8_t* ring = region_ + q.create.submit_offset;
     const uint64_t data = q.create.submit_data_size;
     const uint64_t producer = load64(ring + kProducer);
-    if (!data || !q.posted_seen || producer - q.posted_seen > data) {  // (the first look, or an overrun)
+    if (!data || producer - q.posted_seen > data) {  // an overrun
       q.posted_seen = producer;
       return;
     }
@@ -3721,8 +3721,13 @@ class Host {
           end_pass();
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
-          std::lock_guard<std::mutex> tracing(trace_lock_);
-          posted_text_[{q.create.obj_id, seqno}] = text + tail;
+          const std::string posted = text + tail;
+          {
+            std::lock_guard<std::mutex> tracing(trace_lock_);
+            posted_text_[{q.create.obj_id, seqno}] = posted;
+          }
+          if (trace_draws)
+            say("cb %s: seq %llu posted:%s", c.name.c_str(), (unsigned long long)seqno, posted.c_str());
         }
       }
       at += words[1];
