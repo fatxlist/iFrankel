@@ -5,7 +5,7 @@
 # ///
 """Generate assets/idroid-boot.svg from the timing in BootAnimation.java.
 
-The launcher and README share artwork in app/res.
+The launcher and README use separate static artwork.
 """
 import math
 import os

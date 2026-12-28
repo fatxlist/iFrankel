@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="app/res/drawable-nodpi/ifrankel.png" width="128" height="128" alt="iFrankel">
+  <img src="assets/ifrankel.png" width="128" height="128" alt="iFrankel">
 </p>
 
 <h1 align="center">iFrankel</h1>
