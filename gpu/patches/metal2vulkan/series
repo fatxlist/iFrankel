@@ -125,3 +125,5 @@ Runtime-revert-E3-tail-unobserved-guard-Laid-DmaBuf-.patch
 Runtime-exclude-bufferless-TextureBlock-allocations-.patch
 Runtime-raise-MappedOvers-total-cap-to-64-MiB-and-ra.patch
 Runtime-guard-writes_ordered-on-MidRenderPassBarrier.patch
+Runtime-raise-Private-pool-unit-to-64-MiB-keep-2-res.patch
+Runtime-persist-hot-render-record-manifest-and-prelo.patch

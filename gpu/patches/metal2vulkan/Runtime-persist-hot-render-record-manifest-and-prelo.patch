@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 04:26:57 +0400
+Subject: [PATCH] Runtime: persist hot render-record manifest and preload
+ decoded entries on reaper
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs  | 309 +++++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/reaper.rs |   7 +
+ 2 files changed, 315 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 9a1f43d99ba7675c8480c2348b992149d8505cf7..e1917bb4c614ce1803d1dc451a3386bf65be3486 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -186,7 +186,7 @@ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+ use metal2vulkan::error::PartialThreadgroupsCause;
+-use metal2vulkan::library::CompiledFunction;
++use metal2vulkan::library::{CompiledFunction, FunctionCompileKey};
+ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+ use std::hash::Hash;
+ use std::fs::{self, File};
+@@ -703,6 +703,17 @@ impl Store {
+         None
+     }
+ 
++    /// Reads `file` from the young generation alone without counting a foreground lookup or
++    /// touching old-generation promotion state; used for background cache preloading.
++    fn read_young(&self, file: &str) -> Option<Vec<u8>> {
++        let young = self.young()?;
++        if self.lacks(young, file) {
++            return None;
++        }
++        let path = self.generation(young).join(file);
++        read_fitting(&path, |_| true).ok().flatten()
++    }
++
+     /// Leaves `file`, of generation `number`, to the reaper ([`Store::tidy`]).
+     fn leave(&self, file: &str, number: u64, what: Left) {
+         if !self.writable {
+@@ -1410,6 +1421,72 @@ pub(crate) fn read_topologies(bytes: &[u8], digest: &Hash256) -> Option<u8> {
+ /// `Lowerings` records on `Caches` (only active when an on-disk store is configured).
+ const COMPILED_CACHE_CAP: usize = 512;
+ const HOT_RECORDS_CAP: usize = 1024;
++const HOT_MANIFEST_FILE: &str = "hot-renders-v1";
++const HOT_MANIFEST_MAGIC: &[u8; 8] = b"m2vhot1\0";
++const HOT_MANIFEST_CAP: usize = 512;
++const HOT_MANIFEST_ENTRY_LEN: usize = 33;
++
++#[derive(Default)]
++struct HotManifest {
++    seen: Vec<(Hash256, bool)>,
++    seen_set: HashSet<(Hash256, bool)>,
++    flushed: usize,
++}
++
++#[derive(Default)]
++struct Preload {
++    records: VecDeque<(Hash256, bool)>,
++    translations: VecDeque<Hash256>,
++    queued_translations: HashSet<Hash256>,
++}
++
++fn encode_hot_manifest(entries: &[(Hash256, bool)]) -> Vec<u8> {
++    let count = entries.len().min(HOT_MANIFEST_CAP);
++    let mut bytes = Vec::with_capacity(20 + count * HOT_MANIFEST_ENTRY_LEN + 8);
++    bytes.extend_from_slice(HOT_MANIFEST_MAGIC);
++    bytes.extend_from_slice(&SEMANTICS_VERSION.to_le_bytes());
++    bytes.extend_from_slice(&ARTIFACT_FORMAT_VERSION.to_le_bytes());
++    bytes.extend_from_slice(&(count as u32).to_le_bytes());
++    for &(content, extended) in &entries[..count] {
++        bytes.extend_from_slice(&content);
++        bytes.push(u8::from(extended));
++    }
++    let sum = checksum(&bytes);
++    bytes.extend_from_slice(&sum.to_le_bytes());
++    bytes
++}
++
++fn decode_hot_manifest(bytes: &[u8]) -> Option<Vec<(Hash256, bool)>> {
++    let (body, sum) = bytes.split_last_chunk::<8>()?;
++    if u64::from_le_bytes(*sum) != checksum(body) {
++        return None;
++    }
++    let (magic, rest) = body.split_first_chunk::<8>()?;
++    let (semantics, rest) = rest.split_first_chunk::<4>()?;
++    let (artifact, rest) = rest.split_first_chunk::<4>()?;
++    let (count, mut rest) = rest.split_first_chunk::<4>()?;
++    if magic != HOT_MANIFEST_MAGIC
++        || u32::from_le_bytes(*semantics) != SEMANTICS_VERSION
++        || u32::from_le_bytes(*artifact) != ARTIFACT_FORMAT_VERSION
++    {
++        return None;
++    }
++    let count = u32::from_le_bytes(*count) as usize;
++    if count > HOT_MANIFEST_CAP || rest.len() != count * HOT_MANIFEST_ENTRY_LEN {
++        return None;
++    }
++    let mut out = Vec::with_capacity(count);
++    for _ in 0..count {
++        let (content, tail) = rest.split_first_chunk::<32>()?;
++        let (&extended, tail) = tail.split_first()?;
++        if extended > 1 {
++            return None;
++        }
++        out.push((*content, extended != 0));
++        rest = tail;
++    }
++    Some(out)
++}
+ 
+ struct LruCache<K, V> {
+     cap: usize,
+@@ -1461,6 +1538,16 @@ impl<K: Eq + Hash + Copy, V: Clone> LruCache<K, V> {
+         self.entries.insert(key, (tick, value));
+     }
+ 
++    fn peek(&self, key: &K) -> Option<V> {
++        self.entries.get(key).map(|(_, v)| v.clone())
++    }
++
++    fn insert_if_absent(&mut self, key: K, value: V) {
++        if !self.entries.contains_key(&key) {
++            self.insert(key, value);
++        }
++    }
++
+     fn remove(&mut self, key: &K) {
+         self.entries.remove(key);
+     }
+@@ -1474,6 +1561,12 @@ pub(crate) struct Caches {
+     compiled: Mutex<LruCache<Hash256, CompiledFunction>>,
+     /// In-memory LRU of render content `Lowerings` records keyed by `(content, extended)`.
+     hot_records: Mutex<LruCache<(Hash256, bool), Lowerings>>,
++    /// First-access order of render records seen in this run, persisted for next-boot preloading.
++    hot_manifest: Mutex<HotManifest>,
++    /// Queue of hot render records and referenced translations to pre-decode on the reaper thread.
++    preload: Mutex<Preload>,
++    /// Fast check whether `preload` has remaining items (avoids locking in the reaper loop).
++    preload_pending: AtomicBool,
+     /// The cache directory, where there is one.
+     dir: Option<PathBuf>,
+     /// The device's blob in it, named once the reaper has read the device's header.
+@@ -1956,6 +2049,9 @@ impl Caches {
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
+             compiled: Mutex::new(LruCache::new(COMPILED_CACHE_CAP)),
+             hot_records: Mutex::new(LruCache::new(HOT_RECORDS_CAP)),
++            hot_manifest: Mutex::new(HotManifest::default()),
++            preload: Mutex::new(Preload::default()),
++            preload_pending: AtomicBool::new(false),
+             dir: dir.map(Path::to_owned),
+             blob: OnceLock::new(),
+             header: OnceLock::new(),
+@@ -2156,17 +2252,160 @@ impl Caches {
+         let store = self.store.as_ref()?;
+         let key = (*content, extended);
+         if let Some(hit) = lock(&self.hot_records).get(&key) {
++            self.note_hot_record(key);
+             return Some(hit);
+         }
+         let file = Caches::record_file(content, extended);
+         let found = store.get(&file, |bytes| read_record(bytes, content))?;
+         lock(&self.hot_records).insert(key, found);
++        self.note_hot_record(key);
+         Some(found)
+     }
+ 
+     pub(crate) fn remember_record(&self, key: (Hash256, bool), lowerings: Lowerings) {
+         if self.store.is_some() {
+             lock(&self.hot_records).insert(key, lowerings);
++            self.note_hot_record(key);
++        }
++    }
++
++    fn note_hot_record(&self, key: (Hash256, bool)) {
++        let mut manifest = lock(&self.hot_manifest);
++        if manifest.seen.len() < HOT_MANIFEST_CAP && manifest.seen_set.insert(key) {
++            manifest.seen.push(key);
++        }
++    }
++
++    /// Reads the previous run's hot render-record manifest into the background preload queue.
++    pub(crate) fn prepare_preload(&self) {
++        let (Some(dir), Some(store)) = (&self.dir, &self.store) else {
++            return;
++        };
++        let path = dir.join(HOT_MANIFEST_FILE);
++        let Some(bytes) = read_whole(&path, None).ok().flatten() else {
++            return;
++        };
++        let Some(entries) = decode_hot_manifest(&bytes) else {
++            if store.writable() {
++                let _ = fs::remove_file(&path);
++            }
++            return;
++        };
++        if entries.is_empty() {
++            return;
++        }
++        let mut preload = lock(&self.preload);
++        preload.records.extend(entries);
++        self.preload_pending.store(true, Relaxed);
++    }
++
++    /// Whether background preloading has remaining items.
++    pub(crate) fn has_preload(&self) -> bool {
++        self.preload_pending.load(Relaxed)
++    }
++
++    /// Pre-decodes at most one hot render record or referenced translation into the in-memory
++    /// caches on the reaper thread (off guest/compile threads).
++    pub(crate) fn preload_one(&self, translator: &metal2vulkan::device::Device) {
++        self.preload_one_with(|bytes, key| {
++            CompiledFunction::from_bytes_for_key(bytes, key, translator).ok()
++        });
++    }
++
++    fn preload_one_with(
++        &self,
++        decode_translation: impl FnOnce(&[u8], &FunctionCompileKey) -> Option<CompiledFunction>,
++    ) {
++        let Some(store) = &self.store else {
++            self.preload_pending.store(false, Relaxed);
++            return;
++        };
++        enum Work {
++            Record(Hash256, bool),
++            Translation(Hash256),
++            Done,
++        }
++        let work = {
++            let mut preload = lock(&self.preload);
++            if let Some((content, extended)) = preload.records.pop_front() {
++                Work::Record(content, extended)
++            } else if let Some(key) = preload.translations.pop_front() {
++                Work::Translation(key)
++            } else {
++                self.preload_pending.store(false, Relaxed);
++                Work::Done
++            }
++        };
++        match work {
++            Work::Done => {}
++            Work::Record(content, extended) => {
++                let cached = lock(&self.hot_records).peek(&(content, extended));
++                let lowerings = match cached {
++                    Some(hit) => Some(hit),
++                    None => {
++                        let file = Caches::record_file(&content, extended);
++                        let decoded = store
++                            .read_young(&file)
++                            .and_then(|bytes| read_record(&bytes, &content));
++                        if let Some(lowerings) = decoded {
++                            lock(&self.hot_records).insert_if_absent((content, extended), lowerings);
++                        }
++                        decoded
++                    }
++                };
++                if let Some(lowerings) = lowerings {
++                    let mut preload = lock(&self.preload);
++                    for key in [lowerings.vertex, lowerings.fragment, lowerings.bare]
++                        .into_iter()
++                        .flatten()
++                    {
++                        if preload.queued_translations.len() >= COMPILED_CACHE_CAP {
++                            break;
++                        }
++                        if preload.queued_translations.insert(key) {
++                            preload.translations.push_back(key);
++                        }
++                    }
++                }
++            }
++            Work::Translation(key) => {
++                if lock(&self.compiled).peek(&key).is_some() {
++                    return;
++                }
++                let file = Caches::translation_file(&key);
++                let Some(bytes) = store.read_young(&file) else {
++                    return;
++                };
++                if bytes == OBSERVES || REFUSALS.iter().any(|&(_, m)| m == bytes.as_slice()) {
++                    return;
++                }
++                let compile_key = FunctionCompileKey::new(key);
++                if let Some(compiled) = decode_translation(&bytes, &compile_key) {
++                    lock(&self.compiled).insert_if_absent(key, compiled);
++                }
++            }
++        }
++    }
++
++    /// Persists the hot render-record manifest if new records were observed since the last flush.
++    fn flush_hot_manifest(&self) {
++        let (Some(dir), Some(store)) = (&self.dir, &self.store) else {
++            return;
++        };
++        if !store.writable() {
++            return;
++        }
++        let snapshot = {
++            let manifest = lock(&self.hot_manifest);
++            if manifest.seen.len() <= manifest.flushed {
++                return;
++            }
++            manifest.seen.clone()
++        };
++        let bytes = encode_hot_manifest(&snapshot);
++        if write_whole(&dir.join(HOT_MANIFEST_FILE), &[&bytes]).is_ok() {
++            let mut manifest = lock(&self.hot_manifest);
++            manifest.flushed = manifest.flushed.max(snapshot.len());
+         }
+     }
+ 
+@@ -2463,6 +2702,7 @@ impl Caches {
+         }
+         // SAFETY: the caller's contract.
+         unsafe { self.reap(device) };
++        self.flush_hot_manifest();
+         // Counted once the look's effects are in place, so a test that waits for it sees them.
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.looks
+@@ -2619,6 +2859,9 @@ impl Caches {
+         counters: &Counters,
+         until: Option<Instant>,
+     ) {
++        if until.is_none_or(|until| Instant::now() < until) {
++            self.flush_hot_manifest();
++        }
+         let Some(path) = self.blob_to_write() else {
+             return;
+         };
+@@ -2952,3 +3195,67 @@ fn compiled_lru_promotes_hits_evicts_oldest_and_updates_in_place() {
+     assert_eq!(cache.get(&key(3)), None);
+     assert_eq!(cache.entries.len(), 1);
+ }
++
++#[test]
++fn hot_manifest_round_trips_and_rejects_corruption_and_version_mismatch() {
++    let entries = [([0x11u8; 32], false), ([0x22u8; 32], true)];
++    let encoded = encode_hot_manifest(&entries);
++    assert_eq!(decode_hot_manifest(&encoded), Some(entries.to_vec()));
++
++    let mut bad_crc = encoded.clone();
++    bad_crc[25] ^= 0xff;
++    assert_eq!(decode_hot_manifest(&bad_crc), None);
++
++    let mut bad_ver = encoded.clone();
++    let wrong = SEMANTICS_VERSION.wrapping_add(1).to_le_bytes();
++    bad_ver[8..12].copy_from_slice(&wrong);
++    let body_len = bad_ver.len() - 8;
++    let sum = checksum(&bad_ver[..body_len]).to_le_bytes();
++    bad_ver[body_len..].copy_from_slice(&sum);
++    assert_eq!(decode_hot_manifest(&bad_ver), None);
++}
++
++#[test]
++fn preload_populates_hot_record_and_queues_referenced_translations() {
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-preload-record-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let _ = fs::remove_dir_all(&dir);
++
++    let content = [0x42u8; 32];
++    let lowerings = Lowerings {
++        vertex: Some([0x11u8; 32]),
++        fragment: Some([0x22u8; 32]),
++        bare: None,
++    };
++
++    let counters1 = Counters::new();
++    let caches1 = Caches::new(Some(&dir), DEFAULT_CAP, &counters1);
++    assert!(caches1.store.as_ref().expect("store").put(
++        &Caches::record_file(&content, false),
++        &record_bytes(&content, &lowerings),
++    ));
++    assert_eq!(caches1.record(&content, false), Some(lowerings));
++    caches1.flush_hot_manifest();
++    caches1.join_removal();
++
++    let counters2 = Counters::new();
++    let caches2 = Caches::new(Some(&dir), DEFAULT_CAP, &counters2);
++    caches2.prepare_preload();
++    assert!(caches2.has_preload());
++    while caches2.has_preload() {
++        caches2.preload_one_with(|_, _| None);
++    }
++    assert_eq!(
++        lock(&caches2.hot_records).peek(&(content, false)),
++        Some(lowerings)
++    );
++    let queued = lock(&caches2.preload).queued_translations.clone();
++    assert!(queued.contains(&[0x11u8; 32]));
++    assert!(queued.contains(&[0x22u8; 32]));
++
++    caches2.join_removal();
++    let _ = fs::remove_dir_all(&dir);
++}
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 68fcd12217037bf95378dda88a2b6dc31a9c7c17..3237ed227f73feffc0ea0511575c90ef853be05a 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -478,6 +478,8 @@ enum Next {
+     Look,
+     /// Change the cache directory.
+     Change(crate::cache::Change),
++    /// Pre-decode one hot cached render record or translation into memory when idle.
++    Preload,
+     /// End: the reaper was told to, and its queue is empty; the pipeline cache's blob is written
+     /// last, by the stop's deadline.
+     End(Option<Instant>),
+@@ -507,6 +509,7 @@ fn do_job(core: &Arc<Core>, job: Job) {
+ pub(crate) fn run(core: Arc<Core>) {
+     // SAFETY: the caches are the core's device's.
+     unsafe { core.caches.seed(&core.device, &core.counters) };
++    core.caches.prepare_preload();
+     let reaper = &core.reaper;
+     loop {
+         let next = {
+@@ -529,6 +532,9 @@ pub(crate) fn run(core: Arc<Core>) {
+                 if due.is_some_and(|due| due.is_zero()) {
+                     break Next::Look;
+                 }
++                if core.caches.creating() == 0 && core.caches.has_preload() {
++                    break Next::Preload;
++                }
+                 state.asleep = true;
+                 state = match due {
+                     Some(due) => match reaper.changed.wait_timeout(state, due) {
+@@ -549,6 +555,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             // SAFETY: the caches are the core's device's.
+             Next::Look => unsafe { core.caches.look(&core.device, &core.counters) },
+             Next::Change(change) => core.caches.change(change, &core.counters),
++            Next::Preload => core.caches.preload_one(&core.translator),
+             Next::End(until) => {
+                 // SAFETY: the caches are the core's device's.
+                 unsafe { core.caches.last_write(&core.device, &core.counters, until) };
