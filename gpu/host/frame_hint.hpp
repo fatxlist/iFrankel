@@ -294,18 +294,30 @@ class FrameHint {
   // Signals Android 16+ PowerHAL ahead of the first frame after an idle pause so CPU/GPU DVFS
   // ramp up before the swap renders instead of only after frame #1 finishes. Safe to call on
   // every present: does nothing while active and fires at most once per idle resume window.
-  void notify_resume() {
+  // When `touch` is true (rate-limited touch-down hint from ikernel), also wakes from sparse
+  // idle Home Screen updates (~10 Hz) where no single gap exceeds kIdleGapNs.
+  void notify_resume(bool touch = false) {
     const int64_t last = last_report_at_.load(std::memory_order_acquire);
-    if (last < 0 || seams_.now() - last <= kIdleGapNs) return;
+    if (last < 0) return;
+    const int64_t now = seams_.now();
+    if (now - last <= kIdleGapNs) {
+      if (!touch) return;
+      const int64_t sparse = sparse_since_.load(std::memory_order_acquire);
+      if (sparse < 0 || now - sparse <= kIdleGapNs) return;
+    }
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || (!session_ && !guest_session_) || !seams_.notify_workload_increase) return;
-    const int64_t now = seams_.now();
+    const int64_t now_locked = seams_.now();
     const int64_t last_locked = last_report_at_.load(std::memory_order_relaxed);
-    if (last_locked < 0 || now - last_locked <= kIdleGapNs) return;
-    if (resume_notified_at_ >= last_locked && now - resume_notified_at_ <= kIdleGapNs) return;
+    if (last_locked < 0) return;
+    const int64_t sparse_locked = sparse_since_.load(std::memory_order_relaxed);
+    const bool idle = now_locked - last_locked > kIdleGapNs ||
+                      (touch && sparse_locked >= 0 && now_locked - sparse_locked > kIdleGapNs);
+    if (!idle) return;
+    if (resume_notified_at_ >= 0 && now_locked - resume_notified_at_ <= kIdleGapNs) return;
     if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     if (guest_session_) seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
-    resume_notified_at_ = now;
+    resume_notified_at_ = now_locked;
   }
 
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
@@ -384,14 +396,14 @@ class FrameHint {
     const int64_t last_report = last_report_at_.load(std::memory_order_relaxed);
     const int64_t gap = last_report < 0 ? 0 : now - last_report;
     const bool active = active_interval(gap);
+    const int64_t sparse_since = sparse_since_.load(std::memory_order_relaxed);
     const bool resume = gap > kIdleGapNs ||
-        (active && sparse_since_ >= 0 && last_report - sparse_since_ > kIdleGapNs);
+        (active && sparse_since >= 0 && last_report - sparse_since > kIdleGapNs);
     if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
-      sparse_since_ = -1;
-    else if (sparse_since_ < 0)
-      sparse_since_ = last_report;
-    const bool pre_notified = last_report >= 0 && resume_notified_at_ >= last_report &&
-                              now - resume_notified_at_ <= kIdleGapNs;
+      sparse_since_.store(-1, std::memory_order_release);
+    else if (sparse_since < 0)
+      sparse_since_.store(last_report, std::memory_order_release);
+    const bool pre_notified = resume_notified_at_ >= 0 && now - resume_notified_at_ <= kIdleGapNs;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_.store(now, std::memory_order_release);
     auto send = [&](void* session, int64_t duration) {
@@ -1242,7 +1254,7 @@ class FrameHint {
   int64_t host_pruned_at_ = -1; // last tgkill prune attempt while pending_ is stale
   std::atomic<int64_t> last_report_at_{-1};
   int64_t resume_notified_at_ = -1;
-  int64_t sparse_since_ = -1;
+  std::atomic<int64_t> sparse_since_{-1};
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;

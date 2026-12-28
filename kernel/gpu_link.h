@@ -116,10 +116,14 @@ enum Op : uint32_t {
   // shows the host's pictures. Of no client.
   // Optional in[1] = 1 asks for four scalars per swap (at most three swaps).
   // Fourth: period in ns in high 32 bits and signed deadline slack in ns in low
-  // 32 bits. Zero if unavailable. Old hosts still reply with three per swap.
+  // 32 bits (or bit 63 | live panel period in bits 32..62 when no matching
+  // frame-timeline slack is attached; older kernels treat interval >= 2^31 ns
+  // as unavailable). Zero if unavailable. Old hosts still reply with three per swap.
   // in[1] = 2 (transit) or 3 (transit and timeline) asks for a fifth
   // scalar. Its high 32 bits are send-to-glass ns, low 32 bits are
-  // send-to-ready ns. Missing measurements are zero.
+  // send-to-ready ns. Missing measurements are zero. in[1] = 4 (refresh) asks
+  // for four scalars carrying the live panel period without enabling Android
+  // frame-timeline queries.
   kShown = 16,
 
   // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
@@ -172,6 +176,11 @@ enum Op : uint32_t {
   // Unregisters and releases the dma-heap backing of retired IOSurface id in[0] once no
   // live SurfaceBlock holds it (kIOReturnBusy otherwise).
   kSurfaceDmaFree = 0x1002,
+  // One-way fire-and-forget hint from HID touch-down after an idle gap (>= 250 ms) so
+  // gpu-host can trigger early ADPF workload-increase notification before the first frame
+  // renders. No reply packet is sent; older hosts return kIOReturnUnsupported, which the
+  // caller drains non-blocking and uses to disable future hints. Of no client.
+  kTouchResume = 0x1003,
 };
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;
@@ -184,10 +193,39 @@ inline constexpr uint64_t kPresentHidden = 2u;
 // Passed in kPresent's optional in[5] when the kernel is pacing SwapEnd while hidden.
 inline constexpr uint64_t kPresentPaceHidden = 1u;
 inline constexpr unsigned kSurfacePolling = 1u, kSurfaceDmaHeap = 2u;
-inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
+inline constexpr unsigned kTimeline = 1u, kTransit = 2u, kRefresh = 4u;
+// Tags Shown::budget with the physical panel's live refresh period (from
+// kDisplayRefresh) in bits 32..62 when no matching frame-timeline slack is
+// carried. Older kernels read interval = budget >> 32 (>= 2^31 ns) and treat
+// timeline slack as unavailable.
+inline constexpr uint64_t kBudgetLivePeriod = 1ull << 63;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
 inline constexpr unsigned shown_stride(unsigned feedback) {
-  return (feedback & kTransit) ? 5 : (feedback & kTimeline) ? 4 : 3;
+  return (feedback & kTransit) ? 5 : (feedback & (kTimeline | kRefresh)) ? 4 : 3;
+}
+
+inline constexpr uint64_t shown_live_period_ns(uint64_t budget) {
+  return (budget & ~kBudgetLivePeriod) >> 32;
+}
+
+inline constexpr bool shown_has_timeline(uint64_t budget) {
+  return !(budget & kBudgetLivePeriod) && (budget >> 32) != 0;
+}
+
+// True when Shown::budget reports a physical panel period >12.5% slower than
+// the guest's nominal refresh period (matching display_rate_is_throttled).
+inline constexpr bool shown_is_throttled(uint64_t guest_period_ns, uint64_t budget) {
+  const uint64_t live_ns = shown_live_period_ns(budget);
+  return guest_period_ns > 0 && live_ns > guest_period_ns + guest_period_ns / 8;
+}
+
+inline constexpr uint64_t pack_shown_budget(uint64_t budget, int64_t live_period_ns) {
+  if (live_period_ns <= 0 || live_period_ns > 0x7fffffffLL) return budget;
+  const uint64_t timeline_ns = shown_live_period_ns(budget);
+  if (shown_has_timeline(budget) &&
+      static_cast<uint64_t>(live_period_ns) <= timeline_ns + timeline_ns / 8)
+    return budget;
+  return kBudgetLivePeriod | (static_cast<uint64_t>(live_period_ns) << 32);
 }
 
 struct Shown {

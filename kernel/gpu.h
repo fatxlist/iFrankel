@@ -139,6 +139,9 @@ int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback
 // the host gives it the frame's performance hint (kernel/gpu_link.h's kFrameThread). Returns
 // true when the host accepted the registration, false where there is no host or the RPC failed.
 bool frame_thread(bool compositor = false, bool launch = false);
+// Rate-limited (>= 250 ms), non-blocking, fire-and-forget hint on touch-down so gpu-host can
+// trigger early ADPF resume before the first post-idle frame renders.
+void touch_resume();
 
 // Sets the display's 3x3 linear-RGB colour matrix (IOMobileFramebufferSetMatrix, nine floats
 // row-major) on the GPU host so its presenter can apply Night Shift and True Tone in the display

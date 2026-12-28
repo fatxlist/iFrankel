@@ -2385,6 +2385,50 @@ void test_pre_frame_notify_resume() {
         "report() after an expired unreported notify_resume() still fires fallback workload increase");
 }
 
+void test_touch_notify_resume_sparse() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.guests[201] = "SpringBoard";
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(201);
+  hint.report(3000000, 8000000);
+
+  // Active frames: touch notify_resume(true) is a lock-free no-op.
+  fake.now += 8000000;
+  hint.report(3000000, 8000000);
+  fake.now += 4000000;
+  hint.notify_resume(true);
+  check(fake.workload_increases.empty(), "touch notify_resume is a no-op during active frames");
+
+  // Sparse ~10 Hz Home Screen updates for > 250 ms: present's notify_resume(false) stays quiet,
+  // while touch-down notify_resume(true) triggers early workload increase on both sessions.
+  for (int gap_ms : {100, 100, 100}) {
+    fake.now += gap_ms * 1000000LL;
+    hint.report(3000000, 8000000);
+  }
+  fake.now += 40000000;
+  hint.notify_resume(false);
+  check(fake.workload_increases.empty(),
+        "present notify_resume does not fire during sparse ~10 Hz idle updates");
+  hint.notify_resume(true);
+  check(fake.workload_increases.size() == 2,
+        "touch notify_resume fires on host and guest sessions after sparse idle updates");
+  fake.now += 20000000;
+  hint.notify_resume(true);
+  check(fake.workload_increases.size() == 2,
+        "repeated touch notify_resume within idle window does not duplicate");
+
+  // Even if one last sparse tick finishes before the first active animation frame, report()
+  // does not emit a duplicate workload increase while still applying the 2x-target duration floor.
+  fake.now += 30000000;  // 90 ms since last report: still sparse
+  hint.report(3000000, 8000000);
+  fake.now += 16000000;  // active frame starting swipe
+  hint.report(3000000, 8000000);
+  check(fake.workload_increases.size() == 2 && fake.reports.back() == 12000000,
+        "first active frame after touch notify_resume avoids duplicate workload increase and keeps floor");
+}
+
 void test_guest_cold_launch_boost() {
   constexpr int64_t ms = 1000000;
   constexpr int64_t period = 8333333;           // 120 Hz
@@ -2593,6 +2637,7 @@ int main() {
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
   test_pre_frame_notify_resume();
+  test_touch_notify_resume_sparse();
   test_sparse_resume();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();

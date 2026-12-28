@@ -1050,6 +1050,10 @@ class Host {
                                    kind == 1, kind == 2);
           break;
         }
+        case gpulink::kTouchResume:
+          if (g_frame_hint && (!display_out_ || display_out_->showing()))
+            frame_hint_.notify_resume(/*touch=*/true);
+          continue;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
         case gpulink::kMethod:

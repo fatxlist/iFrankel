@@ -2700,6 +2700,7 @@ struct FrameInfo {
   bool on = false;            // the notification is
   bool carried = false;       // a thread of this process carries the host's reports
   bool untold = false;        // the host has none to carry: the swaps it shows are told of here
+  bool throttled = false;     // physical display is capped slower than guest refresh rate
   // The presentation time each of the last swaps asked for, to tell it back.
   struct Asked {
     uint32_t swap;
@@ -2763,7 +2764,7 @@ uint64_t ns_of_mach_time(uint64_t mach) {
 uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
   FrameInfo& f = g_frame_info;
   std::lock_guard<std::mutex> hold(f.lock);
-  if (!f.on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
+  if (!f.on || f.throttled || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
   const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
   uint64_t asked = ns_of_mach_time(requested) + lead;
   const uint64_t now_ns = frames_now_ns();
@@ -2787,8 +2788,23 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
   const uint64_t now = commpage::absolute_time();
   uint64_t when;
   if (glass_ns) {
+    const uint64_t period = 1000000000ull / hz;
+    const bool throttled = gpulink::shown_is_throttled(period, budget);
+    if (throttled) {
+      if (!f.throttled) {
+        f.throttled = true;
+        f.pace.reset();
+        f.phase = {};
+      }
+    } else if (f.throttled) {
+      f.throttled = false;
+      f.pace.reset();
+      f.phase = {};
+      f.lead_count = 0;
+      f.lead_ns = 0;
+    }
     f.glass_ns = glass_ns;
-    if (lead_ns && lead_ns < 100000000ull) {
+    if (!throttled && lead_ns && lead_ns < 100000000ull) {
       f.leads[f.lead_count++ % FrameInfo::kLeads] = lead_ns;
       uint64_t sorted[FrameInfo::kLeads];
       const uint32_t n = std::min(f.lead_count, FrameInfo::kLeads);
@@ -2798,11 +2814,11 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
       const uint64_t moved = median > f.lead_ns ? median - f.lead_ns : f.lead_ns - median;
       if (f.lead_count <= FrameInfo::kLeads || moved > 1000000000ull / hz / 16) f.lead_ns = median;
     }
-    if (g_frame_pace) {
-      const uint64_t period = 1000000000ull / hz;
-      const uint64_t interval = budget >> 32;
-      const int32_t slack = static_cast<int32_t>(budget);
-      const bool valid = interval && interval + period / 20 >= period && interval <= period + period / 20;
+    if (!throttled && g_frame_pace) {
+      const uint64_t interval = gpulink::shown_live_period_ns(budget);
+      const bool has_timeline = gpulink::shown_has_timeline(budget);
+      const int32_t slack = has_timeline ? static_cast<int32_t>(budget) : 0;
+      const bool valid = has_timeline && interval + period / 20 >= period && interval <= period + period / 20;
       f.pace.shown(swap, glass_ns, delivery >> 32, static_cast<uint32_t>(delivery), valid, slack);
       if (g_adaptive_phase && g_glass_lead_us < 0)
         f.phase.observe(glass_ns, period, f.lead_ns, slack, valid);
@@ -2810,7 +2826,10 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
         logf("frame phase: swap %u slack %d us period %llu us valid %d transit %u us", swap, slack / 1000,
              (unsigned long long)interval / 1000, valid, static_cast<uint32_t>(delivery) / 1000);
     }
-    const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
+    const uint64_t measured_lead =
+        throttled && lead_ns && lead_ns < 100000000ull ? lead_ns : f.lead_ns;
+    const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000
+                                                : f.phase.lead(measured_lead);
     when = mach_time_of(glass_ns > lead ? glass_ns - lead : glass_ns);
     // QuartzCore drops a time yet to come.
     if (when > now) when = now;
@@ -2841,7 +2860,7 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
 // The swaps the host's screen has shown, each to its report, for as long as the process lives.
 void* carry_frame_info(void*) {
   int link = -1;
-  unsigned feedback = g_frame_pace ? gpulink::kTransit : 0;
+  unsigned feedback = g_frame_pace ? gpulink::kTransit : gpulink::kRefresh;
   if (g_frame_pace && g_adaptive_phase && g_glass_lead_us < 0) feedback |= gpulink::kTimeline;
   for (;;) {
     gpu::Shown shown[gpulink::kShownMax];
@@ -2875,7 +2894,10 @@ void frame_info_enable(bool on) {
   std::lock_guard<std::mutex> hold(f.lock);
   if (!on) {
     f.phase = {};
-    f.pace = {};
+    f.pace.reset();
+    f.throttled = false;
+    f.lead_count = 0;
+    f.lead_ns = 0;
   }
   f.on = on;
   if (!on || f.carried || !frame_info_told()) return;
@@ -3777,17 +3799,36 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 
 // The service's queue (data_queue_put). Lock held. Nothing before the client has given its
 // port: the reader is only told when the queue goes from empty to not, so an event queued
-// before then would leave every later one unread.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
+// before then would leave every later one unread. `touch_phase` is 0..3 for touch events
+// (DOWN/MOVE/UP/CANCEL) or -1 for other HID events.
+bool hid_enqueue(HidService& d, const void* data, uint32_t size, int touch_phase = -1) {
+  if (!d.queue || !d.notify_port) return false;
+  if (data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size)) return true;
   static std::atomic<uint64_t> g_hid_drops{0};
-  if (!data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size)) {
-    const uint64_t drops = g_hid_drops.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (drops == 1 || (drops & (drops - 1)) == 0 || drops % 1000 == 0) {
-      logf("hid: queue full, dropped event (size=%u, total_drops=%llu)", size,
-           (unsigned long long)drops);
-    }
+  static std::atomic<uint64_t> g_touch_phase_drops[4]{};
+  const uint64_t drops = g_hid_drops.fetch_add(1, std::memory_order_relaxed) + 1;
+  uint64_t phase_drops = 0;
+  const char* kind = "other";
+  if (touch_phase >= 0 && touch_phase < 4) {
+    static constexpr const char* kPhaseNames[4] = {"DOWN", "MOVE", "UP", "CANCEL"};
+    phase_drops = g_touch_phase_drops[touch_phase].fetch_add(1, std::memory_order_relaxed) + 1;
+    kind = kPhaseNames[touch_phase];
   }
+  if (phase_drops == 1 || drops == 1 || (drops & (drops - 1)) == 0 || drops % 1000 == 0) {
+    const uint64_t d_down = g_touch_phase_drops[0].load(std::memory_order_relaxed);
+    const uint64_t d_move = g_touch_phase_drops[1].load(std::memory_order_relaxed);
+    const uint64_t d_up = g_touch_phase_drops[2].load(std::memory_order_relaxed);
+    const uint64_t d_cancel = g_touch_phase_drops[3].load(std::memory_order_relaxed);
+    logf("hid: queue full, dropped %s (size=%u, total=%llu, down=%llu, move=%llu, up=%llu, cancel=%llu)",
+         kind, size, (unsigned long long)drops, (unsigned long long)d_down, (unsigned long long)d_move,
+         (unsigned long long)d_up, (unsigned long long)d_cancel);
+    (void)d_down;
+    (void)d_move;
+    (void)d_up;
+    (void)d_cancel;
+  }
+  (void)kind;
+  return false;
 }
 
 struct HidEventHeader {
@@ -3857,6 +3898,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   auto& f = fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   if (!car && !finger) home_cores::on_touch_phase(phase);
+  if (!car && phase == 0) gpu::touch_resume();
+  const Finger prev = f;
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
@@ -3937,7 +3980,13 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
-  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  if (!hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)), static_cast<int>(phase))) {
+    if (phase == 0) {
+      f = prev;
+    } else if (phase >= 2 && d.queue && d.notify_port) {
+      f.down = prev.down;
+    }
+  }
 }
 
 // Apple Pencil stylus digitizer event (transducer_type = 0, orientation_type = 1 Polar).
@@ -4203,7 +4252,10 @@ void enqueue_gamepad(HidService& d, const GamepadSlot& pad, uint32_t buttons, co
   const auto& info = g_inputs->gamepads[g_nodes[d.node].gamepad];
   bool surface = info.flags & kPadSurface;
   bool paddles = info.flags & kPadPaddles;
-  if (!surface && !paddles) return hid_enqueue(d, &q, offsetof(PadReport, child));
+  if (!surface && !paddles) {
+    hid_enqueue(d, &q, offsetof(PadReport, child));
+    return;
+  }
   q.h.event_count = 2;
   q.child.h = q.h;
   q.child.h.event_count = 1;

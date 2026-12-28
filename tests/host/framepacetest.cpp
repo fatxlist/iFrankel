@@ -53,7 +53,7 @@ int main() {
   {
     using namespace idroid::gpulink;
     Shown out[kShownMax]{};
-    for (unsigned flags : {0u, kTimeline, kTransit, kTimeline | kTransit}) {
+    for (unsigned flags : {0u, kTimeline, kRefresh, kTransit, kTimeline | kTransit, kRefresh | kTransit}) {
       const unsigned stride = shown_stride(flags);
       const unsigned count = (kScalars - 1) / stride;
       Reply rp{};
@@ -70,6 +70,24 @@ int main() {
       --rp.scalars_out;
       check(read_shown(rp, out, kShownMax) == -1, "reject a truncated batch");
     }
+    const uint64_t live_120 = pack_shown_budget(0, static_cast<int64_t>(k120));
+    const uint64_t live_60 = pack_shown_budget(0, static_cast<int64_t>(k60));
+    check(!shown_has_timeline(live_120) && shown_live_period_ns(live_120) == k120 &&
+              (live_120 >> 32) > k120 + k120 / 20 && !shown_is_throttled(k120, live_120),
+          "live 120 Hz budget stays invisible to old timeline checks and unthrottled");
+    check(!shown_has_timeline(live_60) && shown_live_period_ns(live_60) == k60 &&
+              shown_is_throttled(k120, live_60) && !shown_is_throttled(k60, live_60),
+          "live 60 Hz budget flags throttling on a 120 Hz guest only");
+    const uint64_t tl_120 = (k120 << 32) | static_cast<uint32_t>(static_cast<int32_t>(2 * kMs));
+    check(pack_shown_budget(tl_120, static_cast<int64_t>(k120)) == tl_120 &&
+              shown_has_timeline(tl_120) && !shown_is_throttled(k120, tl_120),
+          "matching live refresh preserves timeline slack");
+    const uint64_t capped_tl = pack_shown_budget(tl_120, static_cast<int64_t>(k60));
+    check(!shown_has_timeline(capped_tl) && shown_live_period_ns(capped_tl) == k60 &&
+              shown_is_throttled(k120, capped_tl),
+          "slower live cap overrides stale timeline period and marks throttled");
+    check(pack_shown_budget(0, 0) == 0 && !shown_has_timeline(0) && !shown_is_throttled(k120, 0),
+          "unknown live refresh leaves budget empty");
     Reply rp{};
     rp.out[0] = kShownMax + 1;
     rp.scalars_out = kScalars;
@@ -181,6 +199,102 @@ int main() {
     s.beat += 4 * k120;
     s.issue();
     check(s.pace.later() == 1, "a pause alone does not prove there is headroom");
+  }
+  {
+    // A1: 120 Hz overload drives later_ to 3, then 100 ms Home Screen spare
+    // updates (4 * period <= gap < kIdleResetNs) accumulate spare_ across gaps
+    // and step later_ smoothly down 3 -> 2 -> 1 -> 0 while keeping budget_ns().
+    Stream s(k120);
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 3 && s.pace.budget_ns() == k120 / 8,
+          "120 Hz overload drives later to 3");
+    for (int i = 0; i < 4; ++i) {
+      s.beat += 100 * kMs - k120;
+      s.frame(k120 / 2, k120 / 8);
+    }
+    check(s.pace.later() == 3, "four 100 ms spare updates accumulate before next gap step");
+    s.beat += 100 * kMs - k120;
+    s.frame(k120 / 2, k120 / 8);
+    check(s.pace.later() == 2, "5th 100 ms spare update steps later down from 3 to 2");
+    for (int i = 0; i < 4; ++i) {
+      s.beat += 100 * kMs - k120;
+      s.frame(k120 / 2, k120 / 8);
+    }
+    check(s.pace.later() == 1, "9th 100 ms spare update steps later down from 2 to 1");
+    for (int i = 0; i < 4; ++i) {
+      s.beat += 100 * kMs - k120;
+      s.frame(k120 / 2, k120 / 8);
+    }
+    check(!s.pace.later() && s.pace.budget_ns() == k120 / 8,
+          "13th 100 ms spare update recovers later to 0 without discarding transit budget");
+    for (int i = 0; i < 20; ++i) {
+      s.beat += 100 * kMs - k120;
+      s.frame(k120 / 2, k120 / 8);
+    }
+    check(!s.pace.later(), "continued 100 ms spare updates stay at 0");
+
+    // Re-overload, then verify a single gap >= kIdleResetNs still resets immediately.
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 3, "re-overload returns later to 3");
+    s.beat += FramePace::kIdleResetNs - k120;
+    s.issue();
+    check(!s.pace.later() && !s.pace.budget_ns(),
+          "a single gap >= kIdleResetNs resets later and budget to 0");
+  }
+  {
+    // Sustained GPU overload (at 120 Hz, 20 Hz, and 100 ms sparse cadence, or
+    // tight non-spare headroom) must never falsely step down or oscillate.
+    Stream s(k120);
+    bool oscillated = false;
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 3, "initial 120 Hz overload reaches later 3");
+    for (int i = 0; i < 64; ++i) {
+      s.frame(k120 / 4, k120 / 3, 1);
+      if (s.pace.later() != 3) oscillated = true;
+    }
+    for (int i = 0; i < 64; ++i) {
+      // On time at later == 3, but room == k120 < k120 + reserve: needs tier 3.
+      s.frame(0, 2 * k120);
+      if (s.pace.later() != 3) oscillated = true;
+    }
+    for (int i = 0; i < 32; ++i) {
+      // 20 fps (50 ms gap >= 4 * k120) sustained heavy GPU misses.
+      s.beat += 50 * kMs - k120;
+      s.frame(k120 / 4, k120 / 3, 1);
+      if (s.pace.later() != 3) oscillated = true;
+    }
+    for (int i = 0; i < 32; ++i) {
+      // 100 ms sparse cadence where every 4th frame misses before 4 spare frames accrue.
+      s.beat += 100 * kMs - k120;
+      if (i % 4 == 3)
+        s.frame(k120 / 4, k120 / 3, 1);
+      else
+        s.frame(k120 / 2, k120 / 8);
+      if (s.pace.later() != 3) oscillated = true;
+    }
+    check(!oscillated && s.pace.later() == 3,
+          "sustained or recurring overload never falsely steps down or oscillates");
+  }
+  {
+    // N5 bug #1: throttle reset (120 -> 60 -> 120) and period switch cleanly
+    // clear later_, budget_ns(), and in-flight pending swaps so resumed 120 Hz
+    // frames are not held +25 ms.
+    Stream s(k120);
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    const uint32_t stale_swap = s.swap + 1;
+    const uint64_t poisoned_not_before = s.issue();
+    check(s.pace.later() == 3 && s.pace.budget_ns() == k120 / 8 &&
+              poisoned_not_before == s.beat + k120 + kLead + 3 * k120 - k120 / 4,
+          "pre-reset poisoned state holds swaps by +3 refreshes");
+    s.pace.reset();
+    check(!s.pace.later() && !s.pace.budget_ns(),
+          "throttle reset clears later and transit budget");
+    s.pace.shown(stale_swap, s.beat + 2 * k60, k60, k120 / 4, true, -1);
+    check(!s.pace.later() && !s.pace.budget_ns(),
+          "stale pre-throttle feedback after reset cannot retrain or raise later");
+    const uint64_t clean_not_before = s.issue();
+    check(!s.pace.later() && clean_not_before == s.beat + k120 + kLead - k120 / 4,
+          "first 120 Hz swap after throttle reset has zero extra hold");
   }
   {
     Stream s(k60);

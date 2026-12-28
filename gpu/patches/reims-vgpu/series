@@ -71,3 +71,4 @@ Android-query-driver-AHB-usage-flags-and-allow-mutab.patch
 graphics-use-hardware-sRGB-views-for-linear-RGB-disp.patch
 cmdbuf-forward-used-color-attachment-mask-to-runtime.patch
 rt_platform-remove-temporary-rt-interrupt-diagnostic.patch
+rt_ahb-track-and-report-swapchain-acquire-fence-and-.patch

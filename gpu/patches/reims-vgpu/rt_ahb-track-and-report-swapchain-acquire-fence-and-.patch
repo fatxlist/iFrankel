@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:56:44 +0400
+Subject: [PATCH] rt_ahb: track and report swapchain acquire, fence, and poll
+ waits
+
+---
+ .../src/rt_platform/ahb_swapchain.rs          | 98 ++++++++++++++++++-
+ 1 file changed, 96 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+index 2b0823f03534d8d4e3c1d40d2fcca69c67aa354f..04d1b70104ceab2f29b28719cac7d897425f9c25 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+@@ -280,6 +280,58 @@ struct Slot {
+ // `ahb` is an Android `AHardwareBuffer*` whose refcount is thread-safe.
+ unsafe impl Send for Slot {}
+ 
++#[derive(Default)]
++struct WaitStats {
++    since: Option<Instant>,
++    acquire_waits: u64,
++    acquire_retries: u64,
++    acquire_max_us: u64,
++    fence_waits: u64,
++    fence_max_us: u64,
++    release_polls: u64,
++    release_poll_max_us: u64,
++}
++
++impl WaitStats {
++    fn any(&self) -> bool {
++        self.acquire_waits != 0
++            || self.acquire_retries != 0
++            || self.fence_waits != 0
++            || self.release_polls != 0
++    }
++
++    fn maybe_report(&mut self, now: Instant) {
++        if !self.any() {
++            return;
++        }
++        let since = *self.since.get_or_insert(now);
++        let elapsed = now.saturating_duration_since(since);
++        if elapsed < Duration::from_secs(1) {
++            return;
++        }
++        log::info!(
++            target: TARGET,
++            "AHB waits in {:.2} s: acquire={} (retries={}, max={:.2} ms), wait_for_fences={} (max={:.2} ms), release_poll={} (max={:.2} ms)",
++            elapsed.as_secs_f64(),
++            self.acquire_waits,
++            self.acquire_retries,
++            self.acquire_max_us as f64 / 1000.0,
++            self.fence_waits,
++            self.fence_max_us as f64 / 1000.0,
++            self.release_polls,
++            self.release_poll_max_us as f64 / 1000.0,
++        );
++        self.since = Some(now);
++        self.acquire_waits = 0;
++        self.acquire_retries = 0;
++        self.acquire_max_us = 0;
++        self.fence_waits = 0;
++        self.fence_max_us = 0;
++        self.release_polls = 0;
++        self.release_poll_max_us = 0;
++    }
++}
++
+ /// Direct Android `AHardwareBuffer` + `SYNC_FD` presenter.
+ pub struct RtAhbSwapchain {
+     device: RtObj<RtDevice>,
+@@ -292,6 +344,7 @@ pub struct RtAhbSwapchain {
+     pending: Option<(usize, Option<OwnedFd>)>,
+     held: Option<usize>,
+     settling: Option<rt::CommandQueue>,
++    waits: WaitStats,
+ }
+ 
+ impl RtAhbSwapchain {
+@@ -793,6 +846,7 @@ impl RtAhbSwapchain {
+             pending: None,
+             held: None,
+             settling: None,
++            waits: WaitStats::default(),
+         })
+     }
+ 
+@@ -825,8 +879,9 @@ impl RtAhbSwapchain {
+         }
+         let counted = window_times::on();
+         let began = counted.then(trace::now);
+-        let deadline = Instant::now() + ACQUIRE_WAIT;
+         let mut state = self.ring.state.lock();
++        let mut waited = false;
++        let mut wait_start: Option<Instant> = None;
+         let (retired, taken) = loop {
+             if state.retired {
+                 break (true, None);
+@@ -835,12 +890,31 @@ impl RtAhbSwapchain {
+                 break (false, Some(entry));
+             }
+             let now = Instant::now();
++            let start = *wait_start.get_or_insert(now);
++            let deadline = start + ACQUIRE_WAIT;
+             if now >= deadline {
+                 break (false, None);
+             }
++            waited = true;
+             self.ring.wake.wait_for(&mut state, deadline - now);
+         };
+         drop(state);
++        if let Some(start) = wait_start {
++            let now = Instant::now();
++            let wait_us = now
++                .saturating_duration_since(start)
++                .as_micros()
++                .min(u64::MAX as u128) as u64;
++            if waited {
++                self.waits.acquire_waits += 1;
++                self.waits.acquire_max_us = self.waits.acquire_max_us.max(wait_us);
++            }
++            if !retired && taken.is_none() {
++                self.waits.acquire_retries += 1;
++                self.waits.acquire_max_us = self.waits.acquire_max_us.max(wait_us);
++            }
++            self.waits.maybe_report(now);
++        }
+         if let Some(began) = began {
+             window_times::acquired(trace::now().saturating_sub(began));
+         }
+@@ -899,8 +973,17 @@ impl RtAhbSwapchain {
+         // command buffers and semaphores. Normally already signaled long before.
+         if slot.submitted_release {
+             let fences = [slot.release_done_fence];
++            let fence_start = Instant::now();
+             // SAFETY: live device and fence.
+             let waited = unsafe { self.vk.wait_for_fences(&fences, true, u64::MAX) };
++            let fence_end = Instant::now();
++            let fence_us = fence_end
++                .saturating_duration_since(fence_start)
++                .as_micros()
++                .min(u64::MAX as u128) as u64;
++            self.waits.fence_waits += 1;
++            self.waits.fence_max_us = self.waits.fence_max_us.max(fence_us);
++            self.waits.maybe_report(fence_end);
+             if let Err(e) = waited {
+                 self.note("vkWaitForFences(AHB)", e);
+                 self.retire();
+@@ -963,7 +1046,18 @@ impl RtAhbSwapchain {
+                             // Import failed: we still own `raw_fd`. Require a confirmed signal
+                             // before proceeding; preserve the fd on timeout or retire on error.
+                             let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+-                            match poll_fd_signaled(owned.as_raw_fd(), RELEASE_POLL_WAIT) {
++                            let poll_start = Instant::now();
++                            let poll_res = poll_fd_signaled(owned.as_raw_fd(), RELEASE_POLL_WAIT);
++                            let poll_end = Instant::now();
++                            let poll_us = poll_end
++                                .saturating_duration_since(poll_start)
++                                .as_micros()
++                                .min(u64::MAX as u128) as u64;
++                            self.waits.release_polls += 1;
++                            self.waits.release_poll_max_us =
++                                self.waits.release_poll_max_us.max(poll_us);
++                            self.waits.maybe_report(poll_end);
++                            match poll_res {
+                                 PollResult::Signaled => {
+                                     log::warn!(
+                                         target: TARGET,

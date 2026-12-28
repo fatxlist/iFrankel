@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -294,6 +295,15 @@ pid_t g_host_pid = -1;
 std::mutex g_plain_lock;
 std::vector<int> g_plain;      // idle
 std::vector<int> g_plain_all;  // includes sockets being connected or waiting for a reply
+
+// Dedicated non-blocking fire-and-forget socket for touch-down early ADPF resume hints
+// (gpulink::kTouchResume). Guarded by g_touch_resume_lock (always try-locked on the HID
+// thread so input delivery never stalls); closed on fork/exec.
+std::mutex g_touch_resume_lock;
+int g_touch_resume_fd = -1;
+std::atomic<uint64_t> g_touch_resume_last_ns{0};
+std::atomic<bool> g_touch_resume_unsupported{false};
+constexpr uint64_t kTouchResumeIntervalNs = 250000000ull;  // 250 ms
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 std::mutex g_ram_lock;
@@ -2071,9 +2081,15 @@ void before_fork() {
   g_plain_lock.lock();
   // Keep recvmsg, relocation and cache publication on one side of fork.
   g_ram_lock.lock();
+  g_touch_resume_lock.lock();
 }
 
 void after_fork(bool child) {
+  if (child && g_touch_resume_fd >= 0) {
+    ::close(g_touch_resume_fd);
+    g_touch_resume_fd = -1;
+  }
+  g_touch_resume_lock.unlock();
   g_ram_lock.unlock();
   if (child) close_plain();
   g_plain_lock.unlock();
@@ -2088,6 +2104,13 @@ void reset_after_fork() {
   new (&g_ordered_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
+  new (&g_touch_resume_lock) std::mutex();
+  if (g_touch_resume_fd >= 0) {
+    ::close(g_touch_resume_fd);
+    g_touch_resume_fd = -1;
+  }
+  g_touch_resume_last_ns.store(0, std::memory_order_relaxed);
+  g_touch_resume_unsupported.store(false, std::memory_order_relaxed);
   new (&g_ram_lock) std::mutex();
   // Exec can also reach here without before_fork. Drop low slots before
   // file actions, closing only a descriptor that still names our backing.
@@ -2630,6 +2653,67 @@ bool frame_thread(bool compositor, bool launch) {
       plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), kind});
   ::close(fd);
   return r == 0;
+}
+
+void touch_resume() {
+  if (g_host.empty() || g_touch_resume_unsupported.load(std::memory_order_relaxed)) return;
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
+  const uint64_t now_ns =
+      static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  uint64_t prev = g_touch_resume_last_ns.load(std::memory_order_relaxed);
+  for (;;) {
+    if (prev != 0 && now_ns >= prev && now_ns - prev < kTouchResumeIntervalNs) return;
+    if (g_touch_resume_last_ns.compare_exchange_weak(prev, now_ns, std::memory_order_relaxed))
+      break;
+  }
+  // Never block the HID thread waiting on another sender or a fork guard.
+  std::unique_lock<std::mutex> hold(g_touch_resume_lock, std::try_to_lock);
+  if (!hold) return;
+  if (g_touch_resume_unsupported.load(std::memory_order_relaxed)) return;
+  if (g_touch_resume_fd >= 0) {
+    // New gpu-host sends no reply (EAGAIN). Older gpu-host replies with kIOReturnUnsupported;
+    // drain non-blocking and disable future hints cleanly without disturbing other GPU links.
+    for (;;) {
+      gpulink::Reply rp{};
+      ssize_t got;
+      do got = recv(g_touch_resume_fd, &rp, sizeof rp, MSG_DONTWAIT);
+      while (got < 0 && errno == EINTR);
+      if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+      if (got >= static_cast<ssize_t>(sizeof rp) && rp.result == kIOReturnUnsupported) {
+        ::close(g_touch_resume_fd);
+        g_touch_resume_fd = -1;
+        g_touch_resume_unsupported.store(true, std::memory_order_relaxed);
+        return;
+      }
+      if (got <= 0) {
+        ::close(g_touch_resume_fd);
+        g_touch_resume_fd = -1;
+        break;
+      }
+    }
+  }
+  if (g_touch_resume_fd < 0) {
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    fd = prefer_private(fd);
+    if (!connect_host(fd)) {
+      ::close(fd);
+      return;
+    }
+    g_touch_resume_fd = fd;
+  }
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kTouchResume;
+  ssize_t n;
+  do n = send(g_touch_resume_fd, &rq, sizeof rq, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (n < 0 && errno == EINTR);
+  if (n != static_cast<ssize_t>(sizeof rq) &&
+      (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))) {
+    ::close(g_touch_resume_fd);
+    g_touch_resume_fd = -1;
+  }
 }
 
 bool color_matrix(const float m[9], uint64_t generation) {

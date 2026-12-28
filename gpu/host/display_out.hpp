@@ -294,6 +294,16 @@ class DisplayOut {
   void reset_counts_locked(double since) {
     since_ = since;
     frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+    max_held_ahb_ = held_ahb_.size();
+  }
+
+  enum class PresentBackend : uint8_t { kNone, kAhbSwapchain, kImageReader };
+
+  void note_backend_locked(PresentBackend backend) {
+    if (active_backend_ == backend) return;
+    active_backend_ = backend;
+    say_("the display: active presentation backend: %s",
+         backend == PresentBackend::kAhbSwapchain ? "RtAhbSwapchain" : "AImageReader");
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -494,6 +504,7 @@ class DisplayOut {
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
     if (awaited) {
+      seq_period_ns_[seq & (kSeqPeriods - 1)] = display_period_ns_.load(std::memory_order_relaxed);
       if (const uint32_t unseen = frame_swaps_.sent(seq, swap, sure, sent_ns)) shown_locked({unseen, 0, 0});
     } else if (swap) {
       shown_locked({swap, 0, 0});
@@ -503,8 +514,9 @@ class DisplayOut {
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
-           "for release, %zu held)",
-           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size() + held_ahb_.size());
+           "for release, %zu held), ahb_peak %zu",
+           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size() + held_ahb_.size(),
+           max_held_ahb_);
       reset_counts_locked(t);
     }
   }
@@ -551,6 +563,8 @@ class DisplayOut {
     }
     AHardwareBuffer_acquire(buffer);
     held_ahb_[seq] = {buffer, release_cb, release_ctx};
+    if (held_ahb_.size() > max_held_ahb_) max_held_ahb_ = held_ahb_.size();
+    note_backend_locked(PresentBackend::kAhbSwapchain);
     record_sent_frame_locked(seq, swap, awaited, sure, sent_ns);
   }
 
@@ -640,6 +654,7 @@ class DisplayOut {
       return;
     }
     held_[seq] = image;
+    note_backend_locked(PresentBackend::kImageReader);
     record_sent_frame_locked(seq, swap, awaited, sure, sent_ns);
   }
 
@@ -791,8 +806,14 @@ class DisplayOut {
               const uint64_t glass = timed ? (static_cast<uint64_t>(p.c) << 32 | p.b) : 0;
               const uint64_t age = sent && glass > sent && glass - sent <= UINT32_MAX ? glass - sent : 0;
               const uint64_t transit = ready_age && ready_age < age ? age - ready_age : 0;
-              if (timed) shown_locked({swap, glass, p.d, budget, (age << 32) | transit});
-              else shown_locked({swap, 0, 0});
+              if (timed) {
+                const int64_t live_ns = std::max(display_period_ns_.load(std::memory_order_relaxed),
+                                                 seq_period_ns_[p.a & (kSeqPeriods - 1)]);
+                shown_locked({swap, glass, p.d, idroid::gpulink::pack_shown_budget(budget, live_ns),
+                              (age << 32) | transit});
+              } else {
+                shown_locked({swap, 0, 0});
+              }
             }
           } else if (p.magic == kDisplayShowing) {
             // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
@@ -874,12 +895,15 @@ class DisplayOut {
         tells_glass_times_ = false;
         paces_frames_ = false;
         sent_color_valid_ = false;
+        memset(seq_period_ns_, 0, sizeof seq_period_ns_);
         frame_swaps_.clear();  // of this app's frames, which no one tells of now
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         dropped_ahb.reserve(held_ahb_.size());
         for (auto& kv : held_ahb_) dropped_ahb.push_back(kv.second);
         held_ahb_.clear();
+        max_held_ahb_ = 0;
+        active_backend_ = PresentBackend::kNone;
         // Keep unresolved images acquired while this producer still owns the queue, and retire
         // any direct AHB ring whose buffers may still be scanning out on SurfaceFlinger.
         retired = retired_ = !held_.empty() || !dropped_ahb.empty();
@@ -947,11 +971,15 @@ class DisplayOut {
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.
   static constexpr size_t kShownKept = 64;
+  static constexpr size_t kSeqPeriods = 16;  // >= FrameSwaps::kAwaited (power of two)
+  int64_t seq_period_ns_[kSeqPeriods] = {};
   SwapImages presents_;
   FrameSwaps frame_swaps_;  // the frames the app is to tell of, and their swaps
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
+  size_t max_held_ahb_ = 0;
+  PresentBackend active_backend_ = PresentBackend::kNone;
   int panvk_polling_ = 0;
 };

@@ -33,9 +33,15 @@ class FramePace {
     } else if (given - given_ >= 4 * period) {
       // A gap is a cheap opportunity to step down, but only if several
       // preceding frames had room. Idling alone says nothing about load.
-      if (later_ && spare_ >= 4) --later_;
-      clear_votes();
-      for (auto& f : pending_) f = {};
+      // Keep spare_ across sparse (< idle_reset) updates until a step-down
+      // consumes it or a non-spare frame clears it in shown().
+      if (later_ && spare_ >= 4) {
+        --later_;
+        clear_votes();
+        for (auto& f : pending_) f = {};
+      } else if (given - given_ >= 16 * period) {
+        votes_ = 0;
+      }
     }
     given_ = given;
     pending_[swap % kSlots] = {swap, later_, asked, given, lead, 0};
@@ -103,6 +109,7 @@ class FramePace {
     }
   }
 
+  void reset() { *this = {}; }
   uint32_t later() const { return later_; }
   uint64_t budget_ns() const { return budget_; }
 
