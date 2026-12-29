@@ -74,3 +74,4 @@ rt_platform-remove-temporary-rt-interrupt-diagnostic.patch
 rt_ahb-track-and-report-swapchain-acquire-fence-and-.patch
 rt_platform-cap-Android-own_memory_budget-to-2-GiB-a.patch
 graphics-pause-precompile-and-throttle-background-co.patch
+Arm-inline-memoryless-discard-via-render_pass_hints.patch

@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:58:32 +0400
+Subject: [PATCH] Arm inline memoryless discard via render_pass_hints
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/core/platform/render.rs               |  10 +
+ .../src/rt_platform/render.rs                 |  29 +++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 142 ++++++++++-
+ .../reims-vgpu/src/graphics/decode/render.rs  | 234 ++++++++++++++++++
+ 4 files changed, 414 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/render.rs b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+index caaf58eae4f86c268077592987f75e9bcf2d7f5d..32fb12b080b399e02916de8d92a770e597167fd0 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+@@ -1066,4 +1066,14 @@ pub trait RenderEncoder<P: Platform>: Handle {
+     {
+         run()
+     }
++    /// Optional pre-pass check that allows inline dynamic rendering to omit discardable
++    /// `Memoryless` stores (and retain `render_area_hint`) without a secondary command buffer.
++    fn prepare_inline_discard(
++        &self,
++        _pipelines: &[&P::RenderPipeline],
++        _textures: &[&P::Texture],
++        _buffers: &[&P::Buffer],
++    ) -> RaiseResult<bool> {
++        Ok(false)
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index c0391894c57e783a8cbfad9c6673d331963097e3..49f4ee8b70620e8378584d36c9977f8a3c1d8376 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1805,6 +1805,35 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+         let _held = self.open.lock();
+         run()
+     }
++
++    fn prepare_inline_discard(
++        &self,
++        pipelines: &[&RtObj<RtRenderPipeline>],
++        textures: &[&RtObj<RtTexture>],
++        buffers: &[&RtObj<RtBuffer>],
++    ) -> RaiseResult<bool> {
++        static INLINE_DISCARDS: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discards");
++        let held = self.open.lock();
++        let mut open = held.borrow_mut();
++        let Some(rt_enc) = open.rt.as_mut() else {
++            return Ok(false);
++        };
++        let rt_pipes: Vec<&rt::RenderPipelineState> = pipelines.iter().map(|p| p.rt()).collect();
++        let rt_texs: Vec<&rt::Texture> = textures.iter().map(|t| t.rt()).collect();
++        let rt_bufs: Vec<&rt::Buffer> = buffers.iter().map(|b| b.rt()).collect();
++        match rt_enc.prepare_inline_discard(&rt_pipes, &rt_texs, &rt_bufs) {
++            Ok(true) => {
++                INLINE_DISCARDS.count();
++                Ok(true)
++            }
++            Ok(false) => Ok(false),
++            Err(error) => {
++                self.kept.stopped(&Stop::from(error));
++                Ok(false)
++            }
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index a80df473382c8e47b111cde385c120d89e10a3a4..d79fe62199473883183e732704f3ad2197849293 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4975,6 +4975,26 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                     Some(enc) => {
++                        if hints.inline_discard_ok && !hints.inline_pipelines.is_empty() {
++                            let pipes: Option<Vec<_>> = hints
++                                .inline_pipelines
++                                .iter()
++                                .map(|&id| self.get_render_pipeline(id).ok().flatten())
++                                .collect();
++                            let texs: Option<Vec<_>> = hints
++                                .inline_textures
++                                .iter()
++                                .map(|&id| self.get_texture(id).ok().flatten())
++                                .collect();
++                            let bufs: Option<Vec<_>> = hints
++                                .inline_buffers
++                                .iter()
++                                .map(|&id| self.get_buffer(id).ok().flatten())
++                                .collect();
++                            if let (Some(pipes), Some(texs), Some(bufs)) = (pipes, texs, bufs) {
++                                let _ = enc.prepare_inline_discard(&pipes, &texs, &bufs)?;
++                            }
++                        }
+                         super::work::render_encoder(self.context);
+                         OpenEncoder::Render(enc, facts)
+                     }
+@@ -5387,6 +5407,10 @@ struct RenderPassHints {
+     render_area: Option<[u32; 4]>,
+     prefer_own_inputs: bool,
+     used_colors: Option<u8>,
++    inline_discard_ok: bool,
++    inline_pipelines: Vec<u64>,
++    inline_textures: Vec<u64>,
++    inline_buffers: Vec<u64>,
+ }
+ 
+ /// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
+@@ -5400,12 +5424,17 @@ struct RenderPassHints {
+ /// - `used_colors`: `Some(mask)` giving the union of every drawn pipeline's used colour
+ ///   attachments when every draw's pipeline resolved and no unbounded/tile/ICB/store-action/
+ ///   non-render/malformed op intervened, or `None` when conservative retention is required.
++/// - `inline_discard_ok` and deduplicated resource lists for `prepare_inline_discard`.
+ fn render_pass_hints(
+     mut ops: &[u8],
+     mut pipeline_info: impl FnMut(u64) -> (bool, Option<u8>),
+ ) -> RenderPassHints {
+     let mut scissor_valid = true;
+     let mut colors_valid = true;
++    let mut inline_discard_ok = true;
++    let mut inline_pipelines = Vec::new();
++    let mut inline_textures = Vec::new();
++    let mut inline_buffers = Vec::new();
+     let mut current_scissor: Option<Option<[u32; 4]>> = None;
+     let mut bounds: Option<[u32; 4]> = None;
+     let mut pipeline_fetches = false;
+@@ -5418,6 +5447,10 @@ fn render_pass_hints(
+                 render_area: None,
+                 prefer_own_inputs,
+                 used_colors: None,
++                inline_discard_ok: false,
++                inline_pipelines: Vec::new(),
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             };
+         };
+         if tag == RGFX_OP_ENCODER_END {
+@@ -5428,10 +5461,19 @@ fn render_pass_hints(
+             } else {
+                 None
+             };
++            if !inline_discard_ok {
++                inline_pipelines.clear();
++                inline_textures.clear();
++                inline_buffers.clear();
++            }
+             return RenderPassHints {
+                 render_area,
+                 prefer_own_inputs,
+                 used_colors: colors_valid.then_some(used_colors),
++                inline_discard_ok,
++                inline_pipelines,
++                inline_textures,
++                inline_buffers,
+             };
+         }
+         if matches!(
+@@ -5451,8 +5493,26 @@ fn render_pass_hints(
+                 render_area: None,
+                 prefer_own_inputs,
+                 used_colors: None,
++                inline_discard_ok: false,
++                inline_pipelines: Vec::new(),
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             };
+         }
++        if inline_discard_ok
++            && !render::collect_inline_discard_op(
++                tag,
++                body,
++                &mut inline_pipelines,
++                &mut inline_textures,
++                &mut inline_buffers,
++            )
++        {
++            inline_discard_ok = false;
++            inline_pipelines.clear();
++            inline_textures.clear();
++            inline_buffers.clear();
++        }
+         match render::classify_pass_op(tag, body) {
+             render::PassOp::SetScissor(rect) => current_scissor = Some(rect),
+             render::PassOp::SetPipeline(id) => {
+@@ -5498,11 +5558,15 @@ fn render_pass_hints(
+             }
+             render::PassOp::Other => {}
+         }
+-        if !scissor_valid && prefer_own_inputs && !colors_valid {
++        if !scissor_valid && prefer_own_inputs && !colors_valid && !inline_discard_ok {
+             return RenderPassHints {
+                 render_area: None,
+                 prefer_own_inputs: true,
+                 used_colors: None,
++                inline_discard_ok: false,
++                inline_pipelines: Vec::new(),
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             };
+         }
+         ops = &ops[len..];
+@@ -5511,6 +5575,10 @@ fn render_pass_hints(
+         render_area: None,
+         prefer_own_inputs,
+         used_colors: None,
++        inline_discard_ok: false,
++        inline_pipelines: Vec::new(),
++        inline_textures: Vec::new(),
++        inline_buffers: Vec::new(),
+     }
+ }
+ 
+@@ -18592,6 +18660,10 @@ mod tests {
+                 render_area: Some([10, 20, 60, 70]),
+                 prefer_own_inputs: true,
+                 used_colors: Some(0b11),
++                inline_discard_ok: true,
++                inline_pipelines: vec![1, 2],
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             }
+         );
+         let mixed_unbounded = [set_pipe(1), draw(), set_pipe(2), draw(), end.clone()].concat();
+@@ -18601,6 +18673,10 @@ mod tests {
+                 render_area: None,
+                 prefer_own_inputs: true,
+                 used_colors: Some(0b01),
++                inline_discard_ok: true,
++                inline_pipelines: vec![1, 2],
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             }
+         );
+         let bound_without_draw = [set_pipe(1), draw(), set_pipe(2), end.clone()].concat();
+@@ -18610,6 +18686,10 @@ mod tests {
+                 render_area: None,
+                 prefer_own_inputs: false,
+                 used_colors: Some(0b01),
++                inline_discard_ok: true,
++                inline_pipelines: vec![1, 2],
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             }
+         );
+         // Draw with an unresolved pipeline, or with no pipeline bound yet, stays conservative.
+@@ -18620,6 +18700,10 @@ mod tests {
+                 render_area: None,
+                 prefer_own_inputs: false,
+                 used_colors: None,
++                inline_discard_ok: true,
++                inline_pipelines: vec![1, 99],
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             }
+         );
+         let draw_without_pipe = [draw(), end.clone()].concat();
+@@ -18629,6 +18713,10 @@ mod tests {
+                 render_area: None,
+                 prefer_own_inputs: false,
+                 used_colors: None,
++                inline_discard_ok: true,
++                inline_pipelines: Vec::new(),
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             }
+         );
+         // Drawless pass uses no colour attachments.
+@@ -18638,6 +18726,10 @@ mod tests {
+                 render_area: None,
+                 prefer_own_inputs: false,
+                 used_colors: Some(0),
++                inline_discard_ok: true,
++                inline_pipelines: Vec::new(),
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
+             }
+         );
+         // Store-action change / ICB / tile dispatch invalidates used_colors as well as scissor.
+@@ -18655,7 +18747,55 @@ mod tests {
+                 render_area: None,
+                 prefer_own_inputs: false,
+                 used_colors: None,
++                inline_discard_ok: false,
++                inline_pipelines: Vec::new(),
++                inline_textures: Vec::new(),
++                inline_buffers: Vec::new(),
++            }
++        );
++        // Inline discard collects deduplicated resources and rejects barriers, heap use, writes, ICB, and truncation.
++        let tex_op = op(
++            RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
++            RgfxOpSetFragmentTexture {
++                texture_obj_id: 77,
++                index: 3,
++            }
++            .as_bytes(),
++        );
++        let buf_op = op(
++            RGFX_OP_RENDER_SET_VERTEX_BUFFER,
++            RgfxOpSetVertexBuffer {
++                buffer_obj_id: 88,
++                offset: 0,
++                index: 0,
+             }
++            .as_bytes(),
+         );
++        let with_res = [
++            set_pipe(1),
++            tex_op.clone(),
++            tex_op.clone(),
++            buf_op.clone(),
++            draw(),
++            end.clone(),
++        ]
++        .concat();
++        let h = render_pass_hints(&with_res, |_| (false, Some(0b01)));
++        assert!(h.inline_discard_ok);
++        assert_eq!(h.inline_pipelines, vec![1]);
++        assert_eq!(h.inline_textures, vec![77]);
++        assert_eq!(h.inline_buffers, vec![88]);
++
++        let with_barrier = [set_pipe(1), op(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE, &[0; 24]), draw(), end.clone()].concat();
++        assert!(!render_pass_hints(&with_barrier, |_| (false, Some(0b01))).inline_discard_ok);
++
++        let with_heap = [set_pipe(1), op(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_USE_HEAPS, &[0; 8]), draw(), end.clone()].concat();
++        assert!(!render_pass_hints(&with_heap, |_| (false, Some(0b01))).inline_discard_ok);
++
++        let with_icb = [set_pipe(1), op(RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER, &[0; 24]), end.clone()].concat();
++        assert!(!render_pass_hints(&with_icb, |_| (false, Some(0b01))).inline_discard_ok);
++
++        let unterminated = [set_pipe(1), draw()].concat();
++        assert!(!render_pass_hints(&unterminated, |_| (false, Some(0b01))).inline_discard_ok);
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 3f33706343e8422151003c8019e81c19dfa01fd7..9474e7bce1b73b6ca95fb75e644e0f92bbdc28e7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -221,6 +221,240 @@ pub(super) fn classify_pass_op(tag: u16, payload: &[u8]) -> PassOp {
+     }
+ }
+ 
++/// Inspects render op `tag` (with `payload`) for inline `Memoryless` store discarding, collecting
++/// every referenced pipeline, texture, and buffer ID into the deduplicated lists. Returns `false`
++/// on any op that may trigger a mid-pass barrier, late store/resolve change, indirect command
++/// buffer, tile dispatch, mesh/tessellation draw, heap use, resource write, or malformed payload.
++pub(super) fn collect_inline_discard_op(
++    tag: u16,
++    payload: &[u8],
++    pipelines: &mut Vec<u64>,
++    textures: &mut Vec<u64>,
++    buffers: &mut Vec<u64>,
++) -> bool {
++    fn push_id(out: &mut Vec<u64>, id: u64) {
++        if id != 0 && !out.contains(&id) {
++            out.push(id);
++        }
++    }
++    fn head<T: FromBytes>(payload: &[u8]) -> Option<T> {
++        T::read_from_prefix(payload).ok().map(|(t, _)| t)
++    }
++    fn run<H, E: FromBytes>(payload: &[u8], count: u64) -> Option<impl Iterator<Item = E>> {
++        let count = usize::try_from(count).ok()?;
++        let stride = size_of::<E>();
++        let tail = payload.get(size_of::<H>()..)?;
++        if count > tail.len() / stride {
++            return None;
++        }
++        Some(
++            tail.chunks_exact(stride)
++                .take(count)
++                .filter_map(|e| E::read_from_bytes(e).ok()),
++        )
++    }
++    fn collect_resources<H: FromBytes>(
++        payload: &[u8],
++        usage: impl Fn(&H) -> u64,
++        count: impl Fn(&H) -> u64,
++        textures: &mut Vec<u64>,
++        buffers: &mut Vec<u64>,
++    ) -> bool {
++        let Some(m) = head::<H>(payload) else {
++            return false;
++        };
++        // Only MTLResourceUsageRead (bit 0) or 0 is allowed.
++        if usage(&m) & !1 != 0 {
++            return false;
++        }
++        let Some(entries) = run::<H, RgfxResourceBinding>(payload, count(&m)) else {
++            return false;
++        };
++        for e in entries {
++            match e.kind {
++                RGFX_RESOURCE_KIND_NONE => {}
++                RGFX_RESOURCE_KIND_TEXTURE => push_id(textures, e.obj_id),
++                RGFX_RESOURCE_KIND_BUFFER => push_id(buffers, e.obj_id),
++                _ => return false,
++            }
++        }
++        true
++    }
++    match tag {
++        RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
++            let Some(m) = head::<RgfxOpSetRenderPipelineState>(payload) else {
++                return false;
++            };
++            push_id(pipelines, m.pipeline_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE => {
++            let Some(m) = head::<RgfxOpSetFragmentTexture>(payload) else {
++                return false;
++            };
++            push_id(textures, m.texture_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_TEXTURES => {
++            let Some(m) = head::<RgfxOpSetVertexTextures>(payload) else {
++                return false;
++            };
++            let Some(entries) = run::<RgfxOpSetVertexTextures, RgfxTextureBinding>(payload, m.range_length) else {
++                return false;
++            };
++            for e in entries {
++                push_id(textures, e.texture_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES => {
++            let Some(m) = head::<RgfxOpSetFragmentTextures>(payload) else {
++                return false;
++            };
++            let Some(entries) = run::<RgfxOpSetFragmentTextures, RgfxTextureBinding>(payload, m.range_length) else {
++                return false;
++            };
++            for e in entries {
++                push_id(textures, e.texture_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_BUFFER => {
++            let Some(m) = head::<RgfxOpSetVertexBuffer>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_BUFFER => {
++            let Some(m) = head::<RgfxOpSetFragmentBuffer>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_BUFFERS => {
++            let Some(m) = head::<RgfxOpSetVertexBuffers>(payload) else {
++                return false;
++            };
++            let Some(entries) = run::<RgfxOpSetVertexBuffers, RgfxBufferBinding>(payload, m.range_length) else {
++                return false;
++            };
++            for e in entries {
++                push_id(buffers, e.buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_VERTEX_BUFFERS_ATTRIBUTE_STRIDES => {
++            let Some(m) = head::<RgfxOpSetVertexBuffersAttributeStrides>(payload) else {
++                return false;
++            };
++            let Some(entries) = run::<RgfxOpSetVertexBuffersAttributeStrides, RgfxBufferStrideBinding>(payload, m.range_length) else {
++                return false;
++            };
++            for e in entries {
++                push_id(buffers, e.buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS => {
++            let Some(m) = head::<RgfxOpSetFragmentBuffers>(payload) else {
++                return false;
++            };
++            let Some(entries) = run::<RgfxOpSetFragmentBuffers, RgfxBufferBinding>(payload, m.range_length) else {
++                return false;
++            };
++            for e in entries {
++                push_id(buffers, e.buffer_obj_id);
++            }
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES => {
++            let Some(m) = head::<RgfxOpDrawIndexedPrimitives>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.index_buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES => {
++            let Some(m) = head::<RgfxOpDrawIndexedPrimitivesInstances>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.index_buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE => {
++            let Some(m) = head::<RgfxOpDrawIndexedPrimitivesBase>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.index_buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT => {
++            let Some(m) = head::<RgfxOpDrawPrimitivesIndirect>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.indirect_buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT => {
++            let Some(m) = head::<RgfxOpDrawIndexedPrimitivesIndirect>(payload) else {
++                return false;
++            };
++            push_id(buffers, m.index_buffer_obj_id);
++            push_id(buffers, m.indirect_buffer_obj_id);
++            true
++        }
++        RGFX_OP_RENDER_USE_RESOURCES => collect_resources(
++            payload,
++            |m: &RgfxOpUseResources| m.usage,
++            |m: &RgfxOpUseResources| m.count,
++            textures,
++            buffers,
++        ),
++        RGFX_OP_RENDER_USE_RESOURCES_STAGES => collect_resources(
++            payload,
++            |m: &RgfxOpUseResourcesStages| m.usage,
++            |m: &RgfxOpUseResourcesStages| m.count,
++            textures,
++            buffers,
++        ),
++        RGFX_OP_RENDER_DRAW_PRIMITIVES
++        | RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
++        | RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE
++        | RGFX_OP_RENDER_SET_VIEWPORT
++        | RGFX_OP_RENDER_SET_VIEWPORTS
++        | RGFX_OP_RENDER_SET_SCISSOR_RECT
++        | RGFX_OP_RENDER_SET_SCISSOR_RECTS
++        | RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE
++        | RGFX_OP_RENDER_SET_CULL_MODE
++        | RGFX_OP_RENDER_SET_FRONT_FACING_WINDING
++        | RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE
++        | RGFX_OP_RENDER_SET_DEPTH_CLIP_MODE_SPI
++        | RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE
++        | RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_MODE
++        | RGFX_OP_RENDER_SET_VERTEX_AMPLIFICATION_COUNT
++        | RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET
++        | RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET
++        | RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET_ATTRIBUTE_STRIDE
++        | RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES
++        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES
++        | RGFX_OP_RENDER_SET_VERTEX_SAMPLER_STATES_LOD_CLAMPS
++        | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES_LOD_CLAMPS
++        | RGFX_OP_RENDER_SET_ALPHA_TEST_REFERENCE_VALUE
++        | RGFX_OP_RENDER_SET_LINE_WIDTH
++        | RGFX_OP_RENDER_SET_POINT_SIZE
++        | RGFX_OP_RENDER_SET_BLEND_COLOR_RED
++        | RGFX_OP_RENDER_SET_DEPTH_BIAS
++        | RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED
++        | RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED
++        | RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE
++        | RGFX_OP_RENDER_SET_DEPTH_CLEARED
++        | RGFX_OP_RENDER_SET_STENCIL_CLEARED => true,
++        _ => false,
++    }
++}
++
+ /// Whether render op `tag` draws (or dispatches its tiles, or executes an indirect command
+ /// buffer): one dropped while a slot of its encoder's state holds an object whose create the
+ /// host refused ([`refused`]).

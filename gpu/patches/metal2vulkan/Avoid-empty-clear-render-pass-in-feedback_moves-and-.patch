@@ -1,0 +1,520 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:56:25 +0400
+Subject: [PATCH] Avoid empty clear render pass in feedback_moves and add
+ prepare_inline_discard
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |   2 +-
+ .../src/render_encoder.rs                     | 371 +++++++++++++++++-
+ .../src/tests/pass_barriers.rs                |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    |   3 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 5 files changed, 370 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index dd0c7e8fad7a1ae1425c9863eaf02bd62d13072f..8576b46a678069e37d796db2a6825edfcae16423 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1372,7 +1372,7 @@ impl Pass {
+     }
+ 
+     /// Every attachment, the stencil attachment where the depth attachment shares its image too.
+-    fn each_target(&self) -> impl Iterator<Item = &Target> {
++    pub(crate) fn each_target(&self) -> impl Iterator<Item = &Target> {
+         (self.colors.iter().flatten())
+             .chain(&self.planes)
+             .chain(&self.depth)
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index cef565bc6e3bb7aa55d4ea03e2b3634796517ae6..70fad972ec43d8cba43f41cde4fa30a63ab73feb 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1471,6 +1471,9 @@ pub struct RenderCommandEncoder {
+     command: vk::CommandBuffer,
+     /// The memoryless stores that can be omitted if the pass ends uninterrupted.
+     discard: crate::pass::DiscardMask,
++    /// Verified single-sample inline dynamic pass whose memoryless stores may be omitted without
++    /// a secondary command buffer (no interruption can occur after pre-flushing before begin).
++    inline_discard: bool,
+     /// The first rendering's draws are recording in a secondary.
+     secondary: bool,
+     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
+@@ -1735,6 +1738,7 @@ impl CommandBuffer {
+             building: Some(building),
+             command,
+             discard,
++            inline_discard: false,
+             secondary: false,
+             tables,
+             memoryless: false,
+@@ -4219,6 +4223,7 @@ impl RenderCommandEncoder {
+         later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))?;
+         // A late override can request StoreAndMultisampleResolve even after a draw.
+         self.discard = crate::pass::DiscardMask::EMPTY;
++        self.inline_discard = false;
+         Ok(())
+     }
+ 
+@@ -4230,6 +4235,7 @@ impl RenderCommandEncoder {
+         later_store(action, self.pass.depth.as_ref())?;
+         if self.pass.depth.is_some() {
+             self.discard = crate::pass::DiscardMask::EMPTY;
++            self.inline_discard = false;
+         }
+         Ok(())
+     }
+@@ -4242,6 +4248,7 @@ impl RenderCommandEncoder {
+         later_store(action, self.pass.stencil.as_ref())?;
+         if self.pass.stencil.is_some() {
+             self.discard = crate::pass::DiscardMask::EMPTY;
++            self.inline_discard = false;
+         }
+         Ok(())
+     }
+@@ -4639,6 +4646,231 @@ impl RenderCommandEncoder {
+         })
+     }
+ 
++    /// Verifies that every draw in this pass can run inline on dynamic rendering without
++    /// interrupting the rendering instance, pre-flushes any required `over`, `away`, and heap-alias
++    /// barriers ahead of `begin`, and enables omitting discardable `Memoryless` stores (and
++    /// keeping `render_area_hint`) without a secondary command buffer.
++    ///
++    /// Returns `Ok(true)` when inline discarding is armed, or `Ok(false)` with no side effects
++    /// when any precondition is not met.
++    pub fn prepare_inline_discard(
++        &mut self,
++        pipelines: &[&RenderPipelineState],
++        textures: &[&Texture],
++        buffers: &[&Buffer],
++    ) -> Result<bool, Error> {
++        if self.begun || self.secondary || self.discard.is_empty() {
++            return Ok(false);
++        }
++        if self.pass.objects.is_some()
++            || self.pass.samples != vk::SampleCountFlags::TYPE_1
++            || self.pass.depth.is_some()
++            || self.pass.stencil.is_some()
++            || self.pass.resolving
++            || !self.pass.planes.is_empty()
++            || self.visibility.is_some()
++            || !self.core.tile_reads(1)
++        {
++            return Ok(false);
++        }
++        if (self.pass.colors.iter().flatten())
++            .any(|t| t.stand_in.is_some() || t.ycbcr.is_some())
++        {
++            return Ok(false);
++        }
++        let copies_over = self.building().copies_over();
++        if copies_over && self.declared.copied > 0 {
++            return Ok(false);
++        }
++        let has_copied_tex = copies_over
++            && textures
++                .iter()
++                .any(|&t| over::copied(Some(TextureObject::object(t))) != 0);
++        let mut has_rows = false;
++        for p in pipelines {
++            let compiled = &p.inner.compiled;
++            let draws = &compiled.draws;
++            if draws.reads_unbound
++                || draws.writes_unbound
++                || draws.patches
++                || compiled.mesh.is_some()
++                || !draws.stored.is_empty()
++                || !draws.planes_fetched.is_empty()
++                || draws.buffers.iter().any(|&(_, _, acc, _)| acc.writes())
++                || draws.textures.iter().any(|&(_, _, acc)| acc.writes())
++            {
++                return Ok(false);
++            }
++            if has_copied_tex && !draws.rows.is_empty() {
++                has_rows = true;
++            }
++            for &color in &draws.fetched {
++                if draws.in_place_colors.binary_search(&color).is_err() {
++                    return Ok(false);
++                }
++                let Some(target) = self.pass.colors.get(color as usize).and_then(Option::as_ref)
++                else {
++                    return Ok(false);
++                };
++                let held = target.texture.emulation();
++                let fmt = target.texture.descriptor().pixel_format;
++                let ok = target.stand_in.is_none()
++                    && target.attachment.aspects == vk::ImageAspectFlags::COLOR
++                    && (matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
++                        || (held == FormatEmulation::ExtendedRangeUnorm
++                            && fmt == crate::PixelFormat::RGB10A82PXR10)
++                        || matches!(
++                            fmt,
++                            crate::PixelFormat::BGR10XR
++                                | crate::PixelFormat::BGR10XRSRGB
++                                | crate::PixelFormat::BGRA10XR
++                        ));
++                if !ok {
++                    return Ok(false);
++                }
++            }
++            for &color in &draws.in_place_colors {
++                if draws.fetched.binary_search(&color).is_ok() {
++                    continue;
++                }
++                let Some(target) = self.pass.colors.get(color as usize).and_then(Option::as_ref)
++                else {
++                    return Ok(false);
++                };
++                if target.stand_in.is_some()
++                    || target.attachment.aspects != vk::ImageAspectFlags::COLOR
++                    || target.texture.emulation() != FormatEmulation::Direct
++                {
++                    return Ok(false);
++                }
++            }
++        }
++        if has_rows {
++            return Ok(false);
++        }
++        let vertex_waits_free = {
++            let unseen = self.building().unseen();
++            if unseen.vertices_wait() {
++                true
++            } else {
++                let any_vertex_risk = pipelines.iter().any(|p| {
++                    let draws = &p.inner.compiled.draws;
++                    draws.vertex_writes || draws.vertex_textures
++                });
++                let any_linked = unseen.placed()
++                    && (buffers
++                        .iter()
++                        .any(|&b| BufferObject::object(b).placement().is_some_and(|p| p.linked()))
++                        || textures.iter().any(|&t| {
++                            TextureObject::object(t)
++                                .placement()
++                                .is_some_and(|p| p.linked())
++                        }));
++                !any_vertex_risk && !any_linked
++            }
++        };
++        if !vertex_waits_free {
++            return Ok(false);
++        }
++        for &tex in textures {
++            let bytes = TextureObject::object(tex).texel_bytes_in();
++            if self.pass.targets().any(|t| bytes.meet(&t.texture)) {
++                return Ok(false);
++            }
++        }
++        // All fallible preconditions passed; pre-flush any pre-pass barriers now while `!self.begun`.
++        if copies_over || self.core.counters.live(Gauge::ManagedOvers) > 0 {
++            let mut backs = Vec::new();
++            let copies = if copies_over {
++                let reached = textures
++                    .iter()
++                    .map(|&t| (Reached::Texture(TextureObject::object(t)), Access::Read))
++                    .chain(
++                        buffers
++                            .iter()
++                            .map(|&b| (Reached::Buffer(b.span()), Access::Read)),
++                    );
++                self.building().overs_owed(reached, false)
++            } else {
++                over::Copies::default()
++            };
++            if self.core.counters.live(Gauge::ManagedOvers) > 0 {
++                let building = self.building();
++                for &buffer in buffers {
++                    if buffer.managed_overs().is_some() {
++                        building.managed_reach(buffer, &mut backs);
++                    }
++                }
++            }
++            if !copies.is_empty() || !backs.is_empty() {
++                self.overs_between(copies, backs)?;
++            }
++        }
++        if self.core.heap_ids.any_linked() {
++            let met = self.away.met();
++            self.move_images(&met)?;
++            let mut moves = Vec::new();
++            let mut over = false;
++            {
++                let all = textures
++                    .iter()
++                    .map(|&t| (TextureObject::object(t).placement(), Access::Read))
++                    .chain(
++                        buffers
++                            .iter()
++                            .map(|&b| (BufferObject::object(b).placement(), Access::Read)),
++                    );
++                let building = self.building();
++                let uses = building.heap_uses(all);
++                if !uses.is_empty() {
++                    moves = building.aliases(&uses, true)?;
++                    over = building.takes_over(&uses);
++                    if over {
++                        let all_moved = textures
++                            .iter()
++                            .map(|&t| (TextureObject::object(t).placement(), Access::Read))
++                            .chain(
++                                buffers
++                                    .iter()
++                                    .map(|&b| (BufferObject::object(b).placement(), Access::Read)),
++                            );
++                        building.heap_uses_moved(all_moved);
++                    }
++                }
++            }
++            let pass = &self.pass;
++            moves.retain(|m| !pass.targets().any(|t| t.attachment.image == m.image));
++            if !moves.is_empty() || over {
++                self.shadows_written();
++                self.interrupt(false, |building, core, _| {
++                    let command = building.current_command()?;
++                    // SAFETY: `!self.begun`, recording outside rendering; command buffer retains
++                    // every texture it uses until retirement.
++                    unsafe {
++                        alias::record(
++                            &core.device,
++                            command,
++                            &moves,
++                            Metric::OtherBarriers,
++                            &mut |m| building.count(m),
++                        )
++                    };
++                    building.unordered().clear();
++                    Ok(())
++                })?;
++            }
++        }
++        let met = self.away.met();
++        self.move_images(&met)?;
++        let owed = self
++            .away
++            .owed(textures.iter().map(|&t| TextureObject::object(t)));
++        self.move_images(&away::barriers(&owed))?;
++        self.away.moved(owed);
++        self.inline_discard = true;
++        Ok(true)
++    }
++
+     /// Moves each image of `moves` whole to the feedback layout: the rendering ends, one barrier
+     /// orders every earlier command before every later one and moves them, and the rendering
+     /// begins again with their attachments in that layout. Before the rendering began, the moves
+@@ -4647,8 +4879,81 @@ impl RenderCommandEncoder {
+     fn feedback_moves(&mut self, moves: Vec<Moved>) -> Result<(), Error> {
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         // Before its attachments' layouts change below, which the next begin names.
+-        if (moves.iter()).any(|m| self.pass.clears(m.image)) {
+-            self.rendering();
++        let clears_moved = (moves.iter()).any(|m| self.pass.clears(m.image));
++        if clears_moved {
++            let can_clear_before_feedback = !self.begun
++                && self.pass.objects.is_none()
++                && self.pass.samples == vk::SampleCountFlags::TYPE_1
++                && (self.pass.each_target())
++                    .filter(|t| {
++                        t.load == vk::AttachmentLoadOp::CLEAR
++                            && moves.iter().any(|m| m.image == t.attachment.image)
++                    })
++                    .all(|t| {
++                        can_clear_before_feedback_target(
++                            t.clear_color().is_some(),
++                            t.stand_in.is_some(),
++                            t.ycbcr.is_some(),
++                            t.writes_whole(self.pass.reach),
++                            t.attachment.volume,
++                            t.texture.descriptor().texture_type == crate::TextureType::Type3D,
++                            TextureObject::object(&t.texture)
++                                .image_usage()
++                                .contains(vk::ImageUsageFlags::TRANSFER_DST),
++                        )
++                    });
++            if can_clear_before_feedback {
++                let mut clears = Vec::new();
++                let mut pre_barriers = Vec::new();
++                for t in self.pass.each_target() {
++                    if t.load == vk::AttachmentLoadOp::CLEAR
++                        && moves.iter().any(|m| m.image == t.attachment.image)
++                    {
++                        let image = t.attachment.image;
++                        let range = t.range();
++                        let color = t.clear_color().expect("checked above");
++                        clears.push((image, range, color));
++                        pre_barriers.push(layout_barrier(
++                            image,
++                            range,
++                            vk::ImageLayout::UNDEFINED,
++                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++                        ));
++                    }
++                }
++                let core = &*self.core;
++                let building = (self.building.as_deref_mut())
++                    .expect("an encoder holds its command buffer's recording until it ends");
++                let command = building.paying_command()?;
++                building.order(command, &pre_barriers, Metric::OtherBarriers);
++                // SAFETY: `!self.begun`, recording outside rendering; each range was transitioned
++                // to `TRANSFER_DST_OPTIMAL` above, carries `TRANSFER_DST` usage, and covers the
++                // full level extent (no partial clear or 3D slice).
++                unsafe {
++                    for (image, range, color) in &clears {
++                        core.device.cmd_clear_color_image(
++                            command,
++                            *image,
++                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++                            color,
++                            &[*range],
++                        );
++                    }
++                }
++                building.unordered().clear();
++                for t in self.pass.each_target_mut() {
++                    if t.load == vk::AttachmentLoadOp::CLEAR
++                        && moves.iter().any(|m| m.image == t.attachment.image)
++                    {
++                        t.load = vk::AttachmentLoadOp::LOAD;
++                        t.at_home = false;
++                        t.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
++                    }
++                }
++                self.written_again();
++            } else {
++                self.rendering();
++            }
+         }
+         // Begin the primary with the original layouts before changing
+         // any of them for the rendering that follows the barrier.
+@@ -6628,7 +6933,7 @@ impl RenderCommandEncoder {
+         // The rendering begins at the encoder's first draw, after what that draw records outside
+         // it first. Only a draw can need a secondary. An early interruption and a pass
+         // that only clears and resolves stay inline.
+-        if !self.begun && !self.discard.is_empty() {
++        if !self.begun && !self.discard.is_empty() && !self.inline_discard {
+             // The pass's first barrier goes into the primary, ahead of the rendering.
+             self.flush_away();
+             let secondary = if let Some(objects) = &self.pass.objects {
+@@ -8624,7 +8929,10 @@ impl RenderCommandEncoder {
+         self.flush_away();
+         self.begun = true;
+         // A secondary inherits the rendering. Its primary begins it in execute_secondary.
+-        if final_store && !self.discard.is_empty() {
++        if (final_store || (self.inline_discard && self.pass.objects.is_none()))
++            && !self.discard.is_empty()
++            && !self.secondary
++        {
+             self.count_rendering();
+             let device = &self.core.device;
+             // SAFETY: the primary records inline outside rendering, the load layouts
+@@ -8772,6 +9080,10 @@ impl RenderCommandEncoder {
+                 .expect("an encoder holds its command buffer's recording until it ends");
+             return record(building, &self.core, &mut self.pass);
+         }
++        debug_assert!(
++            !self.inline_discard,
++            "inline_discard render pass must not interrupt"
++        );
+         // Without the loop, the begin again names the twin that loads every attachment, made
+         // before the rendering begins or ends here, so a failed make leaves the pass as it was.
+         if let Some(objects) = &self.pass.objects {
+@@ -10268,9 +10580,58 @@ pub(crate) fn shadow_clear_equivalent(
+         && (srgb_channels < 3 || !rgba[3].is_nan())
+ }
+ 
++/// Pure eligibility check for pre-clearing a feedback-loop color target via
++/// `vkCmdClearColorImage` before `feedback_moves` instead of starting an empty clear render pass.
++pub(crate) const fn can_clear_before_feedback_target(
++    has_clear_color: bool,
++    has_stand_in: bool,
++    has_ycbcr: bool,
++    writes_whole: bool,
++    is_volume: bool,
++    is_3d: bool,
++    has_transfer_dst: bool,
++) -> bool {
++    has_clear_color
++        && !has_stand_in
++        && !has_ycbcr
++        && writes_whole
++        && !is_volume
++        && !is_3d
++        && has_transfer_dst
++}
++
+ #[cfg(test)]
+ mod scissor_tests {
+-    use super::scissor_cells;
++    use super::{can_clear_before_feedback_target, scissor_cells};
++
++    #[test]
++    fn clear_before_feedback_rejects_unsafe_targets() {
++        assert!(can_clear_before_feedback_target(
++            true, false, false, true, false, false, true
++        ));
++        // Depth/stencil, stand-in, YCbCr, partial area, 3D volume, and transient images stay on render clear.
++        assert!(!can_clear_before_feedback_target(
++            false, false, false, true, false, false, true
++        ));
++        assert!(!can_clear_before_feedback_target(
++            true, true, false, true, false, false, true
++        ));
++        assert!(!can_clear_before_feedback_target(
++            true, false, true, true, false, false, true
++        ));
++        assert!(!can_clear_before_feedback_target(
++            true, false, false, false, false, false, true
++        ));
++        assert!(!can_clear_before_feedback_target(
++            true, false, false, true, true, false, true
++        ));
++        assert!(!can_clear_before_feedback_target(
++            true, false, false, true, false, true, true
++        ));
++        assert!(!can_clear_before_feedback_target(
++            true, false, false, true, false, false, false
++        ));
++    }
+ 
+     #[test]
+     fn a_scissor_covers_the_cells_of_all_its_pixels() {
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+index 7c767d869168eb10d09da6c4f42e515ff9245d61..e6ee960a50bca5eb4b5a967294ce1bd17db60a94 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+@@ -120,6 +120,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+     ("render_encoder.rs", "begin", Ordered::Marked),
+     ("render_encoder.rs", "end", Ordered::Marked),
+     ("render_encoder.rs", "execution_counts", Ordered::Taken),
++    ("render_encoder.rs", "feedback_moves", Ordered::Closed),
+     (
+         "render_encoder.rs",
+         "record_ycbcr_rendering",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 40ea45f5b4bdebd1fdf2b314503cb2da1b8dffb3..7c789533188aa37d32e5b202caf4ca61c177422a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8969,8 +8969,7 @@ impl TextureInner {
+         }
+     }
+ 
+-    /// For the device tests: its image's usage.
+-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    /// Its image's usage.
+     pub(crate) fn image_usage(&self) -> vk::ImageUsageFlags {
+         self.imaged().usage
+     }
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index b1798d8f35f7bfb8a527faa50ef75e5093013c60..2e50632a62c3c90fd16db12bb3af4ec82e884c33 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6591,6 +6591,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer	pu
+ method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer_with_range	pub fn execute_commands_in_buffer_with_range(&mut self, buffer: &IndirectCommandBuffer, range_buffer: &Buffer, offset: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::memory_barrier	pub fn memory_barrier(&mut self) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::pass_kept_whole	pub fn pass_kept_whole(&self) -> Option<KeptWhole>
++method	metal2vulkan-runtime::RenderCommandEncoder::prepare_inline_discard	pub fn prepare_inline_discard(&mut self, pipelines: &[&RenderPipelineState], textures: &[&Texture], buffers: &[&Buffer]) -> Result<bool, Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_alpha_test_reference_value	pub fn set_alpha_test_reference_value(&mut self, value: f32)
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_blend_color	pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32)
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_color_store_action	pub fn set_color_store_action(&mut self, action: StoreAction, index: usize) -> Result<(), Error>
