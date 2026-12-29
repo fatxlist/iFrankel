@@ -184,6 +184,113 @@ class ParseBenchLogTest(unittest.TestCase):
             self.assertIn("missing file:", res_cmp.stdout)
             self.assertIn("n/a", res_cmp.stdout)
 
+    def test_wave12_telemetry_m2v_pipe_and_cache_modes(self):
+        wave_log = """\
+the display: active presentation backend: ahb
+the display: 60 frames to the app in 1.00 s (60 presents asked, 60 released, 0 dropped, 0 waits for release, 3 held), ahb_peak 4
+the display: 60 frames to the app in 1.00 s (60 presents asked, 60 released, 0 dropped, 0 waits for release, 2 held), ahb_peak 6
+display link: skipped 5 (late 2, superseded 3), unlatched 1 in 2.00 s
+display link: skipped 4 (late 1, superseded 3), unlatched 2 in 3.00 s
+AHB waits in 2.00 s: acquire=10 (retries=3, max=4.50 ms), wait_for_fences=7 (max=2.25 ms), release_poll=5 (max=1.10 ms)
+AHB waits in 3.00 s: acquire=20 (retries=1, max=6.75 ms), wait_for_fences=8 (max=1.50 ms), release_poll=4 (max=3.20 ms)
+m2v-pipe: mono_ms=100 kind=render hit=0 dur_ms=14.8
+m2v-pipe: mono_ms=120 kind=render hit=1 dur_ms=0.6
+m2v-pipe: mono_ms=150 kind=compute hit=0 dur_ms=22.4
+reims-vgpu: degradation counts: rt-translations 100, rt-translations-loaded 95, rt-pipelines-created 20, rt-pipeline-cache-hits 17, rt-pipeline-cache-misses 3, rt-creations-before-seed 0, rt-first-use-waits 4, rt-texture-block-sparse-blocks-most 12, rt-texture-block-sparse-bytes-most 65536
+"""
+        half_warm_log = """\
+the display: 60 frames to the app in 1.00 s (60 presents asked, 60 released, 0 dropped, 0 waits for release, 3 held), ahb_peak 3
+m2v-pipe: mono_ms=200 kind=render hit=0 dur_ms=9.2
+reims-vgpu: degradation counts: rt-translations 200, rt-translations-loaded 180, rt-pipelines-created 120, rt-pipeline-cache-hits 20, rt-pipeline-cache-misses 80, rt-creations-before-seed 15, rt-first-use-waits 9, rt-texture-block-sparse-blocks-most 4, rt-texture-block-sparse-bytes-most 16384
+"""
+        cold_log = """\
+the display: 60 frames to the app in 1.00 s (60 presents asked, 60 released, 0 dropped, 0 waits for release, 3 held)
+reims-vgpu: degradation counts: rt-translations 1200, rt-translations-loaded 0, rt-pipelines-created 800, rt-pipeline-cache-hits 0, rt-pipeline-cache-misses 800
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            warm_path = self._write(tmp, "warm.log", wave_log)
+            half_path = self._write(tmp, "half.log", half_warm_log)
+            cold_path = self._write(tmp, "cold.log", cold_log)
+
+            warm = parse_bench_log.parse_gpu_log(warm_path)
+            self.assertEqual(warm["presentation_backends"], ["ahb"])
+            self.assertEqual(warm["ahb_peak"], 6)
+            self.assertEqual(warm["display_link"]["skipped"], 9)
+            self.assertEqual(warm["display_link"]["late"], 3)
+            self.assertEqual(warm["display_link"]["superseded"], 6)
+            self.assertEqual(warm["display_link"]["unlatched"], 3)
+            self.assertAlmostEqual(warm["display_link"]["secs"], 5.0)
+            self.assertEqual(warm["ahb_waits"]["acquire"], 30)
+            self.assertEqual(warm["ahb_waits"]["acquire_retries"], 4)
+            self.assertAlmostEqual(warm["ahb_waits"]["acquire_max_ms"], 6.75)
+            self.assertEqual(warm["ahb_waits"]["wait_for_fences"], 15)
+            self.assertAlmostEqual(warm["ahb_waits"]["wait_for_fences_max_ms"], 2.25)
+            self.assertEqual(warm["ahb_waits"]["release_poll"], 9)
+            self.assertAlmostEqual(warm["ahb_waits"]["release_poll_max_ms"], 3.20)
+            self.assertEqual(warm["m2v_pipe"]["count"], 3)
+            self.assertEqual(warm["m2v_pipe"]["misses"], 2)
+            self.assertAlmostEqual(warm["m2v_pipe"]["max_dur_ms"], 22.4)
+            self.assertAlmostEqual(warm["pipeline_cache_hit_rate"], 85.0)
+            self.assertEqual(warm["cache_mode"], "TRUE_WARM")
+
+            res = self._run(str(warm_path))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Presentation backend: ahb", res.stdout)
+            self.assertIn("AHB peak: 6", res.stdout)
+            self.assertIn("Display link: skipped=9 (late=3, superseded=6) unlatched=3 in 5.00 s", res.stdout)
+            self.assertIn("AHB waits (5.00 s): acquire=30 (retries=4, max=6.75 ms)", res.stdout)
+            self.assertIn("m2v-pipe: count=3 misses=2 max_dur_ms=22.4", res.stdout)
+            self.assertIn("Cache mode: TRUE_WARM", res.stdout)
+            self.assertIn("Pipeline cache hit-rate: 85.0% (17/20)", res.stdout)
+            self.assertIn("rt-pipeline-cache-hits: 17", res.stdout)
+            self.assertIn("rt-pipeline-cache-misses: 3", res.stdout)
+            self.assertIn("rt-creations-before-seed: 0", res.stdout)
+            self.assertIn("rt-first-use-waits: 4", res.stdout)
+            self.assertIn("rt-texture-block-sparse-blocks-most: 12", res.stdout)
+            self.assertIn("rt-texture-block-sparse-bytes-most: 65536", res.stdout)
+
+            res_cmp = self._run("--compare", str(half_path), str(warm_path))
+            self.assertEqual(res_cmp.returncode, 0, res_cmp.stderr)
+            self.assertIn("cache mode: base=HALF_WARM_REPLAY cand=TRUE_WARM", res_cmp.stdout)
+            self.assertIn("pipeline cache hit-rate %", res_cmp.stdout)
+            self.assertIn("+65.0pp", res_cmp.stdout)  # 20.0% -> 85.0%
+            self.assertIn("rt-creations-before-seed", res_cmp.stdout)
+            self.assertIn("rt-first-use-waits", res_cmp.stdout)
+            self.assertIn("rt-texture-block-sparse-blocks-most", res_cmp.stdout)
+            self.assertIn("rt-texture-block-sparse-bytes-most", res_cmp.stdout)
+            self.assertIn("ahb_peak", res_cmp.stdout)
+            self.assertIn("m2v-pipe count", res_cmp.stdout)
+
+            cold = parse_bench_log.parse_gpu_log(cold_path)
+            self.assertEqual(cold["cache_mode"], "COLD")
+
+        # Direct heuristic edge cases.
+        self.assertIsNone(parse_bench_log.classify_cache_mode({}))
+        self.assertEqual(
+            parse_bench_log.classify_cache_mode(
+                {"rt-translations": 1500, "rt-pipeline-cache-hits": 2, "rt-pipeline-cache-misses": 500}
+            ),
+            "COLD",
+        )
+        self.assertEqual(
+            parse_bench_log.classify_cache_mode(
+                {"rt-translations": 10, "rt-translations-loaded": 10,
+                 "rt-pipeline-cache-hits": 95, "rt-pipeline-cache-misses": 5,
+                 "rt-creations-before-seed": 2}
+            ),
+            "HALF_WARM_REPLAY",
+        )
+        self.assertEqual(
+            parse_bench_log.classify_cache_mode({}, precompile_seen=True),
+            "HALF_WARM_REPLAY",
+        )
+        self.assertEqual(
+            parse_bench_log.classify_cache_mode(
+                {"rt-translations": 5, "rt-pipeline-cache-hits": 100, "rt-pipeline-cache-misses": 0}
+            ),
+            "TRUE_WARM",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

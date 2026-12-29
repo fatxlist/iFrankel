@@ -19,6 +19,22 @@ DISPLAY_RE = re.compile(
     r"\((\d+) presents asked, (\d+) released, (\d+) dropped, "
     r"(\d+) waits for release, (\d+) held\)"
 )
+AHB_PEAK_RE = re.compile(r"the display:.*,\s*ahb_peak\s+(\d+)")
+PRESENTATION_BACKEND_RE = re.compile(
+    r"the display: active presentation backend:\s*(\S+)"
+)
+DISPLAY_LINK_SKIP_RE = re.compile(
+    r"display link: skipped (\d+) \(late (\d+), superseded (\d+)\), "
+    r"unlatched (\d+) in ([0-9.]+) s"
+)
+AHB_WAITS_RE = re.compile(
+    r"AHB waits in ([0-9.]+) s: acquire=(\d+) \(retries=(\d+), max=([0-9.]+) ms\), "
+    r"wait_for_fences=(\d+) \(max=([0-9.]+) ms\), release_poll=(\d+) \(max=([0-9.]+) ms\)"
+)
+M2V_PIPE_RE = re.compile(r"\bm2v-pipe:\s*(.*)")
+M2V_HIT_RE = re.compile(r"\bhit=(\d+)")
+M2V_DUR_RE = re.compile(r"\bdur_ms=([0-9.]+)")
+PRECOMPILE_CLUE_RE = re.compile(r"\bprecompile\b", re.IGNORECASE)
 LIVE_REFRESH_RE = re.compile(
     r"the display: live refresh ([0-9.]+) Hz \((\d+) ns\)"
     r"( deferred while idle \(keeping ([0-9.]+) Hz\))?"
@@ -49,7 +65,13 @@ CORE_DEGRAD_KEYS = (
     "rt-translations",
     "rt-translations-loaded",
     "rt-pipelines-created",
+    "rt-pipeline-cache-hits",
+    "rt-pipeline-cache-misses",
+    "rt-creations-before-seed",
+    "rt-first-use-waits",
     "rt-textures-most",
+    "rt-texture-block-sparse-blocks-most",
+    "rt-texture-block-sparse-bytes-most",
 )
 MEM_KEY_RE = re.compile(r"(live|held|pool-bytes|memory|bytes-most)")
 
@@ -104,6 +126,33 @@ def parse_gpu_log(path, min_frames=10):
         "guest_work_errors": 0,
         "guest_work_mean_us_vals": [],
         "refresh_switches": [],
+        "presentation_backends": [],
+        "ahb_peak": None,
+        "display_link": {
+            "windows": 0,
+            "skipped": 0,
+            "late": 0,
+            "superseded": 0,
+            "unlatched": 0,
+            "secs": 0.0,
+        },
+        "ahb_waits": {
+            "windows": 0,
+            "secs": 0.0,
+            "acquire": 0,
+            "acquire_retries": 0,
+            "acquire_max_ms": 0.0,
+            "wait_for_fences": 0,
+            "wait_for_fences_max_ms": 0.0,
+            "release_poll": 0,
+            "release_poll_max_ms": 0.0,
+        },
+        "m2v_pipe": {
+            "count": 0,
+            "misses": 0,
+            "max_dur_ms": None,
+        },
+        "precompile_seen": False,
         "degradation": {},
     }
     if err is not None:
@@ -126,6 +175,40 @@ def parse_gpu_log(path, min_frames=10):
                 result["max_held"] = held
             if frames >= min_frames and secs > 0:
                 result["fps_values"].append(frames / secs)
+        elif m := PRESENTATION_BACKEND_RE.search(line):
+            backend = m[1]
+            if backend not in result["presentation_backends"]:
+                result["presentation_backends"].append(backend)
+        elif m := DISPLAY_LINK_SKIP_RE.search(line):
+            dl = result["display_link"]
+            dl["windows"] += 1
+            dl["skipped"] += int(m[1])
+            dl["late"] += int(m[2])
+            dl["superseded"] += int(m[3])
+            dl["unlatched"] += int(m[4])
+            dl["secs"] += float(m[5])
+        elif m := AHB_WAITS_RE.search(line):
+            aw = result["ahb_waits"]
+            aw["windows"] += 1
+            aw["secs"] += float(m[1])
+            aw["acquire"] += int(m[2])
+            aw["acquire_retries"] += int(m[3])
+            aw["acquire_max_ms"] = max(aw["acquire_max_ms"], float(m[4]))
+            aw["wait_for_fences"] += int(m[5])
+            aw["wait_for_fences_max_ms"] = max(aw["wait_for_fences_max_ms"], float(m[6]))
+            aw["release_poll"] += int(m[7])
+            aw["release_poll_max_ms"] = max(aw["release_poll_max_ms"], float(m[8]))
+        elif m := M2V_PIPE_RE.search(line):
+            body = m[1]
+            mp = result["m2v_pipe"]
+            mp["count"] += 1
+            if hm := M2V_HIT_RE.search(body):
+                if int(hm[1]) == 0:
+                    mp["misses"] += 1
+            if dm := M2V_DUR_RE.search(body):
+                dur = float(dm[1])
+                if mp["max_dur_ms"] is None or dur > mp["max_dur_ms"]:
+                    mp["max_dur_ms"] = dur
         elif m := LIVE_REFRESH_RE.search(line):
             hz = float(m[1])
             deferred = bool(m[3])
@@ -157,8 +240,19 @@ def parse_gpu_log(path, min_frames=10):
             if snap:
                 result["degradation"] = snap
 
+        if m := AHB_PEAK_RE.search(line):
+            peak = int(m[1])
+            if result["ahb_peak"] is None or peak > result["ahb_peak"]:
+                result["ahb_peak"] = peak
+        if PRECOMPILE_CLUE_RE.search(line):
+            result["precompile_seen"] = True
+
     result["fps"] = summarize(result["fps_values"])
     result["stp"] = summarize(result["stp_values"])
+    result["pipeline_cache_hit_rate"] = pipeline_cache_hit_rate(result["degradation"])
+    result["cache_mode"] = classify_cache_mode(
+        result["degradation"], precompile_seen=result["precompile_seen"]
+    )
     return result
 
 
@@ -232,6 +326,73 @@ def select_degrad_highlights(degrad):
     return items
 
 
+def pipeline_cache_hit_rate(degrad):
+    """Return pipeline cache hit rate percentage (0.0-100.0), or None if no lookups."""
+    hits = degrad.get("rt-pipeline-cache-hits")
+    misses = degrad.get("rt-pipeline-cache-misses")
+    if hits is None and misses is None:
+        return None
+    total = (hits or 0) + (misses or 0)
+    if total == 0:
+        return None
+    return (hits or 0) / total * 100.0
+
+
+def classify_cache_mode(degrad, precompile_seen=False):
+    """Classify shader/pipeline cache warmth from degradation counts and precompile clues.
+
+    Returns one of "COLD", "HALF_WARM_REPLAY", "TRUE_WARM", or None when no cache keys exist.
+    Heuristic:
+      - COLD: no disk translations loaded (`rt-translations-loaded` == 0), no precompile clue,
+        and either zero pipeline cache hits with activity (translations >= 50, misses > 0,
+        pipelines created >= 50, or creations-before-seed > 0), or translations >= 50 with
+        pipeline cache hit rate < 5%.
+      - TRUE_WARM: pipeline cache hit rate >= 80%, `rt-creations-before-seed` == 0, and
+        translations are either mostly loaded (>= 80% when `rt-translations-loaded` is reported)
+        or small (< 50 otherwise).
+      - HALF_WARM_REPLAY: partial warmth (disk translations loaded or precompile clue present,
+        pipeline cache hit rate < 80%, or creations happened before seed).
+    """
+    cache_keys = (
+        "rt-translations",
+        "rt-translations-loaded",
+        "rt-pipeline-cache-hits",
+        "rt-pipeline-cache-misses",
+        "rt-creations-before-seed",
+    )
+    if not any(k in degrad for k in cache_keys) and not precompile_seen:
+        return None
+
+    translations = degrad.get("rt-translations", 0)
+    loaded = degrad.get("rt-translations-loaded", 0)
+    created = degrad.get("rt-pipelines-created", 0)
+    hits = degrad.get("rt-pipeline-cache-hits", 0)
+    misses = degrad.get("rt-pipeline-cache-misses", 0)
+    before_seed = degrad.get("rt-creations-before-seed", 0)
+    hit_rate = pipeline_cache_hit_rate(degrad)
+
+    if not any((translations, loaded, created, hits, misses, before_seed)) and not precompile_seen:
+        return None
+
+    if not precompile_seen and loaded == 0:
+        if hits == 0 and (
+            translations >= 50 or misses > 0 or created >= 50 or before_seed > 0
+        ):
+            return "COLD"
+        if translations >= 50 and hit_rate is not None and hit_rate < 5.0:
+            return "COLD"
+
+    translations_warm = (
+        loaded >= translations * 0.8
+        if "rt-translations-loaded" in degrad
+        else translations < 50
+    )
+    if hit_rate is not None and hit_rate >= 80.0 and before_seed == 0 and translations_warm:
+        return "TRUE_WARM"
+
+    return "HALF_WARM_REPLAY"
+
+
 def check_cold_cache(base_degrad, cand_degrad):
     """Return warning text if rt-translations differs significantly between runs."""
     b = base_degrad.get("rt-translations")
@@ -286,6 +447,29 @@ def format_single_report(gpu, ikernel=None):
             f"  Display totals: dropped={gpu['dropped']} "
             f"waits_for_release={gpu['waits_for_release']} max_held={gpu['max_held']}"
         )
+        if gpu["presentation_backends"]:
+            lines.append(
+                f"  Presentation backend: {' -> '.join(gpu['presentation_backends'])}"
+            )
+        if gpu["ahb_peak"] is not None:
+            lines.append(f"  AHB peak: {gpu['ahb_peak']}")
+        dl = gpu["display_link"]
+        if dl["windows"]:
+            lines.append(
+                f"  Display link: skipped={dl['skipped']} "
+                f"(late={dl['late']}, superseded={dl['superseded']}) "
+                f"unlatched={dl['unlatched']} in {dl['secs']:.2f} s"
+            )
+        aw = gpu["ahb_waits"]
+        if aw["windows"]:
+            lines.append(
+                f"  AHB waits ({aw['secs']:.2f} s): acquire={aw['acquire']} "
+                f"(retries={aw['acquire_retries']}, max={aw['acquire_max_ms']:.2f} ms), "
+                f"wait_for_fences={aw['wait_for_fences']} "
+                f"(max={aw['wait_for_fences_max_ms']:.2f} ms), "
+                f"release_poll={aw['release_poll']} "
+                f"(max={aw['release_poll_max_ms']:.2f} ms)"
+            )
         if gpu["refresh_switches"]:
             sw = ", ".join(
                 f"{r['hz']:.1f} Hz (deferred, kept {r['kept_hz']:.1f} Hz)"
@@ -317,6 +501,23 @@ def format_single_report(gpu, ikernel=None):
                 f"  Guest work: samples={gpu['guest_work_samples']} "
                 f"above_copy={gpu['guest_work_bounds']} mean_cpu_us={mean_us:.0f} "
                 f"errors={gpu['guest_work_errors']}"
+            )
+
+        mp = gpu["m2v_pipe"]
+        if mp["count"]:
+            lines.append(
+                f"  m2v-pipe: count={mp['count']} misses={mp['misses']} "
+                f"max_dur_ms={_fmt_num(mp['max_dur_ms'], 1)}"
+            )
+
+        if gpu["cache_mode"]:
+            lines.append(f"  Cache mode: {gpu['cache_mode']}")
+        hit_rate = gpu.get("pipeline_cache_hit_rate")
+        if hit_rate is not None:
+            hits = gpu["degradation"].get("rt-pipeline-cache-hits", 0)
+            misses = gpu["degradation"].get("rt-pipeline-cache-misses", 0)
+            lines.append(
+                f"  Pipeline cache hit-rate: {hit_rate:.1f}% ({hits}/{hits + misses})"
             )
 
         highlights = select_degrad_highlights(gpu["degradation"])
@@ -376,52 +577,127 @@ def format_compare_report(base, cand):
         elif entry["empty"]:
             lines.append(f"  {label}: empty log (no data)")
 
+    if base.get("cache_mode") or cand.get("cache_mode"):
+        lines.append(
+            f"  cache mode: base={base.get('cache_mode') or 'n/a'} "
+            f"cand={cand.get('cache_mode') or 'n/a'}"
+        )
+
     b_fps = base.get("fps") or {}
     c_fps = cand.get("fps") or {}
     b_stp = base.get("stp") or {}
     c_stp = cand.get("stp") or {}
 
     rows = [
-        ("FPS median", b_fps.get("median"), c_fps.get("median"), 1),
-        ("FPS p5", b_fps.get("p5"), c_fps.get("p5"), 1),
-        ("FPS p95", b_fps.get("p95"), c_fps.get("p95"), 1),
-        ("FPS max", b_fps.get("max"), c_fps.get("max"), 1),
-        ("dropped", base["dropped"], cand["dropped"], 0),
-        ("waits_for_release", base["waits_for_release"], cand["waits_for_release"], 0),
-        ("max_held", base["max_held"], cand["max_held"], 0),
-        ("swap-to-pic med ms", b_stp.get("median"), c_stp.get("median"), 1),
-        ("swap-to-pic p95 ms", b_stp.get("p95"), c_stp.get("p95"), 1),
-        ("swap-to-pic max ms", b_stp.get("max"), c_stp.get("max"), 1),
-        ("timeouts", base["timeouts"], cand["timeouts"], 0),
+        ("FPS median", b_fps.get("median"), c_fps.get("median"), 1, False),
+        ("FPS p5", b_fps.get("p5"), c_fps.get("p5"), 1, False),
+        ("FPS p95", b_fps.get("p95"), c_fps.get("p95"), 1, False),
+        ("FPS max", b_fps.get("max"), c_fps.get("max"), 1, False),
+        ("dropped", base["dropped"], cand["dropped"], 0, False),
+        ("waits_for_release", base["waits_for_release"], cand["waits_for_release"], 0, False),
+        ("max_held", base["max_held"], cand["max_held"], 0, False),
+        ("swap-to-pic med ms", b_stp.get("median"), c_stp.get("median"), 1, False),
+        ("swap-to-pic p95 ms", b_stp.get("p95"), c_stp.get("p95"), 1, False),
+        ("swap-to-pic max ms", b_stp.get("max"), c_stp.get("max"), 1, False),
+        ("timeouts", base["timeouts"], cand["timeouts"], 0, False),
         (
             "rt-translations",
             base["degradation"].get("rt-translations"),
             cand["degradation"].get("rt-translations"),
             0,
+            False,
         ),
         (
             "rt-pipelines-created",
             base["degradation"].get("rt-pipelines-created"),
             cand["degradation"].get("rt-pipelines-created"),
             0,
+            False,
+        ),
+        (
+            "rt-pipeline-cache-hits",
+            base["degradation"].get("rt-pipeline-cache-hits"),
+            cand["degradation"].get("rt-pipeline-cache-hits"),
+            0,
+            False,
+        ),
+        (
+            "rt-pipeline-cache-misses",
+            base["degradation"].get("rt-pipeline-cache-misses"),
+            cand["degradation"].get("rt-pipeline-cache-misses"),
+            0,
+            False,
+        ),
+        (
+            "pipeline cache hit-rate %",
+            base.get("pipeline_cache_hit_rate"),
+            cand.get("pipeline_cache_hit_rate"),
+            1,
+            True,
+        ),
+        (
+            "rt-creations-before-seed",
+            base["degradation"].get("rt-creations-before-seed"),
+            cand["degradation"].get("rt-creations-before-seed"),
+            0,
+            False,
+        ),
+        (
+            "rt-first-use-waits",
+            base["degradation"].get("rt-first-use-waits"),
+            cand["degradation"].get("rt-first-use-waits"),
+            0,
+            False,
         ),
         (
             "rt-textures-most",
             base["degradation"].get("rt-textures-most"),
             cand["degradation"].get("rt-textures-most"),
             0,
+            False,
+        ),
+        (
+            "rt-texture-block-sparse-blocks-most",
+            base["degradation"].get("rt-texture-block-sparse-blocks-most"),
+            cand["degradation"].get("rt-texture-block-sparse-blocks-most"),
+            0,
+            False,
+        ),
+        (
+            "rt-texture-block-sparse-bytes-most",
+            base["degradation"].get("rt-texture-block-sparse-bytes-most"),
+            cand["degradation"].get("rt-texture-block-sparse-bytes-most"),
+            0,
+            False,
         ),
     ]
+    if base.get("ahb_peak") is not None or cand.get("ahb_peak") is not None:
+        rows.append(("ahb_peak", base.get("ahb_peak"), cand.get("ahb_peak"), 0, False))
+    if base["m2v_pipe"]["count"] or cand["m2v_pipe"]["count"]:
+        rows.append(("m2v-pipe count", base["m2v_pipe"]["count"], cand["m2v_pipe"]["count"], 0, False))
+        rows.append(("m2v-pipe misses", base["m2v_pipe"]["misses"], cand["m2v_pipe"]["misses"], 0, False))
+        rows.append(
+            (
+                "m2v-pipe max dur ms",
+                base["m2v_pipe"]["max_dur_ms"],
+                cand["m2v_pipe"]["max_dur_ms"],
+                1,
+                False,
+            )
+        )
 
-    header = f"  {'metric':<22} {'base':>10} {'cand':>10} {'delta':>10}"
+    header = f"  {'metric':<36} {'base':>10} {'cand':>10} {'delta':>10}"
     lines.append("")
     lines.append(header)
     lines.append("  " + "-" * (len(header) - 2))
-    for name, b_val, c_val, digits in rows:
+    for name, b_val, c_val, digits, is_pp in rows:
         b_str = _fmt_num(b_val, digits)
         c_str = _fmt_num(c_val, digits)
-        d_str = _fmt_pct_delta(b_val, c_val)
-        lines.append(f"  {name:<22} {b_str:>10} {c_str:>10} {d_str:>10}")
+        if is_pp and b_val is not None and c_val is not None:
+            d_str = f"{c_val - b_val:+.1f}pp"
+        else:
+            d_str = _fmt_pct_delta(b_val, c_val)
+        lines.append(f"  {name:<36} {b_str:>10} {c_str:>10} {d_str:>10}")
 
     warn = check_cold_cache(base["degradation"], cand["degradation"])
     if warn:
