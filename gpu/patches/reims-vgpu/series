@@ -72,3 +72,5 @@ graphics-use-hardware-sRGB-views-for-linear-RGB-disp.patch
 cmdbuf-forward-used-color-attachment-mask-to-runtime.patch
 rt_platform-remove-temporary-rt-interrupt-diagnostic.patch
 rt_ahb-track-and-report-swapchain-acquire-fence-and-.patch
+rt_platform-cap-Android-own_memory_budget-to-2-GiB-a.patch
+graphics-pause-precompile-and-throttle-background-co.patch

@@ -1,0 +1,1111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:06:25 +0400
+Subject: [PATCH] graphics: pause precompile and throttle background compiles
+ during interaction, add priority tiers
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h     |   8 +
+ crates/reims-vgpu-c/src/graphics.rs          |  20 ++
+ crates/reims-vgpu/src/graphics.rs            |  90 ++++-
+ crates/reims-vgpu/src/graphics/compile.rs    | 343 +++++++++++++++----
+ crates/reims-vgpu/src/graphics/precompile.rs | 165 ++++++++-
+ 5 files changed, 540 insertions(+), 86 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 9e934e7f695b31c881f8ff8f8bfe1d38c78ab680..a6a2d7c9d91791989468ee6b60c1b4a6135be2d3 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1733,6 +1733,14 @@ RvgStatus rvg_graphics_device_heap_texture_size(const RvgGraphicsDevice *device,
+                                                 uint8_t *answer_out,
+                                                 size_t answer_cap);
+ 
++// Marks the graphics device as handling active user interaction for at least `duration_ms`
++// milliseconds, pausing background precompile replay and throttling unpromoted compile workers.
++// NULL does nothing. On any thread: lock-free, waits for nothing, and calls back never.
++//
++// # Safety
++// `device` is NULL or a live graphics device handle.
++void rvg_graphics_device_note_interaction(RvgGraphicsDevice *device, uint32_t duration_ms);
++
+ // Registers an externally allocated dma-buf `fd` backing `[host_address, host_address + length)`
+ // so Vulkan imports reuse it directly without `/dev/udmabuf`.
+ void rvg_register_dmabuf(void *host_address, uint64_t length, int fd);
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index ccf6942fad554d65e07d8e0b5b5016e6829d4448..558191a0dba89feeddbc46f5a69b4353466f1e6a 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1967,6 +1967,26 @@ pub unsafe extern "C" fn rvg_graphics_device_heap_texture_size(
+     })
+ }
+ 
++/// Marks the graphics device as handling active user interaction for at least `duration_ms`
++/// milliseconds, pausing background precompile replay and throttling unpromoted compile workers.
++/// NULL does nothing. On any thread: lock-free, waits for nothing, and calls back never.
++///
++/// # Safety
++/// `device` is NULL or a live graphics device handle.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_device_note_interaction(
++    device: *mut RvgGraphicsDevice,
++    duration_ms: u32,
++) {
++    ffi::export(|| {
++        // SAFETY: the caller's contract.
++        let Some(d) = (unsafe { handle::get(device) }) else {
++            return;
++        };
++        d.device.note_interaction(duration_ms);
++    })
++}
++
+ /// Registers an externally allocated dma-buf `fd` backing `[host_address, host_address + length)`.
+ ///
+ /// # Safety
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index f18c1325082c8831bcd195b9f1ece06eeb6606c4..b41037ab47437bc8ddcfec0525829e5547a464d9 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -263,14 +263,16 @@ enum Replayed {
+ /// Keeps a pipeline create's form (taken when it was prepared) for the precompile replay, once
+ /// every library it names has a key; a create one of whose libraries was refused or has no key
+ /// is not kept.
+-fn keep_for_precompile<P: Platform>(form: &[u8], libraries: &[(u32, decode::KeptLibrary<P>)]) {
++fn keep_for_precompile<P: Platform>(
++    form: &[u8],
++    libraries: &[(u32, decode::KeptLibrary<P>)],
++    priority: precompile::Priority,
++) -> Option<precompile::Hash> {
+     let keys: Option<Vec<(u32, decode::LibraryKey)>> = libraries
+         .iter()
+         .map(|(at, library)| Some((*at, library.key()?)))
+         .collect();
+-    if let Some(keys) = keys {
+-        precompile::note_pipeline(form, &keys);
+-    }
++    keys.and_then(|keys| precompile::note_pipeline(form, &keys, priority))
+ }
+ 
+ pub(crate) use video_choice::rt_graphics_video;
+@@ -1068,7 +1070,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             // Before anything else of this device makes a queue or a texture on it.
+             reserve_guest_texture_ids(platform.as_ref(), &gpu_device, !config.loads_snapshot);
+             let clock = Arc::clone(&platform);
+-            let pool = CompilePool::new(Box::new(move || clock.clock().now_mono()));
++            let interaction_until_ns = Arc::new(AtomicU64::new(0));
++            let pool = CompilePool::with_interaction(
++                Box::new(move || clock.clock().now_mono()),
++                Arc::clone(&interaction_until_ns),
++            );
+             let identity = gpu_device.identity_caps();
+             // The GPU's memory heaps, summed, which size the guest's Shared pool's range below,
+             // at most the guest's RAM.
+@@ -1613,6 +1619,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                     let clock = Arc::clone(&platform);
+                     create_waits::CreateWaits::new(Box::new(move || clock.clock().now_mono()))
+                 },
++                interaction_until_ns,
++                last_present_ns: AtomicU64::new(0),
+             });
+             GraphicsControl::start_precompile(&control);
+             let cursors: Vec<Arc<HostCursor>> = (0..count)
+@@ -1890,6 +1898,15 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+         })
+     }
+ 
++    /// Marks the host as handling active user interaction for at least `duration_ms` milliseconds,
++    /// pausing background precompile replay and throttling unpromoted compile workers. Any thread;
++    /// lock-free, waits for nothing, and calls back never.
++    pub fn note_interaction(&self, duration_ms: u32) {
++        if let Some(control) = self.ending.upgrade() {
++            control.note_interaction(duration_ms);
++        }
++    }
++
+     /// Tests: asks for a piece of `length` bytes, as the pool's headroom does ([`Pool::grow`]).
+     #[cfg(any(test, feature = "testkit"))]
+     pub fn pool_grow(&self, length: u64) {
+@@ -3201,6 +3218,11 @@ struct GraphicsControl<P: ApiPlatform> {
+     /// The pipeline creates waiting for their replies, timed for the counts line
+     /// (`create_waits`): from their take ([`Self::handle_stage3`]) to their reply's post.
+     create_waits: create_waits::CreateWaits,
++    /// Monotonic deadline (ns) until which user interaction is considered active; shared with
++    /// [`Self::pool`] to throttle unpromoted background compiles and pause precompile replay.
++    interaction_until_ns: Arc<AtomicU64>,
++    /// Monotonic timestamp (ns) of the last presented surface for detecting active frame bursts.
++    last_present_ns: AtomicU64,
+ }
+ 
+ /// The longest `COMMAND_BUFFER` message, in bytes, that is walked and committed on its queue's
+@@ -6107,13 +6129,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // of the lane's walks; its views then name those stored since.
+                 if matches!(&begun, Ok(Ok(_))) && !awaited.is_empty() {
+                     control.pool.prioritize(&awaited);
+-                    let from = compile::made_line_on().then(|| control.pool.now());
++                    if precompile::on() {
++                        for hash in control.pending.note_lane_wait(&awaited) {
++                            precompile::promote(hash);
++                        }
++                    }
++                    let from = control.pool.now();
+                     decoder.waiting(|| control.pending.wait_on_lane(&awaited));
+                     drop(compiling);
+-                    if let Some(from) = from {
+-                        let waited = control.pool.now().saturating_duration_since(from);
+-                        compile::lane_waited(&awaited, waited);
+-                    }
++                    let waited = control.pool.now().saturating_duration_since(from);
++                    compile::lane_waited(&awaited, waited);
+                     // Of a queue the device's reset ended as it waited: nothing of it is carried
+                     // out, and nothing is owed.
+                     if poster.stale() {
+@@ -6337,6 +6362,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 return;
+             }
+         };
++        let sender_ctx = sender_context(poster, message);
++        let is_compute = message_identity(message).0 == RGFX_CMD_COMPUTE_PIPELINE_CREATE;
+         let of = CompileOf::new(CompileKind::Pipeline, job.obj_id);
+         let what = job.what().to_owned();
+         let me = Arc::clone(self);
+@@ -6347,7 +6374,19 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             Box::new(move || {
+                 me.compile(job, ticket, poster, false);
+                 if let Some((form, libraries)) = kept {
+-                    keep_for_precompile(&form, &libraries);
++                    let priority = if me.pool.favoured() == Some(sender_ctx) {
++                        precompile::Priority::P0
++                    } else if is_compute {
++                        precompile::Priority::P2
++                    } else {
++                        precompile::Priority::P1
++                    };
++                    if let Some(hash) = keep_for_precompile(&form, &libraries, priority)
++                        && priority != precompile::Priority::P0
++                        && me.pending.attach_precompile_hash(ticket, hash)
++                    {
++                        precompile::promote(hash);
++                    }
+                 }
+             }),
+         ) {
+@@ -6401,9 +6440,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 break;
+             }
+             let Some(me) = weak.upgrade() else { return };
+-            while me.pool.busy() {
++            while me.pool.busy() || me.is_interacting() {
++                if matches!(precompile::take_request(), Some(precompile::Request::Stop)) {
++                    stopped = true;
++                    break;
++                }
+                 std::thread::sleep(Duration::from_millis(50));
+             }
++            if stopped {
++                break;
++            }
+             // The marker is written and cleared inside the admitted entry: a host that is
+             // quiescing for its exit waits for both, and one that refuses the entry writes none.
+             let outcome = entry::run(|_| {
+@@ -7364,6 +7410,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         });
+     }
+ 
++    /// Extends the active interaction deadline by `duration_ms` milliseconds from now.
++    pub fn note_interaction(&self, duration_ms: u32) {
++        let now = self.pool.now().as_nanos();
++        let until = now.saturating_add(u64::from(duration_ms).saturating_mul(1_000_000));
++        self.interaction_until_ns.fetch_max(until, Ordering::Relaxed);
++    }
++
++    /// Whether user interaction or an active presentation burst is currently in progress.
++    pub fn is_interacting(&self) -> bool {
++        self.pool.now().as_nanos() < self.interaction_until_ns.load(Ordering::Relaxed)
++    }
++
+     /// Shows the IOSurface `iosurface_id` (0: the scanout) on display `display` once the command
+     /// buffers committed that write its copy have finished, after the display's presents before
+     /// it ([`PresentQueue`]), with the colour stages staged for it since its last present
+@@ -7423,6 +7481,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 // The process that made the texture over the surface the display shows owns the
+                 // scanout (WindowServer): its compiles go first.
+                 self.pool.favour(owner);
++                // Detect active 20+ fps presentation bursts (inter-present delta <= 50 ms) and
++                // extend the interaction window by 150 ms.
++                let now_ns = self.pool.now().as_nanos();
++                let prev_ns = self.last_present_ns.swap(now_ns, Ordering::Relaxed);
++                if prev_ns != 0 && now_ns.saturating_sub(prev_ns) <= 50_000_000 {
++                    self.interaction_until_ns
++                        .fetch_max(now_ns.saturating_add(150_000_000), Ordering::Relaxed);
++                }
+                 // The rt platform's boot diagnostics count over-copies a frame, and name the
+                 // compositor by it.
+                 reims_vgpu_vulkan::rt_platform::diag::presented(owner);
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 381a1cb2f9672eba97298117c5719da4010ea0c5..eeeee73f97efd69a9fff1575f472864dd6d32180 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -431,19 +431,19 @@ impl ContextQueue {
+     }
+ 
+     /// The place of the first compile of `kind` a thread may take: the first of them, or, where
+-    /// compute creates are `held` back, the first that is none or was asked for.
+-    fn first(&self, kind: CompileKind, held: bool) -> Option<usize> {
++    /// compute creates are `held` back, the first that is none or was asked for. When
++    /// `only_promoted` is true, only items marked `promoted` are eligible.
++    fn first(&self, kind: CompileKind, held: bool, only_promoted: bool) -> Option<usize> {
+         let waiting = match kind {
+             CompileKind::Library => &self.libraries,
+             CompileKind::Pipeline => &self.pipelines,
+             CompileKind::Finish => &self.finishes,
+             CompileKind::Prepass => &self.prepasses,
+         };
+-        (waiting.iter()).position(|item| !held || item.promoted || !item.of.creates_compute())
+-    }
+-
+-    fn has_promoted_finish(&self) -> bool {
+-        self.finishes.iter().any(|item| item.promoted)
++        (waiting.iter()).position(|item| {
++            (!held || item.promoted || !item.of.creates_compute())
++                && (!only_promoted || item.promoted)
++        })
+     }
+ 
+     fn len(&self) -> usize {
+@@ -511,6 +511,8 @@ struct PoolState {
+     /// more, one at the least.
+     prepasses_running: usize,
+     prepasses_most: usize,
++    /// Unpromoted background tasks currently running (capped to 1 during active user interaction).
++    unpromoted_running: usize,
+     /// The compute creates and the render finishes running, and the last read of the host's free
+     /// memory with its time ("Compute creates held to the host's free memory").
+     computes: usize,
+@@ -534,14 +536,27 @@ struct PoolState {
+     taken: Vec<CompileOf>,
+ }
+ 
++/// Whether a compile is frame-blocking / interactive and therefore bypasses the interaction-time
++/// background worker cap (`unpromoted_running < 1`).
++fn is_unthrottled(
++    kind: CompileKind,
++    promoted: bool,
++    context: u32,
++    favoured: Option<u32>,
++) -> bool {
++    promoted
++        || kind == CompileKind::Library
++        || (kind == CompileKind::Pipeline && favoured == Some(context))
++}
++
+ /// What a thread that asks for a compile does next ([`PoolState::turn`]).
+ enum Turn {
+-    /// It runs this one.
+-    Run(Queued),
++    /// It runs this one; the bool records whether it was counted in `unpromoted_running`.
++    Run(Queued, bool),
+     /// It reads the host's free memory, which the next compile's turn waits for, and asks again.
+     Read,
+-    /// It waits: none can be taken.
+-    Wait,
++    /// It waits: none can be taken, optionally waking when the interaction window expires.
++    Wait(Option<Duration>),
+ }
+ 
+ /// Whether a compute create may begin beside those running ("Compute creates held to the host's
+@@ -591,22 +606,32 @@ impl PoolState {
+     /// The next context that can run a compile of this kind, one a thread may take where compute
+     /// creates are `held` back. A finish over its context's limit must not keep an eligible job of
+     /// a lower priority waiting.
+-    fn next_of(&self, kind: CompileKind, promoted: bool, held: bool) -> Option<u32> {
++    fn next_of(
++        &self,
++        kind: CompileKind,
++        promoted: bool,
++        held: bool,
++        throttle_bg: bool,
++    ) -> Option<u32> {
+         if kind == CompileKind::Prepass && self.prepasses_running >= self.prepasses_most {
+             return None;
+         }
++        if throttle_bg
++            && (kind == CompileKind::Prepass || (kind == CompileKind::Finish && !promoted))
++        {
++            return None;
++        }
+         let eligible = |c: &u32| {
+-            self.queues.get(c).is_some_and(|q| {
+-                if promoted {
+-                    q.has_promoted_finish()
+-                } else {
+-                    q.first(kind, held).is_some()
+-                }
+-            }) && (!kind.limited()
+-                || self
+-                    .running
+-                    .get(c)
+-                    .is_none_or(|n| n.limited < self.per_context))
++            let only_promoted = promoted
++                || (throttle_bg && kind == CompileKind::Pipeline && self.favoured != Some(*c));
++            self.queues
++                .get(c)
++                .is_some_and(|q| q.first(kind, held, only_promoted).is_some())
++                && (!kind.limited()
++                    || self
++                        .running
++                        .get(c)
++                        .is_none_or(|n| n.limited < self.per_context))
+         };
+         self.favoured.filter(eligible).or_else(|| {
+             self.turns
+@@ -619,7 +644,7 @@ impl PoolState {
+ 
+     /// The next compile (the module doc, "Turns"): its kind, its context and its place in that
+     /// context's queue. Where compute creates are `held` back, none of them but one asked for.
+-    fn next(&self, held: bool) -> Option<(CompileKind, u32, usize)> {
++    fn next(&self, held: bool, throttle_bg: bool) -> Option<(CompileKind, u32, usize)> {
+         [
+             (CompileKind::Library, false),
+             (CompileKind::Finish, true),
+@@ -629,8 +654,13 @@ impl PoolState {
+         ]
+         .into_iter()
+         .find_map(|(kind, promoted)| {
+-            let context = self.next_of(kind, promoted, held)?;
+-            let at = self.queues.get(&context)?.first(kind, held)?;
++            let context = self.next_of(kind, promoted, held, throttle_bg)?;
++            let only_promoted = promoted
++                || (throttle_bg && kind == CompileKind::Pipeline && self.favoured != Some(context));
++            let at = self
++                .queues
++                .get(&context)?
++                .first(kind, held, only_promoted)?;
+             Some((kind, context, at))
+         })
+     }
+@@ -639,11 +669,14 @@ impl PoolState {
+     /// is a compute create nothing asked for and the host's free memory is short, or being read,
+     /// the next that is not. Where that memory is not read yet, this thread is to read it, and the
+     /// state notes that it does.
+-    fn turn(&mut self, now: MonoTime) -> Turn {
+-        let mut next = self.next(false);
++    fn turn(&mut self, now: MonoTime, interaction_until_ns: u64) -> Turn {
++        let now_ns = now.as_nanos();
++        let throttle_bg =
++            !self.closed && now_ns < interaction_until_ns && self.unpromoted_running >= 1;
++        let mut next = self.next(false, throttle_bg);
+         let crowd = self.crowd(now);
+         if crowd != Crowd::Free {
+-            let unheld = self.next(true);
++            let unheld = self.next(true, throttle_bg);
+             if next != unheld {
+                 if crowd == Crowd::Unread && !self.reading {
+                     self.reading = true;
+@@ -656,13 +689,23 @@ impl PoolState {
+                 next = unheld;
+             }
+         }
+-        (next.and_then(|next| self.take(next))).map_or(Turn::Wait, Turn::Run)
++        if let Some((queued, unpromoted)) = next.and_then(|next| self.take(next)) {
++            return Turn::Run(queued, unpromoted);
++        }
++        if throttle_bg && self.waiting() > 0 {
++            Turn::Wait(Some(Duration::from_nanos(
++                interaction_until_ns.saturating_sub(now_ns),
++            )))
++        } else {
++            Turn::Wait(None)
++        }
+     }
+ 
+     /// Takes the compile [`Self::next`] answered, and counts it running.
+-    fn take(&mut self, (kind, context, at): (CompileKind, u32, usize)) -> Option<Queued> {
++    fn take(&mut self, (kind, context, at): (CompileKind, u32, usize)) -> Option<(Queued, bool)> {
+         let queue = self.queues.get_mut(&context)?;
+         let queued = queue.of(kind).remove(at)?;
++        let unpromoted = !is_unthrottled(kind, queued.promoted, context, self.favoured);
+         if kind == CompileKind::Pipeline {
+             self.compiling.push((queued.of.obj_id, queued.promoted));
+         }
+@@ -679,6 +722,9 @@ impl PoolState {
+         } else {
+             n.compiles += 1;
+         }
++        if unpromoted {
++            self.unpromoted_running += 1;
++        }
+         if kind.limited() {
+             n.limited += 1;
+             if queued.of.creates_compute() {
+@@ -690,13 +736,16 @@ impl PoolState {
+         }
+         #[cfg(test)]
+         self.taken.push(queued.of);
+-        Some(queued)
++        Some((queued, unpromoted))
+     }
+ 
+     /// The compile `of` ended: its context goes to the back of the turns, behind those that
+     /// waited while it ran.
+-    fn ended(&mut self, of: CompileOf) {
++    fn ended(&mut self, of: CompileOf, unpromoted: bool) {
+         let (context, kind) = (of.context(), of.kind);
++        if unpromoted {
++            self.unpromoted_running -= 1;
++        }
+         if kind == CompileKind::Pipeline
+             && let Some(at) = self.compiling.iter().position(|&(id, _)| id == of.obj_id)
+         {
+@@ -739,6 +788,8 @@ struct Shared {
+     now: Now,
+     room: Room,
+     pipelines: Overlap,
++    /// Monotonic deadline (ns) until which unpromoted background compiles are capped to 1 worker.
++    interaction_until_ns: Arc<AtomicU64>,
+ }
+ 
+ /// The pool's pipeline compiles running and begun, which tell a compile's end line how many
+@@ -789,10 +840,22 @@ impl CompilePool {
+     /// or more, [`MAX_THREADS`] at the most, so 5 to 8. A thread the host refuses is not started;
+     /// with none, compiles run where they are handed over. `now` reads the platform's monotonic
+     /// clock.
++    #[allow(dead_code)]
+     pub(crate) fn new(now: Now) -> CompilePool {
++        CompilePool::with_interaction(now, Arc::new(AtomicU64::new(0)))
++    }
++
++    /// As [`Self::new`], sharing `interaction_until_ns` so active user interaction caps
++    /// unpromoted background compiles to 1 concurrent worker.
++    pub(crate) fn with_interaction(now: Now, interaction_until_ns: Arc<AtomicU64>) -> CompilePool {
+         let cores = std::thread::available_parallelism().map_or(MIN_THREADS, |n| n.get());
+         let room = reims_vgpu_vulkan::os::free_memory_beside_guest;
+-        CompilePool::with_threads(compile_pool_threads(cores), now, room)
++        CompilePool::with_threads_and_interaction(
++            compile_pool_threads(cores),
++            now,
++            room,
++            interaction_until_ns,
++        )
+     }
+ 
+     /// The platform's monotonic clock, as the pool reads it.
+@@ -803,7 +866,22 @@ impl CompilePool {
+     /// A pool of `threads` threads, those the host starts, with the exit gate's hook registered
+     /// first, the device's driver loaded: the process's exit waits for a compile in progress,
+     /// and no thread starts one once it began (the module doc, "At the exit").
++    #[cfg(test)]
+     fn with_threads(threads: usize, now: Now, room: Room) -> CompilePool {
++        CompilePool::with_threads_and_interaction(
++            threads,
++            now,
++            room,
++            Arc::new(AtomicU64::new(0)),
++        )
++    }
++
++    fn with_threads_and_interaction(
++        threads: usize,
++        now: Now,
++        room: Room,
++        interaction_until_ns: Arc<AtomicU64>,
++    ) -> CompilePool {
+         exit_gate::arm();
+         let shared = Arc::new(Shared {
+             state: Mutex::new(PoolState::default()),
+@@ -812,6 +890,7 @@ impl CompilePool {
+             now,
+             room,
+             pipelines: Overlap::default(),
++            interaction_until_ns,
+         });
+         #[cfg(test)]
+         let gate = Arc::new(Gate::default());
+@@ -826,7 +905,7 @@ impl CompilePool {
+                     reims_vgpu_vulkan::pacing::name_this_thread();
+                     // Long work, off the guest's wake path, maybe started from a thread on it.
+                     reims_vgpu_vulkan::os::keep_kernel_slice();
+-                    while let Some(queued) = next_compile(&shared) {
++                    while let Some((queued, unpromoted)) = next_compile(&shared) {
+                         #[cfg(test)]
+                         gate.pass();
+                         // A making of the exit gate's: the exit waits for it, and one taken
+@@ -834,7 +913,7 @@ impl CompilePool {
+                         let Some(_making) = exit_gate::making() else {
+                             exit_gate::stay()
+                         };
+-                        run(&shared, queued);
++                        run(&shared, queued, unpromoted);
+                     }
+                 });
+             if spawned.is_ok() {
+@@ -955,10 +1034,15 @@ impl CompilePool {
+         let mut state = self.shared.state.lock();
+         if state.favoured != Some(context) {
+             state.favoured = Some(context);
++            let wake = state.unpromoted_running > 0;
++            drop(state);
+             log::debug!(
+                 target: LOG_TARGET,
+                 "context {context} owns the scanout: its compiles go first"
+             );
++            if wake {
++                self.shared.waiting.notify_all();
++            }
+         }
+     }
+ 
+@@ -987,10 +1071,10 @@ impl CompilePool {
+         for (id, asked) in &mut state.compiling {
+             *asked |= ids.contains(id);
+         }
+-        // One held back for the host's memory may go now.
+-        let beside = state.computes > 0;
++        // One held back for the host's memory or interaction throttling may go now.
++        let wake = state.computes > 0 || state.unpromoted_running > 0;
+         drop(state);
+-        if beside {
++        if wake {
+             self.shared.waiting.notify_all();
+         }
+     }
+@@ -1070,11 +1154,12 @@ impl Drop for CompilePool {
+ /// waits. Where the next is a compute create that waits for the host's free memory to be read,
+ /// this thread reads it, the pool's lock let go of meanwhile; where the memory is short, the end
+ /// of a create running wakes the threads.
+-fn next_compile(shared: &Shared) -> Option<Queued> {
++fn next_compile(shared: &Shared) -> Option<(Queued, bool)> {
+     let mut state = shared.state.lock();
+     loop {
+-        match state.turn((shared.now)()) {
+-            Turn::Run(queued) => return Some(queued),
++        let until = shared.interaction_until_ns.load(Ordering::Relaxed);
++        match state.turn((shared.now)(), until) {
++            Turn::Run(queued, unpromoted) => return Some((queued, unpromoted)),
+             Turn::Read => {
+                 drop(state);
+                 let room = (shared.room)();
+@@ -1084,8 +1169,11 @@ fn next_compile(shared: &Shared) -> Option<Queued> {
+                 // Those that found it being read ask again.
+                 shared.waiting.notify_all();
+             }
+-            Turn::Wait if state.closed => return None,
+-            Turn::Wait => shared.waiting.wait(&mut state),
++            Turn::Wait(_) if state.closed => return None,
++            Turn::Wait(Some(dur)) => {
++                let _ = shared.waiting.wait_for(&mut state, dur);
++            }
++            Turn::Wait(None) => shared.waiting.wait(&mut state),
+         }
+     }
+ }
+@@ -1133,13 +1221,14 @@ fn in_flight_text(of: CompileOf, what: &str) -> String {
+ struct Taken<'a> {
+     shared: &'a Shared,
+     of: CompileOf,
++    unpromoted: bool,
+ }
+ 
+ impl Drop for Taken<'_> {
+     fn drop(&mut self) {
+         let idle = {
+             let mut state = self.shared.state.lock();
+-            state.ended(self.of);
++            state.ended(self.of, self.unpromoted);
+             state.idle()
+         };
+         // Other workers can take a job held back by either limit.
+@@ -1154,7 +1243,7 @@ impl Drop for Taken<'_> {
+ /// docs, "The compile in flight"), logs its wait and its run time, a pipeline's with its make's
+ /// parts (the module docs, "A make's parts"), and hands its run time to the OS layer (the module
+ /// docs, "After a heavy make").
+-fn run(shared: &Shared, queued: Queued) {
++fn run(shared: &Shared, queued: Queued, unpromoted: bool) {
+     let Queued {
+         of,
+         what,
+@@ -1163,7 +1252,11 @@ fn run(shared: &Shared, queued: Queued) {
+         ahead,
+         promoted: _,
+     } = queued;
+-    let taken = Taken { shared, of };
++    let taken = Taken {
++        shared,
++        of,
++        unpromoted,
++    };
+     let started = (shared.now)();
+     let ms = |d: Duration| d.as_secs_f64() * 1e3;
+     log::debug!(
+@@ -1209,11 +1302,15 @@ fn run(shared: &Shared, queued: Queued) {
+     reims_vgpu_vulkan::os::make_ended(ended.saturating_duration_since(started));
+ }
+ 
+-/// Logs, where the compile lines are on ([`made_line_on`]), a command buffer's wait on its lane
+-/// for the pipelines `named` that were pending as it was begun ([`Pending::wait_on_lane`]): how
+-/// long it waited, `waited`, and for which (the module docs, "A make's parts").
++/// Logs a command buffer's wait on its lane for the pipelines `named` that were pending as it was
++/// begun ([`Pending::wait_on_lane`]): at info when the wait reached 4 ms (visible without `-v`),
++/// and at debug for shorter waits.
+ pub(crate) fn lane_waited(named: &[u64], waited: Duration) {
+-    log::debug!(target: LOG_TARGET, "{}", lane_wait_line(named, waited));
++    if waited >= Duration::from_millis(4) {
++        log::info!(target: LOG_TARGET, "{}", lane_wait_line(named, waited));
++    } else {
++        log::debug!(target: LOG_TARGET, "{}", lane_wait_line(named, waited));
++    }
+ }
+ 
+ /// The line of a command buffer's wait on its lane ([`lane_waited`]): its milliseconds to a
+@@ -1275,10 +1372,19 @@ pub(crate) struct Ticket {
+ /// destroy and a create again. The older compile's ticket is then gone: its store stores
+ /// nothing ([`Self::live`]) and removes nothing ([`Self::finish`]), and what names the id waits
+ /// for the newest create's store, as the guest's order of the creates has it.
++/// Per-pipeline pending metadata: cancellation state, create ticket, whether a command buffer
++/// waited on its lane for this pipeline, and its optional precompile entry hash.
++struct PendingEntry {
++    cancelled: bool,
++    ticket: u64,
++    waited: bool,
++    precompile_hash: Option<[u8; 32]>,
++}
++
+ #[derive(Default)]
+ pub(crate) struct Pending {
+-    /// Each pending id's newest create: whether it was cancelled, and its ticket's number.
+-    ids: Mutex<HashMap<u64, (bool, u64)>>,
++    /// Each pending id's newest create.
++    ids: Mutex<HashMap<u64, PendingEntry>>,
+     /// Set under the lock before the first insert, cleared there after the last removal.
+     /// A create and a later destroy of its id run in order on the context's lane, even
+     /// when a queue's thread helps it. So the destroy cannot read an empty table from
+@@ -1303,7 +1409,15 @@ impl Pending {
+         if ids.is_empty() {
+             self.nonempty.store(true, Ordering::Release);
+         }
+-        ids.insert(obj_id, (false, n));
++        ids.insert(
++            obj_id,
++            PendingEntry {
++                cancelled: false,
++                ticket: n,
++                waited: false,
++                precompile_hash: None,
++            },
++        );
+         Ticket { obj_id, n }
+     }
+ 
+@@ -1314,10 +1428,10 @@ impl Pending {
+             return;
+         }
+         let mut ids = self.ids.lock();
+-        if let Some((cancelled, _)) = ids.get_mut(&obj_id)
+-            && !*cancelled
++        if let Some(entry) = ids.get_mut(&obj_id)
++            && !entry.cancelled
+         {
+-            *cancelled = true;
++            entry.cancelled = true;
+             drop(ids);
+             self.done.notify_all();
+         }
+@@ -1326,9 +1440,9 @@ impl Pending {
+     /// Context `context`'s close: none of its pending pipelines is stored, and no command buffer
+     /// waits for one.
+     pub(crate) fn cancel_context(&self, context: u32) {
+-        for (id, (cancelled, _)) in self.ids.lock().iter_mut() {
++        for (id, entry) in self.ids.lock().iter_mut() {
+             if id >> RGFX_CONTEXT_OBJ_ID_SHIFT == u64::from(context) {
+-                *cancelled = true;
++                entry.cancelled = true;
+             }
+         }
+         self.done.notify_all();
+@@ -1387,20 +1501,26 @@ impl Pending {
+     /// stage's fill ends (`GraphicsControl::compile`).
+     pub(crate) fn to_store(&self) -> usize {
+         let ids = self.ids.lock();
+-        ids.values().filter(|(cancelled, _)| !cancelled).count()
++        ids.values().filter(|entry| !entry.cancelled).count()
+     }
+ 
+     /// Whether the compiled pipeline of the create `ticket` is to be stored: the create is its
+     /// id's newest, pending, and not cancelled.
+     pub(crate) fn live(&self, ticket: Ticket) -> bool {
+-        self.ids.lock().get(&ticket.obj_id) == Some(&(false, ticket.n))
++        self.ids
++            .lock()
++            .get(&ticket.obj_id)
++            .is_some_and(|entry| !entry.cancelled && entry.ticket == ticket.n)
+     }
+ 
+     /// The compile of the create `ticket` is done (and its pipeline stored, where it is live):
+     /// its id's entry goes where the create is still its id's newest, and its waiters go on.
+     pub(crate) fn finish(&self, ticket: Ticket) {
+         let mut ids = self.ids.lock();
+-        if ids.get(&ticket.obj_id).is_some_and(|&(_, n)| n == ticket.n) {
++        if ids
++            .get(&ticket.obj_id)
++            .is_some_and(|entry| entry.ticket == ticket.n)
++        {
+             ids.remove(&ticket.obj_id);
+             if ids.is_empty() {
+                 self.nonempty.store(false, Ordering::Release);
+@@ -1410,6 +1530,35 @@ impl Pending {
+         self.done.notify_all();
+     }
+ 
++    /// Attaches a precompile entry `hash` to the live pending create `ticket`, returning whether a
++    /// command buffer has already hit `wait_on_lane` for it (so the entry should be promoted to P0).
++    pub(crate) fn attach_precompile_hash(&self, ticket: Ticket, hash: [u8; 32]) -> bool {
++        let mut ids = self.ids.lock();
++        if let Some(entry) = ids.get_mut(&ticket.obj_id)
++            && entry.ticket == ticket.n
++        {
++            entry.precompile_hash = Some(hash);
++            return entry.waited;
++        }
++        false
++    }
++
++    /// Records that a command buffer waited on its lane for `named`, returning any attached
++    /// precompile entry hashes to promote to P0.
++    pub(crate) fn note_lane_wait(&self, named: &[u64]) -> Vec<[u8; 32]> {
++        let mut ids = self.ids.lock();
++        let mut hashes = Vec::new();
++        for &id in named {
++            if let Some(entry) = ids.get_mut(&id) {
++                entry.waited = true;
++                if let Some(hash) = entry.precompile_hash {
++                    hashes.push(hash);
++                }
++            }
++        }
++        hashes
++    }
++
+     /// Whether no pipeline the command buffer `message` names is pending, answered waiting for
+     /// nothing and allocating nothing: false where another thread holds the table.
+     pub(crate) fn none_named_by(&self, message: &[u8]) -> bool {
+@@ -1448,8 +1597,8 @@ impl Pending {
+ }
+ 
+ /// Whether `id` is pending in `ids`, a [`Pending`]'s, and not cancelled.
+-fn uncancelled(ids: &HashMap<u64, (bool, u64)>, id: u64) -> bool {
+-    ids.get(&id).is_some_and(|&(cancelled, _)| !cancelled)
++fn uncancelled(ids: &HashMap<u64, PendingEntry>, id: u64) -> bool {
++    ids.get(&id).is_some_and(|entry| !entry.cancelled)
+ }
+ 
+ impl Pending {
+@@ -2530,4 +2679,70 @@ mod tests {
+         assert_eq!(prepass_limit(5), 3);
+         assert_eq!(prepass_limit(8), 6);
+     }
++
++    #[test]
++    fn interaction_throttles_unpromoted_background_jobs_to_one_and_auto_resumes() {
++        let interaction = Arc::new(AtomicU64::new(since_start().saturating_add(120_000_000)));
++        let now: Now = Box::new(|| MonoTime::from_nanos(since_start()));
++        let pool = CompilePool::with_threads_and_interaction(
++            4,
++            now,
++            || Some(u64::MAX),
++            Arc::clone(&interaction),
++        );
++        pool.favour(99);
++
++        let bg_active = Arc::new(AtomicUsize::new(0));
++        let bg_peak = Arc::new(AtomicUsize::new(0));
++        let fg_done = Arc::new(AtomicUsize::new(0));
++
++        // Queue 3 unpromoted background finishes across distinct contexts while interacting.
++        for ctx in 1..=3u32 {
++            let active = Arc::clone(&bg_active);
++            let peak = Arc::clone(&bg_peak);
++            assert!(
++                pool.submit(
++                    CompileOf::new(CompileKind::Finish, obj(ctx, 1)),
++                    Box::new(move || {
++                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
++                        peak.fetch_max(cur, Ordering::SeqCst);
++                        std::thread::sleep(Duration::from_millis(100));
++                        active.fetch_sub(1, Ordering::SeqCst);
++                    }),
++                )
++                .is_ok()
++            );
++        }
++        // Let the single allowed background worker start.
++        std::thread::sleep(Duration::from_millis(15));
++        assert_eq!(bg_peak.load(Ordering::SeqCst), 1);
++
++        // Favoured scanout Pipeline and Library jobs run unthrottled beside the 1 background job.
++        for kind in [CompileKind::Pipeline, CompileKind::Library] {
++            let done = Arc::clone(&fg_done);
++            assert!(
++                pool.submit(
++                    CompileOf::new(kind, obj(99, 1)),
++                    Box::new(move || {
++                        done.fetch_add(1, Ordering::SeqCst);
++                    }),
++                )
++                .is_ok()
++            );
++        }
++        let wait_start = Instant::now();
++        while fg_done.load(Ordering::SeqCst) < 2 && wait_start.elapsed() < Duration::from_secs(1) {
++            std::thread::sleep(Duration::from_millis(2));
++        }
++        assert_eq!(fg_done.load(Ordering::SeqCst), 2);
++        assert_eq!(bg_peak.load(Ordering::SeqCst), 1);
++
++        // Once the 120 ms interaction window expires (midway through job 2), sleeping workers
++        // wake via `wait_for` and overlap job 3 with job 2.
++        pool.wait_idle();
++        assert!(
++            bg_peak.load(Ordering::SeqCst) >= 2,
++            "expected remaining background jobs to overlap after interaction window ended"
++        );
++    }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index ac09456092eb816a620c1c2167d38b9f80830470..b5fc20fbb60ca3f9b2c2a9ae1c81c57fe4c0838a 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -40,6 +40,45 @@ pub(crate) const ENV_VAR: &str = "REIMS_VGPU_PRECOMPILE";
+ pub(crate) const CONTEXT: u32 = (1 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT)) - 1;
+ 
+ const MAGIC: &[u8; 8] = b"RVGPC001";
++const TIER_SHIFT: u32 = 56;
++const TIME_MASK: u64 = (1u64 << TIER_SHIFT) - 1;
++/// Top-byte tags stored in `first_seen` (backward-compatible: legacy entries have top byte `0`
++/// and decode as `Priority::P1`, sorting after explicit `P0` and ahead of `P2`).
++const TAG_LEGACY_P1: u8 = 0;
++const TAG_P0: u8 = 1;
++const TAG_P1: u8 = 2;
++const TAG_P2: u8 = 3;
++
++/// Replay priority tier encoded in the top 8 bits of `Entry::first_seen`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) enum Priority {
++    /// Favoured scanout context or pipeline that ever hit `Pending::wait_on_lane`.
++    P0 = 0,
++    /// Interactive UI pipelines and legacy entries whose top byte is `0x00`.
++    P1 = 1,
++    /// Background compute / daemon pipelines.
++    P2 = 2,
++}
++
++fn encode_first_seen(priority: Priority, ms: u64) -> u64 {
++    let tag = match priority {
++        Priority::P0 => TAG_P0,
++        Priority::P1 => TAG_P1,
++        Priority::P2 => TAG_P2,
++    };
++    (u64::from(tag) << TIER_SHIFT) | (ms & TIME_MASK)
++}
++
++fn decode_first_seen(raw: u64) -> (Priority, u64) {
++    let tag = (raw >> TIER_SHIFT) as u8;
++    let ms = raw & TIME_MASK;
++    let priority = match tag {
++        TAG_P0 => Priority::P0,
++        TAG_LEGACY_P1 | TAG_P1 => Priority::P1,
++        TAG_P2 | _ => Priority::P2,
++    };
++    (priority, ms)
++}
+ const CAP_BYTES: u64 = 128 << 20;
+ const KEEP_BYTES: u64 = 96 << 20;
+ const LIMITS: Limits = Limits {
+@@ -85,6 +124,8 @@ enum Write {
+         bytes: Vec<u8>,
+         keys: Vec<LibraryKey>,
+     },
++    /// Upgrades an existing entry on disk to `Priority::P0`.
++    Promote(Hash),
+     Prune,
+ }
+ 
+@@ -103,6 +144,7 @@ struct Store {
+ #[derive(Default)]
+ struct Index {
+     seen: HashSet<Hash>,
++    promoted: HashSet<Hash>,
+     blobs: HashSet<LibraryKey>,
+ }
+ 
+@@ -259,6 +301,7 @@ fn open(dir: PathBuf) -> Option<Store> {
+     let (quarantine, marker_stays) = recover(&dir);
+     let index = Arc::new(Mutex::new(Index {
+         seen: HashSet::new(),
++        promoted: HashSet::new(),
+         blobs: names(&dir.join("blobs")),
+     }));
+     let (writes, queue) = channel::<Write>();
+@@ -316,8 +359,19 @@ fn write_all(
+                     } else {
+                         lock(index).seen.remove(&hash);
+                     }
++                } else if let Some(raw_new) =
++                    bytes.get(bytes.len().saturating_sub(8)..).and_then(|s| s.try_into().ok())
++                {
++                    let (new_prio, _) = decode_first_seen(u64::from_le_bytes(raw_new));
++                    if new_prio == Priority::P0 {
++                        upgrade_entry_priority(&path, Priority::P0);
++                    }
+                 }
+             }
++            Write::Promote(hash) => {
++                let path = entry_path(dir, &hash);
++                upgrade_entry_priority(&path, Priority::P0);
++            }
+             Write::Prune => total = prune_here(index),
+         }
+         if total > limits.cap {
+@@ -337,9 +391,32 @@ pub(crate) fn note_library(key: LibraryKey, bytes: &[u8]) {
+     }
+ }
+ 
+-/// Keeps a create's form and libraries ([`super::decode::precompile_form`]).
+-pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+-    let Some(store) = store() else { return };
++/// Rewrites the trailing `first_seen` priority tag of an on-disk entry if `priority` outranks it.
++fn upgrade_entry_priority(path: &Path, priority: Priority) {
++    let Ok(mut existing) = fs::read(path) else {
++        return;
++    };
++    let Some(tail_start) = existing.len().checked_sub(8) else {
++        return;
++    };
++    let Ok(raw) = existing[tail_start..].try_into() else {
++        return;
++    };
++    let (old_prio, ms) = decode_first_seen(u64::from_le_bytes(raw));
++    if priority < old_prio {
++        existing[tail_start..].copy_from_slice(&encode_first_seen(priority, ms).to_le_bytes());
++        let _ = write_whole(path, &existing);
++    }
++}
++
++/// Keeps a create's form and libraries ([`super::decode::precompile_form`]) under `priority`,
++/// returning the entry hash when kept or already seen.
++pub(crate) fn note_pipeline(
++    form: &[u8],
++    libraries: &[(u32, LibraryKey)],
++    priority: Priority,
++) -> Option<Hash> {
++    let store = store()?;
+     let mut bytes = Vec::with_capacity(form.len() + 48 + libraries.len() * 36);
+     bytes.extend_from_slice(MAGIC);
+     bytes.extend_from_slice(&(form.len() as u32).to_le_bytes());
+@@ -351,19 +428,42 @@ pub(crate) fn note_pipeline(form: &[u8], libraries: &[(u32, LibraryKey)]) {
+     }
+     let hash: Hash = Sha256::digest(&bytes).into();
+     if store.quarantine.holds(&hash, libraries) {
+-        return;
++        return None;
+     }
+-    if !lock(&store.index).seen.insert(hash) {
+-        return;
++    let mut index = lock(&store.index);
++    if !index.seen.insert(hash) {
++        if priority == Priority::P0 && index.promoted.insert(hash) {
++            drop(index);
++            let _ = store.writes.send(Write::Promote(hash));
++        }
++        return Some(hash);
+     }
++    if priority == Priority::P0 {
++        index.promoted.insert(hash);
++    }
++    drop(index);
+     let ms = store.started.elapsed().as_millis() as u64;
+-    bytes.extend_from_slice(&ms.to_le_bytes());
++    let first_seen = encode_first_seen(priority, ms);
++    bytes.extend_from_slice(&first_seen.to_le_bytes());
+     let keys = libraries.iter().map(|(_, key)| *key).collect();
+     let _ = store.writes.send(Write::Entry { hash, bytes, keys });
++    Some(hash)
++}
++
++/// Promotes an entry to `Priority::P0` (e.g. after hitting `Pending::wait_on_lane`).
++pub(crate) fn promote(hash: Hash) {
++    let Some(store) = store() else { return };
++    if store.quarantine.entries.contains(&hash) {
++        return;
++    }
++    if lock(&store.index).promoted.insert(hash) {
++        let _ = store.writes.send(Write::Promote(hash));
++    }
+ }
+ 
+-/// Every entry kept, the first seen first; none where the marker of a host that ended is still
+-/// there, as nothing is made then ([`making`]) and there is no use in reading them.
++/// Every entry kept, ordered by `(priority_tier, first_seen_ms)`; none where the marker of a host
++/// that ended is still there, as nothing is made then ([`making`]) and there is no use in reading
++/// them.
+ pub(crate) fn entries() -> Vec<Entry> {
+     let Some(store) = store().filter(|s| !s.marker_stays) else {
+         return Vec::new();
+@@ -373,7 +473,7 @@ pub(crate) fn entries() -> Vec<Entry> {
+         .filter_map(|h| parse(h, &fs::read(entry_path(&store.dir, &h)).ok()?))
+         .filter(|e| !store.quarantine.holds(&e.hash, &e.libraries))
+         .collect();
+-    out.sort_by_key(|e| e.first_seen);
++    out.sort_by_key(|e| decode_first_seen(e.first_seen));
+     out
+ }
+ 
+@@ -902,4 +1002,49 @@ mod tests {
+         assert!(!dir.join("current").exists() && !entry_path(&dir, &a).exists());
+         let _ = fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn priority_tiers_sort_p0_before_legacy_and_p1_before_p2() {
++        let p0_late = encode_first_seen(Priority::P0, 5_000);
++        let legacy_early = 10u64; // top byte 0x00 -> legacy P1
++        let p1_mid = encode_first_seen(Priority::P1, 50);
++        let p2_earliest = encode_first_seen(Priority::P2, 1);
++
++        let mut items = [
++            ("p2_earliest", p2_earliest),
++            ("p1_mid", p1_mid),
++            ("legacy_early", legacy_early),
++            ("p0_late", p0_late),
++        ];
++        items.sort_by_key(|(_, raw)| decode_first_seen(*raw));
++        let order: Vec<&str> = items.into_iter().map(|(name, _)| name).collect();
++        assert_eq!(order, ["p0_late", "legacy_early", "p1_mid", "p2_earliest"]);
++    }
++
++    #[test]
++    fn promote_upgrades_on_disk_legacy_entry_to_p0_preserving_hash_and_time() {
++        let dir = scratch("promote");
++        let key: LibraryKey = [5; 32];
++        fs::write(dir.join("blobs").join(hex(&key)), [0; 16]).unwrap();
++        let (hash, mut bytes) = entry_bytes(&[7; 32], &[(24, key)]);
++        let tail = bytes.len() - 8;
++        bytes[tail..].copy_from_slice(&1234u64.to_le_bytes()); // legacy top byte 0x00
++        let path = entry_path(&dir, &hash);
++        fs::write(&path, &bytes).unwrap();
++
++        let limits = Limits {
++            cap: 1 << 20,
++            keep: 1 << 19,
++            in_flight: 1 << 16,
++        };
++        let (_index, writes, thread) = writer(&dir, limits);
++        writes.send(Write::Promote(hash)).unwrap();
++        drop(writes);
++        thread.join().unwrap();
++
++        let updated = fs::read(&path).unwrap();
++        let entry = parse(hash, &updated).expect("promoted entry parses and matches hash");
++        assert_eq!(decode_first_seen(entry.first_seen), (Priority::P0, 1234));
++        let _ = fs::remove_dir_all(&dir);
++    }
+ }

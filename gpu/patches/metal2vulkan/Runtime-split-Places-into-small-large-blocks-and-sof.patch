@@ -1,0 +1,711 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:49:56 +0400
+Subject: [PATCH] Runtime: split Places into small/large blocks and soft-trim
+ idle texture blocks
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 276 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/places.rs | 258 ++++++++++++++++----
+ 2 files changed, 480 insertions(+), 54 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index af62cc70f8a7d487ce0fb8159f8cabc01fadcac5..7962189db8cfff414b281e6fdacd0b8ccb862b60 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -141,6 +141,14 @@ const POOL_SOFT_HIGH_BYTES: u64 = 768 << 20;
+ const POOL_SOFT_CRITICAL_BYTES: u64 = 880 << 20;
+ const POOL_CRITICAL_MIN_IDLE_NANOS: u64 = 100_000_000;
+ 
++/// Soft trim ceiling for total `MemoryClass::Private` allocated bytes (BDA + bufferless live +
++/// bufferless idle): above 960 MiB (safely above the ~832 MiB WebKit live plateau), release
++/// completely empty (`live == 0`) idle bufferless `64 MiB` texture blocks older than 100 ms,
++/// always keeping at least 1 warm idle bufferless unit in the pool.
++const PRIVATE_TOTAL_SOFT_TRIM_BYTES: u64 = 960 << 20;
++const PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS: u64 = 100_000_000;
++const PRIVATE_TEXTURE_WARM_RESERVE_UNITS: usize = 1;
++
+ /// Parses `MemAvailable: <KiB> kB` from `/proc/meminfo` content, returning bytes.
+ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+     for line in meminfo.lines() {
+@@ -933,6 +941,27 @@ impl Memory {
+             device_local: self.device_local,
+         }
+     }
++
++    #[cfg(test)]
++    pub(crate) fn test_private(id: u64, len: u64) -> Memory {
++        use ash::vk::Handle;
++        Memory {
++            id: BlockId(id),
++            class: MemoryClass::Private,
++            len,
++            allocation: AllocationId(id),
++            memory: vk::DeviceMemory::from_raw(id),
++            base: 0,
++            buffer: vk::Buffer::null(),
++            address: 0,
++            mapping: None,
++            device_local: true,
++            memory_type: 0,
++            exported_dmabuf: false,
++            spilled: false,
++            own: None,
++        }
++    }
+ }
+ 
+ /// A host address in a Shared allocation's mapping, which lives as long as the allocation: its
+@@ -2937,7 +2966,9 @@ impl Pool {
+         let mut state = self.lock();
+         state.push(allocation);
+         if class == MemoryClass::Private && state.shares[class.index()].idle > 0 {
+-            if state.private_bda_bytes() >= POOL_SOFT_CRITICAL_BYTES {
++            if state.private_bda_bytes() >= POOL_SOFT_CRITICAL_BYTES
++                || state.private_total_bytes() >= PRIVATE_TOTAL_SOFT_TRIM_BYTES
++            {
+                 self.wake(&mut state);
+             }
+         }
+@@ -3077,6 +3108,20 @@ impl Pool {
+     /// ([`idle_due`]), whatever its age for a call short of memory, and with the class's reserve
+     /// weighed too once the device is quiet and the class holds no block.
+     fn rule(&self, state: &State, class: MemoryClass, pass: Pass) -> Rule {
++        let mem_avail = match pass {
++            Pass::At(now) => host_mem_available_bytes(now.at),
++            Pass::Short | Pass::Quiet => None,
++        };
++        self.rule_with_mem_avail(state, class, pass, mem_avail)
++    }
++
++    fn rule_with_mem_avail(
++        &self,
++        state: &State,
++        class: MemoryClass,
++        pass: Pass,
++        mem_avail: Option<u64>,
++    ) -> Rule {
+         let allocations = &state.allocations[class.index()];
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory, Cause::Spilled);
+@@ -3088,7 +3133,7 @@ impl Pool {
+             Pass::Short => Rule::Free(memory, Cause::Short),
+             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
+             Pass::At(now) => {
+-                let ram_policy = idle_pressure_policy(host_mem_available_bytes(now.at));
++                let ram_policy = idle_pressure_policy(mem_avail);
+                 let (long_bound, shed_units, min_idle_nanos) = if class == MemoryClass::Private {
+                     combine_pressure_policies(
+                         ram_policy,
+@@ -3097,30 +3142,44 @@ impl Pool {
+                 } else {
+                     ram_policy
+                 };
++                let soft_trim = if class == MemoryClass::Private {
++                    state.private_texture_soft_trim(now.at)
++                } else {
++                    None
++                };
+                 match (
+                     state.over_bound_with(class, now.at, long_bound, shed_units, min_idle_nanos),
++                    soft_trim,
+                     idle_due(since, now),
+                 ) {
+-                    (Some(long), _) => Rule::Free(long, Cause::OverBound),
+-                    (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+-                    (None, due) if shed_units => {
+-                        let wake = match min_idle_nanos {
+-                            Some(min_idle) => {
++                    (Some(long), _, _) => Rule::Free(long, Cause::OverBound),
++                    (None, Some(Ok(texture_unit)), _) => {
++                        Rule::Free(texture_unit, Cause::OverBound)
++                    }
++                    (None, _, Due::Now) => Rule::Free(memory, Cause::PassedOver),
++                    (None, soft_trim, due) => {
++                        let mut wake = Wake::of(due);
++                        if shed_units {
++                            if let Some(min_idle) = min_idle_nanos {
+                                 let target = since.at.saturating_add(min_idle);
+                                 if now.at < target {
+-                                    Wake::of(due).min(Wake {
++                                    wake = wake.min(Wake {
+                                         at: Some(target),
+                                         events: None,
+-                                    })
+-                                } else {
+-                                    Wake::of(due)
++                                    });
+                                 }
+                             }
+-                            None => Wake::of(due),
+-                        };
++                        }
++                        if let Some(Err(target)) = soft_trim {
++                            if now.at < target {
++                                wake = wake.min(Wake {
++                                    at: Some(target),
++                                    events: None,
++                                });
++                            }
++                        }
+                         Rule::KeepUntil(wake)
+                     }
+-                    (None, due) => Rule::KeepUntil(Wake::of(due)),
+                 }
+             }
+         }
+@@ -3805,6 +3864,58 @@ impl State {
+             .sum()
+     }
+ 
++    /// Total bytes held across all `Private` allocations (BDA + bufferless live + bufferless idle).
++    fn private_total_bytes(&self) -> u64 {
++        self.allocations[MemoryClass::Private.index()]
++            .iter()
++            .map(|allocation| allocation.len)
++            .sum()
++    }
++
++    /// Soft trim for completely empty (`live == 0`) idle bufferless `Private` unit allocations
++    /// (`!has_buffer()`, i.e. returned `64 MiB` `TextureBlock`s): when total `Private` bytes
++    /// `>= PRIVATE_TOTAL_SOFT_TRIM_BYTES` (`960 MiB`) and more than
++    /// `PRIVATE_TEXTURE_WARM_RESERVE_UNITS` (`1`) idle bufferless unit exists, returns
++    /// `Some(Ok(memory))` once the oldest idle bufferless unit has been idle for at least
++    /// `PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS` (`100 ms`), or `Some(Err(target_ns))` when it will
++    /// become eligible.
++    fn private_texture_soft_trim(&self, now_ns: u64) -> Option<Result<vk::DeviceMemory, u64>> {
++        if self.private_total_bytes() < PRIVATE_TOTAL_SOFT_TRIM_BYTES {
++            return None;
++        }
++        let mut count = 0usize;
++        let mut oldest: Option<&Allocation> = None;
++        for allocation in &self.allocations[MemoryClass::Private.index()] {
++            if allocation.live == 0
++                && !allocation.retiring
++                && allocation.unit()
++                && !allocation.has_buffer()
++            {
++                count += 1;
++                if oldest.is_none_or(|cur| {
++                    (allocation.idle_since.at, allocation.idle_since.events)
++                        < (cur.idle_since.at, cur.idle_since.events)
++                }) {
++                    oldest = Some(allocation);
++                }
++            }
++        }
++        if count <= PRIVATE_TEXTURE_WARM_RESERVE_UNITS {
++            return None;
++        }
++        let oldest = oldest?;
++        if now_ns.saturating_sub(oldest.idle_since.at) >= PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS {
++            Some(Ok(oldest.memory))
++        } else {
++            Some(Err(
++                oldest
++                    .idle_since
++                    .at
++                    .saturating_add(PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS),
++            ))
++        }
++    }
++
+     fn aging(&self, class: MemoryClass, pass: Pass) -> (Option<(Stamp, vk::DeviceMemory)>, u64) {
+         let index = class.index();
+         let idle = (self.allocations[index].iter())
+@@ -6545,4 +6656,141 @@ mod dmabuf_fit_tests {
+             )
+         );
+     }
++
++    #[test]
++    fn private_texture_soft_trim_threshold_min_idle_and_warm_reserve() {
++        let pool = Pool::new(None, Counters::new(), 64 << 10, 64 << 10);
++        let mut state = pool.lock();
++        let make_private = |id: u64, has_buffer: bool, live: usize, idle_at: u64| Allocation {
++            id: AllocationId(id),
++            class: MemoryClass::Private,
++            memory: vk::DeviceMemory::from_raw(id),
++            buffer: if has_buffer {
++                vk::Buffer::from_raw(id)
++            } else {
++                vk::Buffer::null()
++            },
++            address: if has_buffer {
++                id * PRIVATE_ALLOCATION_LEN
++            } else {
++                0
++            },
++            opaque: Opaque::default(),
++            len: PRIVATE_ALLOCATION_LEN,
++            mapping: None,
++            dmabuf: None,
++            device_local: true,
++            memory_type: 0,
++            exported_dmabuf: false,
++            spilled: false,
++            free: Ranges::new(PRIVATE_ALLOCATION_LEN),
++            live,
++            placed: if live > 0 { PRIVATE_ALLOCATION_LEN } else { 0 },
++            texture: live > 0 && !has_buffer,
++            idle_since: Stamp {
++                at: idle_at,
++                events: 10,
++            },
++            wait: Wait::Progress(0),
++            made: (0, 0),
++            retiring: false,
++            reused: false,
++            ahead: false,
++        };
++
++        // 14 x 64 MiB = 896 MiB (< 960 MiB):
++        // 3 BDA (2 live + 1 idle = 192 MiB < 640 MiB), 8 live bufferless, 3 idle bufferless.
++        state.push(make_private(1, true, 1, 0));
++        state.push(make_private(2, true, 1, 0));
++        state.push(make_private(3, true, 0, 1_000_000_000));
++        for id in 10..18 {
++            state.push(make_private(id, false, 1, 0));
++        }
++        state.push(make_private(20, false, 0, 1_000_000_000)); // oldest idle bufferless
++        state.push(make_private(21, false, 0, 1_020_000_000)); // middle idle bufferless
++        state.push(make_private(22, false, 0, 1_050_000_000)); // newest (warm reserve)
++
++        assert_eq!(state.private_total_bytes(), 14 * PRIVATE_ALLOCATION_LEN);
++        assert_eq!(state.private_bda_bytes(), 3 * PRIVATE_ALLOCATION_LEN);
++
++        // Below 960 MiB: even after 150 ms (> 100 ms), soft trim must NOT fire.
++        let now_150ms = Stamp {
++            at: 1_150_000_000,
++            events: 20, // well below IDLE_EVENTS (1536)
++        };
++        assert_eq!(state.private_texture_soft_trim(now_150ms.at), None);
++        assert!(matches!(
++            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_150ms), None),
++            Rule::KeepUntil(_)
++        ));
++
++        // Add 2 more live bufferless blocks -> 16 x 64 MiB = 1024 MiB (>= 960 MiB).
++        state.push(make_private(18, false, 1, 0));
++        state.push(make_private(19, false, 1, 0));
++        assert_eq!(state.private_total_bytes(), 16 * PRIVATE_ALLOCATION_LEN);
++
++        // At 99 ms idle (< 100 ms): min_idle protects against thrashing and schedules wake at +100 ms.
++        let now_99ms = Stamp {
++            at: 1_099_000_000,
++            events: 20,
++        };
++        assert_eq!(
++            state.private_texture_soft_trim(now_99ms.at),
++            Some(Err(1_100_000_000))
++        );
++        match pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_99ms), None) {
++            Rule::KeepUntil(wake) => assert_eq!(wake.at, Some(1_100_000_000)),
++            _ => panic!("must keep idle bufferless block until 100 ms min_idle"),
++        }
++
++        // At 100 ms idle: oldest idle bufferless block (20) is trimmed via Cause::OverBound.
++        let now_100ms = Stamp {
++            at: 1_100_000_000,
++            events: 20,
++        };
++        assert_eq!(
++            state.private_texture_soft_trim(now_100ms.at),
++            Some(Ok(vk::DeviceMemory::from_raw(20)))
++        );
++        assert!(matches!(
++            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_100ms), None),
++            Rule::Free(mem, Cause::OverBound) if mem == vk::DeviceMemory::from_raw(20)
++        ));
++        state
++            .take_out(MemoryClass::Private, vk::DeviceMemory::from_raw(20))
++            .expect("remove trimmed block 20");
++        assert_eq!(state.private_total_bytes(), 15 * PRIVATE_ALLOCATION_LEN); // 960 MiB
++
++        // Still at 960 MiB with 2 idle bufferless blocks (21 at 1020 ms, 22 at 1050 ms):
++        // at 1100 ms block 21 is only 80 ms old -> wait until 1120 ms; at 1120 ms trim block 21.
++        assert_eq!(
++            state.private_texture_soft_trim(1_100_000_000),
++            Some(Err(1_120_000_000))
++        );
++        let now_120ms = Stamp {
++            at: 1_120_000_000,
++            events: 20,
++        };
++        assert!(matches!(
++            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_120ms), None),
++            Rule::Free(mem, Cause::OverBound) if mem == vk::DeviceMemory::from_raw(21)
++        ));
++        state
++            .take_out(MemoryClass::Private, vk::DeviceMemory::from_raw(21))
++            .expect("remove trimmed block 21");
++
++        // Push another live block so total is 960 MiB again with ONLY 1 idle bufferless block (22):
++        // warm reserve of 1 must be preserved even when older than 100 ms.
++        state.push(make_private(23, false, 1, 0));
++        assert_eq!(state.private_total_bytes(), 15 * PRIVATE_ALLOCATION_LEN);
++        let now_200ms = Stamp {
++            at: 1_200_000_000,
++            events: 20,
++        };
++        assert_eq!(state.private_texture_soft_trim(now_200ms.at), None);
++        assert!(matches!(
++            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_200ms), None),
++            Rule::KeepUntil(_)
++        ));
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 15fa6f4ea631dfa2fbe0f08f0b94705d5c9a6d43..d5963801e5b5d37b02e1b47279d4bb4bb9d1bdbf 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -20,7 +20,7 @@
+ //! block. Writes through it in other blocks touch no page of a texture block's: blocks start and
+ //! end on the pool's granule, at least the device's `bufferImageGranularity`.
+ 
+-use crate::counters::{Gauge, Site};
++use crate::counters::{Counters, Gauge, Site};
+ use crate::device::{lock, Core};
+ use crate::error::{Error, Limit};
+ use crate::memory::{BlockId, Memory, MemoryClass, SPARSE};
+@@ -29,6 +29,12 @@ use std::sync::Mutex;
+ /// The length of the blocks a set takes for places no longer than it.
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
++/// Maximum size of a small placed texture (4 MiB, matching `BLOCK_LEN / SPARSE` and
++/// `MAPPED_OVER_MAX_ENTRY_BYTES`): small long-lived textures (glyphs, icons, `scale=0.25`
++/// backdrops) are placed in their own `64 MiB` blocks so they can never pin a transient `64 MiB`
++/// large block after HDR/blur targets release.
++const SMALL_PLACE_MAX: u64 = 4 * 1024 * 1024;
++
+ /// One set of blocks.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
+@@ -41,6 +47,8 @@ struct PlaceBlock {
+     live: usize,
+     /// Their bytes.
+     placed: u64,
++    /// True for `BLOCK_LEN` blocks dedicated to small places (`len <= SMALL_PLACE_MAX`).
++    small: bool,
+ }
+ 
+ impl PlaceBlock {
+@@ -53,31 +61,30 @@ impl PlaceBlock {
+ 
+     /// A place of `len` bytes at a multiple of `align` in it, and its memory; `None` where it has no
+     /// room.
+-    fn take(&mut self, core: &Core, len: u64, align: u64) -> Option<(Place, Memory)> {
++    fn take(&mut self, counters: &Counters, len: u64, align: u64) -> Option<(Place, Memory)> {
+         // The image's alignment holds in the allocation the block is a range of.
+         let offset = self.free.take_from(len, align, self.memory.base())?;
+-        self.count(core, len, true);
++        self.count(counters, len, true);
+         let block = self.memory.id;
+         Some((Place { block, offset, len }, self.memory))
+     }
+ 
+     /// Takes or frees a place of `len` bytes (`taken`), moving the sparse gauges with it.
+-    fn count(&mut self, core: &Core, len: u64, taken: bool) {
++    fn count(&mut self, counters: &Counters, len: u64, taken: bool) {
+         let was = self.sparse();
+         match taken {
+             true => {
+                 self.live += 1;
+                 self.placed += len;
+-                core.counters.rise_by(Gauge::TextureBlockBytes, len);
++                counters.rise_by(Gauge::TextureBlockBytes, len);
+             }
+             false => {
+                 self.live -= 1;
+                 self.placed -= len;
+-                core.counters.fall_by(Gauge::TextureBlockBytes, len);
++                counters.fall_by(Gauge::TextureBlockBytes, len);
+             }
+         }
+-        count_unit(core, len, taken);
+-        let counters = &core.counters;
++        count_unit(counters, len, taken);
+         match (was, self.sparse()) {
+             (false, true) => {
+                 counters.rise(Gauge::TextureBlockSparseBlocks);
+@@ -93,26 +100,71 @@ impl PlaceBlock {
+ }
+ 
+ /// The first place of `len` bytes at a multiple of `align` in `blocks`, a set's, in the order they
+-/// were taken, and its memory: in one of the block length, as a longer block is its one place's
+-/// alone.
++/// were taken, and its memory: in one of the block length matching the `small` size class, as a
++/// longer block is its one place's alone and small/large textures never share a block.
+ fn place_in(
+     blocks: &mut [PlaceBlock],
+-    core: &Core,
++    counters: &Counters,
+     len: u64,
+     align: u64,
++    small: bool,
+ ) -> Option<(Place, Memory)> {
+     (blocks.iter_mut())
+-        .filter(|block| block.memory.len == BLOCK_LEN)
+-        .find_map(|block| block.take(core, len, align))
++        .filter(|block| block.memory.len == BLOCK_LEN && block.small == small)
++        .find_map(|block| block.take(counters, len, align))
++}
++
++/// Inserts a newly taken block into `blocks` with its first place of `len` bytes at `align`.
++fn insert_block(
++    blocks: &mut Vec<PlaceBlock>,
++    counters: &Counters,
++    memory: Memory,
++    len: u64,
++    align: u64,
++    small: bool,
++) -> Option<(Place, Memory)> {
++    let mut block = PlaceBlock {
++        memory,
++        free: Ranges::new(memory.len),
++        live: 0,
++        placed: 0,
++        small: memory.len == BLOCK_LEN && small,
++    };
++    let first = block.take(counters, len, align)?;
++    counters.rise_by(Gauge::TextureBlockHeldBytes, memory.len);
++    blocks.push(block);
++    Some(first)
++}
++
++/// Frees `place` from `blocks`, returning its backing `Memory` when its block empties.
++fn release_from(
++    blocks: &mut Vec<PlaceBlock>,
++    counters: &Counters,
++    place: Place,
++) -> Option<Memory> {
++    let Some(index) = (blocks.iter()).position(|block| block.memory.id == place.block) else {
++        counters.fall_by(Gauge::TextureBlockBytes, place.len);
++        count_unit(counters, place.len, false);
++        return None;
++    };
++    let block = &mut blocks[index];
++    block.free.give(place.offset, place.len);
++    block.count(counters, place.len, false);
++    if block.live == 0 {
++        let emptied = blocks.remove(index);
++        counters.fall_by(Gauge::TextureBlockHeldBytes, emptied.memory.len);
++        return Some(emptied.memory);
++    }
++    None
+ }
+ 
+ /// Moves [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes) with a place
+ /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
+ /// fills a unit of the pool: a place no longer than that length.
+-fn count_unit(core: &Core, len: u64, taken: bool) {
++fn count_unit(counters: &Counters, len: u64, taken: bool) {
+     match (len <= BLOCK_LEN, taken) {
+-        (true, true) => core.counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
+-        (true, false) => core.counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
++        (true, true) => counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
++        (true, false) => counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
+         (false, _) => {}
+     }
+ }
+@@ -155,7 +207,8 @@ impl Places {
+         len: u64,
+         align: u64,
+     ) -> Result<(Place, Memory), Error> {
+-        if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align) {
++        let small = len <= SMALL_PLACE_MAX;
++        if let Some(placed) = place_in(&mut lock(&self.blocks), &core.counters, len, align, small) {
+             return Ok(placed);
+         }
+         let taken = core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+@@ -173,17 +226,11 @@ impl Places {
+         let mut placed = None;
+         if !memory.spilled() {
+             let mut blocks = lock(&self.blocks);
+-            placed = place_in(&mut blocks, core, len, align);
++            placed = place_in(&mut blocks, &core.counters, len, align, small);
+             if placed.is_none() {
+-                let mut block = PlaceBlock {
+-                    memory,
+-                    free: Ranges::new(memory.len),
+-                    live: 0,
+-                    placed: 0,
+-                };
+-                if let Some(first) = block.take(core, len, align) {
+-                    (core.counters).rise_by(Gauge::TextureBlockHeldBytes, memory.len);
+-                    blocks.push(block);
++                if let Some(first) =
++                    insert_block(&mut blocks, &core.counters, memory, len, align, small)
++                {
+                     return Ok(first);
+                 }
+             }
+@@ -195,19 +242,10 @@ impl Places {
+     /// Frees `place`. Where its block empties, the block goes back to the pool.
+     pub(crate) fn release(&self, core: &Core, place: Place) {
+         let mut blocks = lock(&self.blocks);
+-        let Some(index) = (blocks.iter()).position(|block| block.memory.id == place.block) else {
+-            core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
+-            count_unit(core, place.len, false);
+-            return;
+-        };
+-        let block = &mut blocks[index];
+-        block.free.give(place.offset, place.len);
+-        block.count(core, place.len, false);
+-        if block.live == 0 {
+-            let emptied = blocks.remove(index);
+-            drop(blocks);
+-            (core.counters).fall_by(Gauge::TextureBlockHeldBytes, emptied.memory.len);
+-            core.pool.give_back(emptied.memory);
++        let emptied = release_from(&mut blocks, &core.counters, place);
++        drop(blocks);
++        if let Some(memory) = emptied {
++            core.pool.give_back(memory);
+         }
+     }
+ 
+@@ -332,3 +370,143 @@ impl Ranges {
+         &self.free
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn place_sim(
++        blocks: &mut Vec<PlaceBlock>,
++        counters: &Counters,
++        next_id: &mut u64,
++        len: u64,
++        align: u64,
++    ) -> Place {
++        let small = len <= SMALL_PLACE_MAX;
++        if let Some((place, _)) = place_in(blocks, counters, len, align, small) {
++            return place;
++        }
++        let id = *next_id;
++        *next_id += 1;
++        let mem = Memory::test_private(id, len.max(BLOCK_LEN));
++        let (place, _) = insert_block(blocks, counters, mem, len, align, small)
++            .expect("fresh block must fit requested place");
++        place
++    }
++
++    #[test]
++    fn small_and_large_places_never_share_a_block() {
++        let counters = Counters::new();
++        let mut blocks = Vec::new();
++        let mut next_id = 1u64;
++
++        // Place a 24 MiB HDR target into a 64 MiB large block (40 MiB remains free in it).
++        let hdr = place_sim(&mut blocks, &counters, &mut next_id, 24 << 20, 64 << 10);
++        assert_eq!(blocks.len(), 1);
++        assert!(!blocks[0].small);
++
++        // A small 1 MiB glyph/backdrop texture (<= 4 MiB) must NOT land in the large block.
++        let glyph = place_sim(&mut blocks, &counters, &mut next_id, 1 << 20, 64 << 10);
++        assert_eq!(blocks.len(), 2);
++        assert_ne!(hdr.block, glyph.block);
++        assert!(blocks[1].small);
++
++        // Verify gauges: small block (1 MiB < 4 MiB) is sparse; large block (24 MiB) is not.
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_bytes, 25 << 20);
++        assert_eq!(g.texture_block_held_bytes, 2 * BLOCK_LEN);
++        assert_eq!(g.texture_block_sparse_blocks, 1);
++        assert_eq!(g.texture_block_sparse_bytes, BLOCK_LEN);
++        assert_eq!(g.private_unit_used_bytes, 25 << 20);
++
++        // Boundary: exactly 4 MiB (SMALL_PLACE_MAX) joins the small block, clearing its sparsity.
++        let small_edge = place_sim(
++            &mut blocks,
++            &counters,
++            &mut next_id,
++            SMALL_PLACE_MAX,
++            64 << 10,
++        );
++        assert_eq!(small_edge.block, glyph.block);
++        assert_eq!(blocks.len(), 2);
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_sparse_blocks, 0);
++        assert_eq!(g.texture_block_sparse_bytes, 0);
++
++        // Boundary: 4 MiB + 64 KiB (> SMALL_PLACE_MAX) joins the large block, never the small one.
++        let large_edge = place_sim(
++            &mut blocks,
++            &counters,
++            &mut next_id,
++            SMALL_PLACE_MAX + (64 << 10),
++            64 << 10,
++        );
++        assert_eq!(large_edge.block, hdr.block);
++        assert_eq!(blocks.len(), 2);
++
++        // Releasing the large allocations immediately frees the entire 64 MiB large block even
++        // while small textures remain live.
++        assert!(release_from(&mut blocks, &counters, hdr).is_none());
++        let freed = release_from(&mut blocks, &counters, large_edge)
++            .expect("large 64 MiB block must empty immediately once its large places release");
++        assert_eq!(freed.id, hdr.block);
++        assert_eq!(freed.len, BLOCK_LEN);
++        assert_eq!(blocks.len(), 1);
++        assert!(blocks[0].small);
++
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_bytes, 5 << 20);
++        assert_eq!(g.texture_block_held_bytes, BLOCK_LEN);
++        assert_eq!(g.texture_block_sparse_blocks, 0);
++        assert_eq!(g.texture_block_sparse_bytes, 0);
++        assert_eq!(g.private_unit_used_bytes, 5 << 20);
++
++        // Release 4 MiB small texture -> small block drops to 1 MiB (< 4 MiB) and becomes sparse.
++        assert!(release_from(&mut blocks, &counters, small_edge).is_none());
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_sparse_blocks, 1);
++        assert_eq!(g.texture_block_sparse_bytes, BLOCK_LEN);
++
++        // Release remaining 1 MiB small texture -> small block empties and all gauges return to 0.
++        let freed_small = release_from(&mut blocks, &counters, glyph)
++            .expect("small block must empty once its last small place releases");
++        assert_eq!(freed_small.id, glyph.block);
++        assert!(blocks.is_empty());
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_bytes, 0);
++        assert_eq!(g.texture_block_held_bytes, 0);
++        assert_eq!(g.texture_block_sparse_blocks, 0);
++        assert_eq!(g.texture_block_sparse_bytes, 0);
++        assert_eq!(g.private_unit_used_bytes, 0);
++    }
++
++    #[test]
++    fn oversized_place_uses_dedicated_block_and_is_never_shared() {
++        let counters = Counters::new();
++        let mut blocks = Vec::new();
++        let mut next_id = 10u64;
++
++        let huge_len = BLOCK_LEN + (16 << 20); // 80 MiB > 64 MiB
++        let huge = place_sim(&mut blocks, &counters, &mut next_id, huge_len, 64 << 10);
++        assert_eq!(blocks.len(), 1);
++        assert!(!blocks[0].small);
++        assert_eq!(blocks[0].memory.len, huge_len);
++
++        // Neither small nor large <= BLOCK_LEN takes may land in the dedicated > BLOCK_LEN block.
++        assert!(place_in(&mut blocks, &counters, 1 << 20, 64 << 10, true).is_none());
++        assert!(place_in(&mut blocks, &counters, 8 << 20, 64 << 10, false).is_none());
++
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_bytes, huge_len);
++        assert_eq!(g.texture_block_held_bytes, huge_len);
++        assert_eq!(g.private_unit_used_bytes, 0);
++
++        let freed = release_from(&mut blocks, &counters, huge)
++            .expect("dedicated oversized block must free on release");
++        assert_eq!(freed.len, huge_len);
++        assert!(blocks.is_empty());
++        let g = counters.gauges();
++        assert_eq!(g.texture_block_bytes, 0);
++        assert_eq!(g.texture_block_held_bytes, 0);
++    }
++}

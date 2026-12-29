@@ -1053,6 +1053,8 @@ class Host {
         case gpulink::kTouchResume:
           if (g_frame_hint && (!display_out_ || display_out_->showing()))
             frame_hint_.notify_resume(/*touch=*/true);
+          if (device_)
+            rvg_graphics_device_note_interaction(device_, 300);
           continue;
         case gpulink::kEventExport:
         case gpulink::kEventImport:

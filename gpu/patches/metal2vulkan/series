@@ -134,3 +134,5 @@ Runtime-cap-idle-pipeline-cache-checkpoint-threshold.patch
 Runtime-prune-unused-trailing-Memoryless-color-attac.patch
 Runtime-keep-extended-range-texture-lowering-lazy-pe.patch
 Runtime-remove-temporary-rt-interrupt-diagnostic-cou.patch
+Runtime-split-Places-into-small-large-blocks-and-sof.patch
+Runtime-persist-pre-seed-and-small-seeded-pipeline-c.patch

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:49:56 +0400
+Subject: [PATCH] rt_platform: cap Android own_memory_budget to 2 GiB and
+ export sparse texture block gauges
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/device.rs                 | 41 ++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 07156fa838d826f9334ecf6524d63393c904883b..2ee56e51d364af94386f5a6abfbdd9c4feb7f8e3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1463,6 +1463,14 @@ pub const TEXTURE_BLOCK_HELD_MOST_CODE: &str = "rt-texture-block-held-bytes-most
+ /// (`Gauges::texture_block_bytes`, [`note_gauges`]).
+ pub const TEXTURE_BLOCK_BYTES_MOST_CODE: &str = "rt-texture-block-bytes-most";
+ 
++/// The code of the most sparse texture blocks held at a look
++/// (`Gauges::texture_block_sparse_blocks`, [`note_gauges`]).
++pub const TEXTURE_BLOCK_SPARSE_BLOCKS_MOST_CODE: &str = "rt-texture-block-sparse-blocks-most";
++
++/// The code of the most bytes of sparse texture blocks held at a look
++/// (`Gauges::texture_block_sparse_bytes`, [`note_gauges`]).
++pub const TEXTURE_BLOCK_SPARSE_BYTES_MOST_CODE: &str = "rt-texture-block-sparse-bytes-most";
++
+ /// The code of the most bytes of Private blocks taken and not given back at a look
+ /// (`Gauges::private_take_bytes`, [`note_gauges`]).
+ pub const PRIVATE_TAKE_MOST_CODE: &str = "rt-private-take-bytes-most";
+@@ -1578,7 +1586,7 @@ pub const LIBRARIES_MOST_CODE: &str = "rt-libraries-most";
+ pub const ROWS_VIEWS_MOST_CODE: &str = "rt-rows-views-most";
+ 
+ /// The gauges the counts line carries at their highest ([`highest_gauges`]).
+-const HIGHEST_GAUGES: usize = 29;
++const HIGHEST_GAUGES: usize = 31;
+ 
+ /// The highest of each of [`highest_gauges`]'s gauges a look saw, in its order, over the
+ /// process's devices.
+@@ -2001,6 +2009,14 @@ fn highest_gauges(g: &rt::Gauges) -> [(&'static str, u64); HIGHEST_GAUGES] {
+         (PREPROCESS_IDLE_MOST_CODE, g.preprocess_idle_bytes),
+         (TEXTURE_BLOCK_HELD_MOST_CODE, g.texture_block_held_bytes),
+         (TEXTURE_BLOCK_BYTES_MOST_CODE, g.texture_block_bytes),
++        (
++            TEXTURE_BLOCK_SPARSE_BLOCKS_MOST_CODE,
++            g.texture_block_sparse_blocks,
++        ),
++        (
++            TEXTURE_BLOCK_SPARSE_BYTES_MOST_CODE,
++            g.texture_block_sparse_bytes,
++        ),
+         (PRIVATE_TAKE_MOST_CODE, g.private_take_bytes),
+         (PIPELINE_CACHE_MOST_CODE, g.pipeline_cache_bytes),
+         (RESOLVE_IMAGES_MOST_CODE, g.resolve_images),
+@@ -4248,7 +4264,20 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+     fn own_memory_budget(&self) -> u64 {
+         let raw = self.rt.raw();
+         // SAFETY: the instance and physical device are rt's, read only, while the device lives.
+-        unsafe { identity::device_local_budget_of(raw.instance, raw.physical_device) }
++        let budget = unsafe { identity::device_local_budget_of(raw.instance, raw.physical_device) };
++        #[cfg(target_os = "android")]
++        {
++            // Cap Android unified-memory budget to 2 GiB so SurfaceCaches gets
++            // cache_budget = 1024 MiB (>= 848 MiB invariant) and deferred_budget = 512 MiB
++            // instead of 4.0-5.65 GiB, allowing sweep_shapes() to LRU-evict unreferenced clean
++            // IOSurface shapes on 3x.
++            const ANDROID_OWN_MEMORY_BUDGET_CAP: u64 = 2 * 1024 * 1024 * 1024;
++            budget.min(ANDROID_OWN_MEMORY_BUDGET_CAP)
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            budget
++        }
+     }
+ 
+     /// Every heap's size, as the Vulkan platform answers.
+@@ -5847,6 +5876,8 @@ mod tests {
+             PREPROCESS_IDLE_MOST_CODE,
+             TEXTURE_BLOCK_HELD_MOST_CODE,
+             TEXTURE_BLOCK_BYTES_MOST_CODE,
++            TEXTURE_BLOCK_SPARSE_BLOCKS_MOST_CODE,
++            TEXTURE_BLOCK_SPARSE_BYTES_MOST_CODE,
+             PRIVATE_TAKE_MOST_CODE,
+             PIPELINE_CACHE_MOST_CODE,
+             RESOLVE_IMAGES_MOST_CODE,
+@@ -5883,6 +5914,8 @@ mod tests {
+         g.preprocess_idle_bytes = 64 << 20;
+         g.texture_block_held_bytes = 48 << 20;
+         g.texture_block_bytes = 40 << 20;
++        g.texture_block_sparse_blocks = 2;
++        g.texture_block_sparse_bytes = 128 << 20;
+         g.private_take_bytes = 16 << 20;
+         g.pipeline_cache_bytes = 30 << 20;
+         g.resolve_images = 2;
+@@ -5914,6 +5947,8 @@ mod tests {
+         g.preprocess_idle_bytes = 0;
+         g.texture_block_held_bytes = 32 << 20;
+         g.texture_block_bytes = 24 << 20;
++        g.texture_block_sparse_blocks = 1;
++        g.texture_block_sparse_bytes = 64 << 20;
+         g.pipeline_cache_bytes = 1 << 20;
+         g.resolve_images = 1;
+         g.resolve_image_bytes = 4 << 20;
+@@ -5965,6 +6000,8 @@ mod tests {
+                 64 << 20,
+                 48 << 20,
+                 40 << 20,
++                2,
++                128 << 20,
+                 16 << 20,
+                 31 << 20,
+                 3,

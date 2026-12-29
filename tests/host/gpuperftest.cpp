@@ -331,11 +331,12 @@ void test_late_frame_workers() {
   check(perf.refresh_due(0), "fast pictures request a scan even without swap timing");
   check(fake.scans == 1, "the present thread does not scan");
   perf.apply_placement();
-  check(fake.scans == 2 && fake.nices.size() == 4 && fake.pins.size() == 3 &&
+  check(fake.scans == 2 && fake.nices.size() == 4 && fake.pins.size() == 4 &&
             fake.nices[1] == std::make_pair(102, -8) && fake.nices[2] == std::make_pair(103, -4) &&
             fake.nices[3] == std::make_pair(104, GpuPerf::kCompileNice) &&
-            GpuPerf::kCompileNice == 0,
-        "late ring gets -8, lane gets secondary -4, compiler gets nice 0 unpinned");
+            GpuPerf::kCompileNice == 0 &&
+            joined(fake.affinities[104]) == "1,2,3,4,5,6,7",
+        "late ring gets -8, lane gets secondary -4, compiler gets nice 0 pinned off prime");
 
   fake.threads[1] = {105, "rvg-ring0-0"};
   requests = 0;
@@ -1826,10 +1827,10 @@ int main() {
       check(fake.current_nice[tid] == -4 && joined(fake.affinities[tid]) == "4,5,6,7",
             "secondary GPU worker gets nice -4 on Mid-P 4-7");
     }
-    check(fake.current_nice[10] == 0 && joined(fake.affinities[10]) == "0,1,2,3,4,5,6,7,8,9",
-          "rvg-compile-0 resets leaked -8/4-9 to nice 0 unpinned (#5129)");
-    check(fake.current_nice[11] == 10 && joined(fake.affinities[11]) == "0,1,2,3,4,5,6,7,8,9",
-          "reims-vgpu.prec resets leaked -8/4-9 to nice +10 unpinned");
+    check(fake.current_nice[10] == 0 && joined(fake.affinities[10]) == "0,1,2,3,4,5,6,7",
+          "rvg-compile-0 resets leaked -8/4-9 to nice 0 pinned off prime (0-7) on 3-cluster");
+    check(fake.current_nice[11] == 10 && joined(fake.affinities[11]) == "0,1,2,3",
+          "reims-vgpu.prec resets leaked -8/4-9 to nice +10 pinned to E-cores (0-3) on 3-cluster");
     for (int32_t tid : {12, 13, 14, 15, 16, 17}) {
       check(fake.current_nice[tid] == 0 && joined(fake.affinities[tid]) == "0,1,2,3,4,5,6,7,8,9",
             "non-frame / idle rvg-queue-* resets leaked -8/4-9 to nice 0 unpinned");
@@ -1859,6 +1860,113 @@ int main() {
     perf.apply_placement();
     check(fake.current_nice[17] == 0 && joined(fake.affinities[17]) == "0,1,2,3,4,5,6,7,8,9",
           "rvg-queue-0 returning idle resets to nice 0 unpinned");
+  }
+  // 3-cluster compile/precompile pinning: Pixel 10 (2E + 5M + 1P), <2 E-cores fallback, and
+  // non-3-cluster unpinned preservation + unpinning on exit from 3-cluster.
+  {
+    // Pixel 10: 2x E (0-1), 5x Mid-P (2-6), 1x Prime (7).
+    Fake fake;
+    g = &fake;
+    fake.policies = {{1950000, {0, 1}}, {3050000, {2, 3, 4, 5, 6}}, {3780000, {7}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.threads = {
+        {1, "m2v-submit"},
+        {2, "rvg-lane-0"},
+        {3, "rvg-compile-0"},
+        {4, "reims-vgpu.prec"},
+    };
+    for (const auto& t : fake.threads) {
+      fake.affinities[t.tid] = fake.allowed;
+      fake.current_nice[t.tid] = 0;
+    }
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    check(perf.three_cluster() && joined(perf.plan().e_cpus) == "0,1" &&
+              joined(perf.plan().non_prime_cpus) == "0,1,2,3,4,5,6",
+          "Pixel 10 2E+5M+1P exposes e_cpus=0-1 and non_prime_cpus=0-6");
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(10));
+    perf.apply_placement();
+    check(fake.current_nice[3] == 0 && joined(fake.affinities[3]) == "0,1,2,3,4,5,6",
+          "Pixel 10 rvg-compile-0 gets nice 0 pinned to non_prime_cpus (0-6)");
+    check(fake.current_nice[4] == 10 && joined(fake.affinities[4]) == "0,1",
+          "Pixel 10 reims-vgpu.prec gets nice +10 pinned to e_cpus (0-1)");
+    // Repeated scan with unchanged affinities issues no extra set_cpus/set_nice calls.
+    const size_t pins_before = fake.pins.size();
+    const size_t nices_before = fake.nices.size();
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before && fake.nices.size() == nices_before,
+          "stable 3-cluster compile/precompile placement is idempotent");
+    // Drifted affinity on rvg-compile-0 is re-pinned off prime.
+    fake.affinities[3] = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before + 1 && fake.pins.back().first == 3 &&
+              joined(fake.affinities[3]) == "0,1,2,3,4,5,6",
+          "drifted rvg-compile-0 affinity is re-pinned to non_prime_cpus");
+    // Losing cpu0 leaves only 1 E-core (1): precompile falls back to non_prime_cpus (1-6).
+    fake.allowed = {1, 2, 3, 4, 5, 6, 7};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(perf.three_cluster() &&
+              perf.plan().e_cpus.size() == 1 &&
+              joined(fake.affinities[3]) == "1,2,3,4,5,6" &&
+              joined(fake.affinities[4]) == "1,2,3,4,5,6",
+          "3-cluster with <2 E-cores falls back precompile affinity to non_prime_cpus (1-6)");
+    // Losing prime core 7 drops three_cluster: compile and precompile unpin to allowed (1-6).
+    fake.allowed = {1, 2, 3, 4, 5, 6};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(!perf.three_cluster() && joined(fake.affinities[3]) == "1,2,3,4,5,6" &&
+              joined(fake.affinities[4]) == "1,2,3,4,5,6",
+          "leaving 3-cluster unpins compile and precompile to allowed CPUs");
+    // Restoring 0-7 re-pins compile to 0-6 and precompile back to e_cpus 0-1.
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(perf.three_cluster() && joined(fake.affinities[3]) == "0,1,2,3,4,5,6" &&
+              joined(fake.affinities[4]) == "0,1",
+          "returning to 3-cluster re-pins compile to non_prime_cpus and precompile to e_cpus");
+  }
+  {
+    // 3-cluster topology with 1 E-core from startup (1E + 5M + 1P): precompile uses non_prime_cpus.
+    Fake fake;
+    g = &fake;
+    fake.policies = {{1950000, {0}}, {3050000, {1, 2, 3, 4, 5}}, {3780000, {6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.threads = {{1, "rvg-compile-0"}, {2, "reims-vgpu.prec"}};
+    for (const auto& t : fake.threads) {
+      fake.affinities[t.tid] = fake.allowed;
+      fake.current_nice[t.tid] = 0;
+    }
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(20));
+    perf.apply_placement();
+    check(perf.three_cluster() && perf.plan().e_cpus.size() == 1 &&
+              joined(fake.affinities[1]) == "0,1,2,3,4,5" &&
+              joined(fake.affinities[2]) == "0,1,2,3,4,5",
+          "startup 1E+5M+1P pins both compile and precompile to non_prime_cpus (0-5)");
+  }
+  {
+    // Non-3-cluster heterogeneous SoC (SM8735-like with 2 clusters: 2E + 6P): compile and
+    // precompile stay unpinned with zero set_cpus calls.
+    Fake fake;
+    g = &fake;
+    fake.policies = {{2035000, {6, 7}}, {3000000, {0, 1, 2, 3, 4, 5}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.threads = {{1, "rvg-compile-0"}, {2, "reims-vgpu.prec"}};
+    for (const auto& t : fake.threads) {
+      fake.affinities[t.tid] = fake.allowed;
+      fake.current_nice[t.tid] = 0;
+    }
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(30));
+    perf.apply_placement();
+    check(!perf.three_cluster() && fake.pins.empty() &&
+              fake.current_nice[1] == 0 && fake.current_nice[2] == 10,
+          "non-3-cluster SoC keeps compile (nice 0) and precompile (nice +10) unpinned");
   }
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;

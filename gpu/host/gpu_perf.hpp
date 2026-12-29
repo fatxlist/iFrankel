@@ -410,31 +410,63 @@ class GpuPerf {
         if (cls == PlacementClass::kCompile || cls == PlacementClass::kPrecompile) {
           const int target_nice =
               (cls == PlacementClass::kCompile) ? kCompileNice : kPrecompileNice;
-          reset_leaked_affinity_locked(t.tid);
+          const std::vector<int>& target_cpus = target_cpus_for(cls);
+          const bool pin_bg = plan_.three_cluster && !target_cpus.empty();
+          if (pin_bg) {
+            reconcile_managed_comm_locked(t.tid, t.comm);
+          } else {
+            reset_leaked_affinity_locked(t.tid);
+          }
+          const std::vector<int> expected_cpus = pin_bg ? target_cpus : std::vector<int>{};
           int cur_nice = 0;
           const bool have_nice = seams_.get_nice && seams_.get_nice(t.tid, &cur_nice) == 0;
           auto it = background_.find(t.tid);
-          if (it != background_.end() && it->second.comm == t.comm &&
-              it->second.nice_val == target_nice && (!have_nice || cur_nice == target_nice)) {
-            continue;
-          }
-          if (have_nice && cur_nice == target_nice) {
-            background_[t.tid] = {t.comm, target_nice};
-            bg_refused_.erase(t.tid);
-            continue;
-          }
-          if (seams_.set_nice(t.tid, target_nice) == 0) {
-            background_[t.tid] = {t.comm, target_nice};
-            bg_refused_.erase(t.tid);
-          } else {
-            int err = errno;
-            auto rit = bg_refused_.find(t.tid);
-            if (rit == bg_refused_.end() || rit->second != t.comm) {
-              bg_refused_[t.tid] = t.comm;
-              say_("the CPU placement: the background priority for %s (%d) on tid %d was refused; "
-                   "the next scan tries it again",
-                   t.comm.c_str(), err, static_cast<int>(t.tid));
+          const bool same_bg =
+              it != background_.end() && it->second.comm == t.comm &&
+              it->second.nice_val == target_nice;
+          const bool nice_ok_already =
+              (have_nice && cur_nice == target_nice) || (!have_nice && same_bg);
+          const bool aff_ok_already = !pin_bg || affinity_intact_locked(t.tid, target_cpus);
+          if (nice_ok_already && aff_ok_already) {
+            if (!same_bg || it->second.cpus != expected_cpus) {
+              background_[t.tid] = {t.comm, target_nice, expected_cpus};
+              bg_refused_.erase(t.tid);
             }
+            continue;
+          }
+          bool nice_ok = nice_ok_already;
+          if (!nice_ok) {
+            if (seams_.set_nice(t.tid, target_nice) == 0) {
+              nice_ok = true;
+              bg_refused_.erase(t.tid);
+            } else {
+              int err = errno;
+              auto rit = bg_refused_.find(t.tid);
+              if (rit == bg_refused_.end() || rit->second != t.comm) {
+                bg_refused_[t.tid] = t.comm;
+                say_("the CPU placement: the background priority for %s (%d) on tid %d was refused; "
+                     "the next scan tries it again",
+                     t.comm.c_str(), err, static_cast<int>(t.tid));
+              }
+            }
+          }
+          bool aff_ok = aff_ok_already;
+          if (!aff_ok) {
+            if (seams_.set_cpus(t.tid, target_cpus) == 0) {
+              aff_ok = true;
+              auto& entry = managed_affinity_[t.tid];
+              entry.cpus = target_cpus;
+              entry.comm = t.comm;
+            } else {
+              note_refusal(t.tid, t.comm, Refusal{true, true, errno});
+            }
+          }
+          if (nice_ok && aff_ok) {
+            background_[t.tid] = {t.comm, target_nice, expected_cpus};
+          } else if (nice_ok) {
+            background_[t.tid] = {t.comm, target_nice, {}};
+          } else {
+            background_.erase(t.tid);
           }
         } else {
           background_.erase(t.tid);
@@ -487,8 +519,8 @@ class GpuPerf {
 
   enum class PlacementClass : uint8_t {
     kNone = 0,
-    kCompile,     // synchronous shader compile (rvg-compile-*): nice 0, unpinned (#5129)
-    kPrecompile,  // background precompile (reims-vgpu.prec): nice +10, unpinned
+    kCompile,     // synchronous shader compile (rvg-compile-*): nice 0, non-prime on 3-cluster (#5129)
+    kPrecompile,  // background precompile (reims-vgpu.prec): nice +10, E-cores (>=2) else non-prime on 3-cluster
     kSecondary,   // secondary vGPU & gpu-client-* & active rvg-queue-*: nice -4, Mid-P
     kCritical,    // core frame/window/display/control/ring0/rt-h: nice -8, P+Prime
   };
@@ -652,6 +684,9 @@ class GpuPerf {
 
   const std::vector<int>& target_cpus_for(PlacementClass cls) const {
     if (cls == PlacementClass::kSecondary && plan_.three_cluster) return plan_.mid_p_cpus;
+    if (cls == PlacementClass::kCompile && plan_.three_cluster) return plan_.non_prime_cpus;
+    if (cls == PlacementClass::kPrecompile && plan_.three_cluster)
+      return plan_.e_cpus.size() >= 2 ? plan_.e_cpus : plan_.non_prime_cpus;
     return plan_.cpus;
   }
 
@@ -915,6 +950,8 @@ class GpuPerf {
     const bool changed = !was_planned || next.has_p_cores != plan_.has_p_cores ||
                          next.three_cluster != plan_.three_cluster ||
                          next.mid_p_cpus != plan_.mid_p_cpus ||
+                         next.e_cpus != plan_.e_cpus ||
+                         next.non_prime_cpus != plan_.non_prime_cpus ||
                          next.cpus != plan_.cpus || next.why != plan_.why;
     plan_ = std::move(next);
     if (changed) {
@@ -923,8 +960,11 @@ class GpuPerf {
       } else if (plan_.three_cluster) {
         std::string crit = format_cpus(plan_.cpus);
         std::string sec = format_cpus(plan_.mid_p_cpus);
-        say_("the CPU placement: %s; critical threads get nice -8 on cpu %s, secondary nice -4 on cpu %s",
-             plan_.why.c_str(), crit.c_str(), sec.c_str());
+        std::string comp = format_cpus(target_cpus_for(PlacementClass::kCompile));
+        std::string prec = format_cpus(target_cpus_for(PlacementClass::kPrecompile));
+        say_("the CPU placement: %s; critical threads get nice -8 on cpu %s, secondary nice -4 on cpu %s, "
+             "compile nice 0 on cpu %s, precompile nice +10 on cpu %s",
+             plan_.why.c_str(), crit.c_str(), sec.c_str(), comp.c_str(), prec.c_str());
       } else {
         std::string cpus = format_cpus(plan_.cpus);
         say_("the CPU placement: %s; the frame threads get nice -8 on cpu %s", plan_.why.c_str(),
@@ -1142,6 +1182,7 @@ class GpuPerf {
   struct BackgroundState {
     std::string comm;
     int nice_val = 0;
+    std::vector<int> cpus;
   };
   // Under lock: each compile/precompile thread already placed, by name and nice.
   std::unordered_map<int32_t, BackgroundState> background_;

@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:00:50 +0400
+Subject: [PATCH] Runtime: persist pre-seed and small seeded pipeline cache
+ growth and log m2v-pipe misses
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs    | 292 +++++++++++++++++---
+ crates/metal2vulkan-runtime/src/pipeline.rs |  30 +-
+ crates/metal2vulkan-runtime/src/stage.rs    |   2 +-
+ 3 files changed, 281 insertions(+), 43 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index d0af5b8282a46d3557dcc02059852ca7cdfd2158..6b3a987607c139349689e74f19f9e00808b2573d 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -192,7 +192,9 @@ use std::hash::Hash;
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
++use std::sync::atomic::{
++    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst,
++};
+ use std::sync::{
+     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+     RwLockWriteGuard, TryLockError,
+@@ -231,6 +233,14 @@ const MIN_WRITE_DELTA: u64 = 256 * 1024;
+ const MIN_WRITE_INTERVAL_NANOS: u64 = 5_000_000_000;
+ /// Coalesce the smaller additions from opening several screens. Only the reaper waits.
+ const IDLE_NANOS: u64 = 10_000_000_000;
++/// Minimum byte growth for a seeded cache's idle checkpoint: 4 KiB so a handful of newly compiled
++/// UI pipelines (Control Center, Keyboard, Settings) still persist.
++const IDLE_SEEDED_WRITE_DELTA: u64 = 4 * 1024;
++/// Minimum spacing between idle checkpoint writes on the same cache: 30 s, in nanoseconds of
++/// [`host_time`], re-arming idle persistence instead of permanently blocking it after one write.
++const IDLE_WRITE_COOLDOWN_NANOS: u64 = 30_000_000_000;
++/// Maximum `m2v-pipe:` lines emitted per device when `M2V_SLOW_PIPELINE_US` is unset.
++const PIPE_LOG_CAP: u32 = 64;
+ /// The age past which a blob's or a stage entry's temporary file ([`write_whole`]) is a write's
+ /// that ended before its rename, its process killed or crashed, and the prune of its directory
+ /// removes it ([`prune_blobs`], `crate::stage`'s): a write's file lives only for that write. A
+@@ -1670,6 +1680,8 @@ pub(crate) struct Caches {
+     retry_at: AtomicU64,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
++    /// Number of `m2v-pipe:` stderr lines emitted by this device under the default cap.
++    pipe_log_lines: AtomicU32,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+     pending: Mutex<Pending>,
+     /// Whether the reaper's writes wait, for a test.
+@@ -1773,8 +1785,9 @@ struct Pipelines {
+     seeding: bool,
+     /// The cache creations take; none where the driver made none.
+     current: Option<Arc<PipelineCache>>,
+-    /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
+-    retired: Vec<Arc<PipelineCache>>,
++    /// The caches a fresh one or the blob's replaced, each with whether it is a pre-seed cache
++    /// whose pipelines should be merged into `current` once no creation holds it.
++    retired: Vec<(Arc<PipelineCache>, bool)>,
+     /// The size of the current cache's data when the blob was last written from it, or its write
+     /// skipped past the bound, or when it was made: what the next write must grow past.
+     written: u64,
+@@ -1800,8 +1813,9 @@ enum Persistence {
+ impl Pipelines {
+     /// Installs a cache seeded from an existing on-disk blob and resets per-cache write state.
+     fn install_seeded(&mut self, seeded: vk::PipelineCache, written: u64) {
+-        let empty = self.current.replace(Arc::new(PipelineCache(seeded)));
+-        self.retired.extend(empty);
++        if let Some(empty) = self.current.replace(Arc::new(PipelineCache(seeded))) {
++            self.retired.push((empty, true));
++        }
+         self.written = written;
+         self.persistence = Persistence::Seeded;
+         self.last_write_at = None;
+@@ -1821,8 +1835,12 @@ impl Pipelines {
+     /// Replaces `current` with a fresh empty cache of `fresh_size` bytes after exceeding the
+     /// bound, retiring the previous cache and resetting per-cache write state.
+     fn replace_past_bound(&mut self, fresh: vk::PipelineCache, fresh_size: u64) {
+-        let old = self.current.replace(Arc::new(PipelineCache(fresh)));
+-        self.retired.extend(old);
++        for (_, merge) in &mut self.retired {
++            *merge = false;
++        }
++        if let Some(old) = self.current.replace(Arc::new(PipelineCache(fresh))) {
++            self.retired.push((old, false));
++        }
+         self.written = fresh_size;
+         self.persistence = Persistence::Unpersisted;
+         self.last_write_at = None;
+@@ -1977,6 +1995,7 @@ impl Pending {
+ pub(crate) struct Creation<'a> {
+     core: &'a Core,
+     cache: Option<Arc<PipelineCache>>,
++    seeded: bool,
+     _shared: RwLockReadGuard<'a, ()>,
+     /// Held by the process's first creation: let go last.
+     _first: Option<Alone<'static>>,
+@@ -2046,6 +2065,11 @@ impl Creation<'_> {
+             .as_ref()
+             .map_or(vk::PipelineCache::null(), |cache| cache.0)
+     }
++
++    /// Whether the cache handle came from a seeded on-disk pipeline cache blob.
++    pub(crate) fn seeded(&self) -> bool {
++        self.seeded
++    }
+ }
+ 
+ impl Drop for Creation<'_> {
+@@ -2080,6 +2104,7 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
+         // Through the empty cache: what it compiles is not in this run's blob.
+         core.counters.count(Metric::CreationsBeforeSeed);
+     }
++    let seeded = pipelines.persistence == Persistence::Seeded;
+     let cache = pipelines.current.clone();
+     drop(pipelines);
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2087,6 +2112,7 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
+     Creation {
+         core,
+         cache,
++        seeded,
+         _shared: shared,
+         _first: first,
+     }
+@@ -2168,6 +2194,7 @@ impl Caches {
+             idle_pending: AtomicBool::new(false),
+             retry_at: AtomicU64::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
++            pipe_log_lines: AtomicU32::new(0),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             writes_stalled: AtomicBool::new(false),
+@@ -2208,6 +2235,21 @@ impl Caches {
+         DELAY_NEXT_SEED.with(|delay| delay.set(by));
+     }
+ 
++    /// Reserves one `m2v-pipe:` log slot under the default per-device line cap.
++    pub(crate) fn take_pipe_log_slot(&self) -> bool {
++        let mut cur = self.pipe_log_lines.load(Relaxed);
++        while cur < PIPE_LOG_CAP {
++            match self
++                .pipe_log_lines
++                .compare_exchange_weak(cur, cur + 1, Relaxed, Relaxed)
++            {
++                Ok(_) => return true,
++                Err(next) => cur = next,
++            }
++        }
++        false
++    }
++
+     /// Creations that have not ended, those waiting for [`Caches::creations`] among them.
+     pub(crate) fn creating(&self) -> usize {
+         self.creating.load(SeqCst)
+@@ -2701,9 +2743,6 @@ impl Caches {
+         pipelines.seeding = self.dir.is_some() && header.is_some();
+         drop(pipelines);
+         self.made.notify_all();
+-        if let Some(store) = &self.store {
+-            store.list();
+-        }
+         if let (Some(dir), Some(header)) = (&self.dir, header) {
+             let name = blob_name(&header);
+             prune_blobs(dir, &name);
+@@ -2727,6 +2766,11 @@ impl Caches {
+         }
+         // Where no blob was taken, the empty cache stays the one creations take.
+         lock(&self.pipelines).seeding = false;
++        // Enumerate on-disk translation/render names after installing the seeded pipeline cache so
++        // thousands of directory entries do not widen the `creations_before_seed` window.
++        if let Some(store) = &self.store {
++            store.list();
++        }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.seeded
+             .store(true, std::sync::atomic::Ordering::Release);
+@@ -2827,10 +2871,13 @@ impl Caches {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(true);
+         // SAFETY: the caller's contract; no creation runs while `alone` is held.
++        let merged = unsafe { self.merge_retired_alone(device, &alone) };
+         let write = unsafe { self.look_alone(device, counters, idle) };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(false);
+         drop(alone);
++        // SAFETY: the merged retired caches are no longer referenced by any creation.
++        unsafe { destroy(device, merged) };
+         if let Some((path, data, size)) = write {
+             self.write(path, &data, size, counters);
+         }
+@@ -2912,10 +2959,24 @@ impl Caches {
+             }
+             return true;
+         }
+-        let idle_floor = (written / 8).min(MIN_WRITE_DELTA);
+-        if pipelines.idle_used || delta < idle_floor {
++        let idle_floor = match pipelines.persistence {
++            Persistence::Seeded => (written / 8).min(IDLE_SEEDED_WRITE_DELTA),
++            Persistence::Unpersisted | Persistence::Cold => (written / 8).min(MIN_WRITE_DELTA),
++        };
++        if delta < idle_floor {
+             return false;
+         }
++        if pipelines.idle_used {
++            let Some(last) = pipelines.last_write_at else {
++                return false;
++            };
++            let cooldown_due = last.saturating_add(IDLE_WRITE_COOLDOWN_NANOS);
++            if now < cooldown_due {
++                self.retry_at.store(cooldown_due, Relaxed);
++                return false;
++            }
++            pipelines.idle_used = false;
++        }
+         if !idle {
+             self.idle_pending.store(true, Relaxed);
+             return false;
+@@ -2924,21 +2985,85 @@ impl Caches {
+         true
+     }
+ 
+-    /// Destroys each replaced cache that no creation holds.
++    /// Merges any retired pre-seed caches that no creation holds (`Arc::strong_count == 1`) into
++    /// `current` while holding the exclusive [`Caches::creations`] guard (strictly `creations`
++    /// before `pipelines`), returning the merged caches for the caller to destroy.
+     ///
+     /// # Safety
+     ///
+-    /// `device` is the device of the caches.
+-    unsafe fn reap(&self, device: &ash::Device) {
++    /// `device` is the device of the caches, and `_alone` guarantees no creation uses `current`.
++    unsafe fn merge_retired_alone(
++        &self,
++        device: &ash::Device,
++        _alone: &RwLockWriteGuard<'_, ()>,
++    ) -> Vec<Arc<PipelineCache>> {
+         let mut pipelines = lock(&self.pipelines);
+-        // A replaced cache is never handed out again: once the list holds its last reference,
+-        // no creation holds it.
+-        let (idle, held) =
+-            (pipelines.retired.drain(..)).partition(|old| Arc::strong_count(old) == 1);
+-        pipelines.retired = held;
++        let mut to_merge = Vec::new();
++        let mut kept = Vec::with_capacity(pipelines.retired.len());
++        for (old, merge) in pipelines.retired.drain(..) {
++            if merge && Arc::strong_count(&old) == 1 {
++                to_merge.push(old);
++            } else {
++                kept.push((old, merge));
++            }
++        }
++        pipelines.retired = kept;
++        let current = (!to_merge.is_empty()).then(|| pipelines.current.clone()).flatten();
+         drop(pipelines);
++        if let Some(current) = current.filter(|c| c.0 != vk::PipelineCache::null()) {
++            for old in &to_merge {
++                if old.0 != vk::PipelineCache::null() {
++                    // SAFETY: `_alone` excludes concurrent creations on `current.0`, and
++                    // `Arc::strong_count(old) == 1` guarantees no thread uses `old.0`.
++                    let _ = unsafe { device.merge_pipeline_caches(current.0, &[old.0]) };
++                }
++            }
++        }
++        to_merge
++    }
++
++    /// Destroys each replaced cache that no creation holds, first merging any retired pre-seed
++    /// cache into `current` under the exclusive [`Caches::creations`] guard. Must only be called
++    /// when neither [`Caches::creations`] nor [`Caches::pipelines`] is held.
++    ///
++    /// # Safety
++    ///
++    /// `device` is the device of the caches.
++    unsafe fn reap(&self, device: &ash::Device) {
++        let (idle, has_mergeable) = {
++            let mut pipelines = lock(&self.pipelines);
++            let mut idle = Vec::new();
++            let mut kept = Vec::with_capacity(pipelines.retired.len());
++            let mut has_mergeable = false;
++            for (old, merge) in pipelines.retired.drain(..) {
++                if Arc::strong_count(&old) == 1 {
++                    if merge {
++                        has_mergeable = true;
++                        kept.push((old, true));
++                    } else {
++                        idle.push(old);
++                    }
++                } else {
++                    kept.push((old, merge));
++                }
++            }
++            pipelines.retired = kept;
++            (idle, has_mergeable)
++        };
+         // SAFETY: the caches are the device's, and no creation holds them.
+         unsafe { destroy(device, idle) };
++        if has_mergeable {
++            if let Some(alone) = self.alone() {
++                // SAFETY: `alone` holds `creations` exclusive; `pipelines` is not held.
++                let merged = unsafe { self.merge_retired_alone(device, &alone) };
++                drop(alone);
++                if !merged.is_empty() {
++                    self.grown.store(true, SeqCst);
++                }
++                // SAFETY: the merged caches have `Arc::strong_count == 1` and are unreferenced.
++                unsafe { destroy(device, merged) };
++            }
++        }
+     }
+ 
+     /// The device's blob, where it keeps one and its directory is writable.
+@@ -3011,20 +3136,31 @@ impl Caches {
+             }
+             std::thread::sleep(LAST_WRITE_STEP);
+         };
++        // SAFETY: `alone` excludes all creations on `current.0`.
++        let merged = unsafe { self.merge_retired_alone(device, &alone) };
+         let (current, written) = {
+             let pipelines = lock(&self.pipelines);
+             (pipelines.current.clone(), pipelines.written)
+         };
+         let Some(current) = current else {
++            drop(alone);
++            // SAFETY: unreferenced retired caches.
++            unsafe { destroy(device, merged) };
+             return;
+         };
+         // SAFETY: the cache is the device's, and no creation runs while `alone` is held.
+         let size = unsafe { data_size(device, current.0) };
+         if size == written {
++            drop(alone);
++            // SAFETY: unreferenced retired caches.
++            unsafe { destroy(device, merged) };
+             return;
+         }
+         if past() {
+             counters.count(Metric::PipelineCacheWritesSkipped);
++            drop(alone);
++            // SAFETY: unreferenced retired caches.
++            unsafe { destroy(device, merged) };
+             return;
+         }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -3032,6 +3168,8 @@ impl Caches {
+         // SAFETY: as above.
+         let data = unsafe { device.get_pipeline_cache_data(current.0) };
+         drop(alone);
++        // SAFETY: unreferenced retired caches.
++        unsafe { destroy(device, merged) };
+         if let Ok(data) = data {
+             self.write(path, &data, size, counters);
+         }
+@@ -3044,11 +3182,29 @@ impl Caches {
+     ///
+     /// `device` is the device of the caches, and no creation runs.
+     pub(crate) unsafe fn close(&self, device: &ash::Device, counters: &Counters) {
+-        let (current, written) = {
++        let (current, written, to_merge) = {
+             let mut pipelines = lock(&self.pipelines);
+-            (pipelines.current.take(), pipelines.written)
++            let mut to_merge = Vec::new();
++            let mut kept = Vec::with_capacity(pipelines.retired.len());
++            for (old, merge) in pipelines.retired.drain(..) {
++                if merge && Arc::strong_count(&old) == 1 {
++                    to_merge.push(old);
++                } else {
++                    kept.push((old, merge));
++                }
++            }
++            pipelines.retired = kept;
++            (pipelines.current.take(), pipelines.written, to_merge)
+         };
+         if let Some(current) = &current {
++            if current.0 != vk::PipelineCache::null() {
++                for old in &to_merge {
++                    if old.0 != vk::PipelineCache::null() {
++                        // SAFETY: no creation runs during `close()`.
++                        let _ = unsafe { device.merge_pipeline_caches(current.0, &[old.0]) };
++                    }
++                }
++            }
+             // SAFETY: the cache is the device's.
+             let size = unsafe { data_size(device, current.0) };
+             if let Some(path) = self.blob_to_write().filter(|_| size != written) {
+@@ -3062,7 +3218,17 @@ impl Caches {
+         }
+         let mut pipelines = lock(&self.pipelines);
+         // SAFETY: the caches are the device's, and no creation runs.
+-        unsafe { destroy(device, pipelines.retired.drain(..).chain(current)) };
++        unsafe {
++            destroy(
++                device,
++                pipelines
++                    .retired
++                    .drain(..)
++                    .map(|(old, _)| old)
++                    .chain(to_merge)
++                    .chain(current),
++            )
++        };
+         counters.set(Gauge::PipelineCacheBytes, 0);
+     }
+ }
+@@ -3125,11 +3291,18 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+     lock(&c.pipelines).record_write(burst1_size, idle_write_at);
+     assert_eq!(lock(&c.pipelines).persistence, Persistence::Seeded);
+ 
+-    // With the one-shot idle checkpoint spent, sub-25% growth does not write or re-arm idle.
++    // With the idle checkpoint in its 30 s cooldown, sub-25% growth does not write immediately
++    // and schedules a retry at `idle_write_at + IDLE_WRITE_COOLDOWN_NANOS`.
+     let quarter_mark = burst1_size + burst1_size / 4;
+     let past_interval = idle_write_at + MIN_WRITE_INTERVAL_NANOS;
+     assert!(!c.should_write(quarter_mark - 1, burst1_size, false, past_interval));
+-    assert_eq!(c.look_in(past_interval), None);
++    assert_eq!(
++        c.look_in(past_interval),
++        Some(Duration::from_nanos(
++            IDLE_WRITE_COOLDOWN_NANOS - MIN_WRITE_INTERVAL_NANOS
++        ))
++    );
++    c.retry_at.store(0, Relaxed);
+ 
+     // Burst 2: 4.5 MiB -> 6 MiB (+33.3%, below cold's 50% threshold) still qualifies under a
+     // seeded cache's 25% threshold, waiting only for MIN_WRITE_INTERVAL_NANOS without a quiesce.
+@@ -3169,33 +3342,50 @@ fn seeded_cache_persists_two_growth_bursts_across_idle_checkpoint() {
+ }
+ 
+ #[test]
+-fn large_seeded_cache_persists_small_growth_on_idle_checkpoint() {
++fn large_seeded_cache_persists_small_growth_on_idle_checkpoint_with_cooldown() {
+     let c = Caches::new(None, 1000, &Counters::new());
++    assert_eq!(IDLE_SEEDED_WRITE_DELTA, 4 * 1024);
++    assert_eq!(IDLE_WRITE_COOLDOWN_NANOS, 30_000_000_000);
+     let mib = 1024 * 1024;
+     let seed_size = 36 * mib;
+     lock(&c.pipelines).install_seeded(vk::PipelineCache::null(), seed_size);
+ 
+-    // Growth below MIN_WRITE_DELTA does not arm the idle checkpoint.
+-    assert!(!c.should_write(seed_size + MIN_WRITE_DELTA - 1, seed_size, false, 0));
++    // Growth below IDLE_SEEDED_WRITE_DELTA (4 KiB) does not arm the idle checkpoint.
++    assert!(!c.should_write(seed_size + IDLE_SEEDED_WRITE_DELTA - 1, seed_size, false, 0));
+     assert_eq!(c.look_in(0), None);
+ 
+-    // Growth of >= MIN_WRITE_DELTA (well below 12.5% of 36 MiB) arms the one-shot idle write.
+-    let grown_size = seed_size + 512 * 1024;
++    // Growth of exactly 4 KiB (1-16 new UI pipelines) arms and writes on the 10 s idle checkpoint.
++    let grown_size = seed_size + IDLE_SEEDED_WRITE_DELTA;
+     assert!(!c.should_write(grown_size, seed_size, false, 0));
+     assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
+     c.idle_pending.store(false, Relaxed);
+-    assert!(c.should_write(grown_size, seed_size, true, IDLE_NANOS));
++    let first_idle_at = IDLE_NANOS;
++    assert!(c.should_write(grown_size, seed_size, true, first_idle_at));
++    assert!(lock(&c.pipelines).idle_used);
++    lock(&c.pipelines).record_write(grown_size, first_idle_at);
++
++    // During the 30 s cooldown, further 4 KiB growth is deferred until `last_write_at + 30 s`.
++    let grown2 = grown_size + IDLE_SEEDED_WRITE_DELTA;
++    let during_cooldown = first_idle_at + MIN_WRITE_INTERVAL_NANOS;
++    c.created.store(during_cooldown, Relaxed);
++    assert!(!c.should_write(grown2, grown_size, false, during_cooldown));
++    assert!(!c.should_write(grown2, grown_size, true, during_cooldown));
++    assert_eq!(
++        c.look_in(during_cooldown),
++        Some(Duration::from_nanos(
++            IDLE_WRITE_COOLDOWN_NANOS - MIN_WRITE_INTERVAL_NANOS
++        ))
++    );
++
++    // Once the 30 s cooldown elapses, the idle checkpoint re-arms and persists the new growth.
++    let after_cooldown = first_idle_at + IDLE_WRITE_COOLDOWN_NANOS;
++    c.retry_at.store(0, Relaxed);
++    assert!(!c.should_write(grown2, grown_size, false, after_cooldown));
++    assert!(!lock(&c.pipelines).idle_used);
++    assert_eq!(c.look_in(after_cooldown), Some(Duration::ZERO));
++    c.idle_pending.store(false, Relaxed);
++    assert!(c.should_write(grown2, grown_size, true, after_cooldown));
+     assert!(lock(&c.pipelines).idle_used);
+-    lock(&c.pipelines).record_write(grown_size, IDLE_NANOS);
+-
+-    // Further sub-25% growth does not re-arm the one-shot idle checkpoint.
+-    assert!(!c.should_write(
+-        grown_size + 512 * 1024,
+-        grown_size,
+-        false,
+-        IDLE_NANOS + MIN_WRITE_INTERVAL_NANOS,
+-    ));
+-    assert_eq!(c.look_in(IDLE_NANOS + MIN_WRITE_INTERVAL_NANOS), None);
+ }
+ 
+ #[test]
+@@ -3424,3 +3614,23 @@ fn preload_populates_hot_record_and_queues_referenced_translations() {
+     caches2.join_removal();
+     let _ = fs::remove_dir_all(&dir);
+ }
++
++#[test]
++fn pipe_log_cap_and_retired_merge_flags() {
++    let c = Caches::new(None, 1000, &Counters::new());
++    for _ in 0..PIPE_LOG_CAP {
++        assert!(c.take_pipe_log_slot());
++    }
++    assert!(!c.take_pipe_log_slot());
++
++    // Pre-seed cache retired by `install_seeded` is marked mergeable; a cache retired by
++    // `replace_past_bound` is not, and clears any stale merge flag.
++    let mut p = lock(&c.pipelines);
++    p.current = Some(Arc::new(PipelineCache(vk::PipelineCache::null())));
++    p.install_seeded(vk::PipelineCache::null(), 4096);
++    assert_eq!(p.retired.len(), 1);
++    assert!(p.retired[0].1);
++    p.replace_past_bound(vk::PipelineCache::null(), 32);
++    assert_eq!(p.retired.len(), 2);
++    assert!(p.retired.iter().all(|(_, merge)| !merge));
++}
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 9a759b3657a0e83bb73983e751f74c53055cc092..fdef5e751ff7405dae4323ef8087bc7b5638abb7 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -2032,8 +2032,10 @@ pub(crate) fn created_through_cache(
+ ) -> Result<vk::Pipeline, Error> {
+     let creation = cache::creation(core);
+     let cache = creation.handle();
++    let seeded = creation.seeded();
++    let kind = if call.contains("Graphics") { "gfx" } else { "cmp" };
+     // Guard the driver call alone. Keep Vulkan's creation feedback and count failed calls too.
+-    let made = timed_creation(core, |feedback| {
++    let made = timed_creation(core, kind, seeded, |feedback| {
+         crate::driver_guard::guarded(|| create(cache, feedback)).unwrap_or_else(|signal| {
+             eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
+             Err((Vec::new(), vk::Result::ERROR_UNKNOWN))
+@@ -2043,6 +2045,18 @@ pub(crate) fn created_through_cache(
+     Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
+ }
+ 
++/// Threshold (ns) and whether output is capped to 64 lines per device for `m2v-pipe:` telemetry.
++fn slow_pipeline_config() -> (u64, bool) {
++    static CONFIG: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
++    *CONFIG.get_or_init(|| match std::env::var("M2V_SLOW_PIPELINE_US") {
++        Ok(val) => match val.trim().parse::<u64>() {
++            Ok(us) => (us.saturating_mul(1_000), false),
++            Err(_) => (2_000_000, true),
++        },
++        Err(_) => (2_000_000, true),
++    })
++}
++
+ /// `create`'s `vkCreateComputePipelines` or `vkCreateGraphicsPipelines` call of one pipeline, its
+ /// create info chaining the `VkPipelineCreationFeedbackCreateInfo` it is given (Vulkan 1.3's, so
+ /// every device of the floor takes it), which asks for the whole pipeline's feedback and no
+@@ -2052,6 +2066,8 @@ pub(crate) fn created_through_cache(
+ /// `Metrics::pipeline_cache_misses`), which count nothing where the driver left them invalid.
+ pub(crate) fn timed_creation(
+     core: &Core,
++    kind: &'static str,
++    seeded: bool,
+     create: impl FnOnce(&mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
+ ) -> Created {
+     let mut feedback = vk::PipelineCreationFeedback::default();
+@@ -2065,6 +2081,18 @@ pub(crate) fn timed_creation(
+         Err(_) => vk::PipelineCreationFeedbackFlags::empty(),
+     };
+     core.counters.pipeline_creation(nanos, flags);
++    let valid = flags.contains(vk::PipelineCreationFeedbackFlags::VALID);
++    let hit = flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
++    let (slow_ns, capped) = slow_pipeline_config();
++    if ((valid && !hit) || nanos >= slow_ns) && (!capped || core.caches.take_pipe_log_slot()) {
++        eprintln!(
++            "m2v-pipe: mono_ms={:.1} kind={kind} hit={} seed={} dur_ms={:.2}",
++            began as f64 / 1e6,
++            u8::from(hit),
++            u8::from(seeded),
++            nanos as f64 / 1e6,
++        );
++    }
+     made
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index c5efa770db8092e2ee14f5448b360154ef1d6f22..19986930a987c1931649040f9a38dc60d2a35f67 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -565,7 +565,7 @@ pub(crate) fn made(
+             });
+         }
+     };
+-    let created = timed_creation(core, |feedback| make(cache, module, feedback));
++    let created = timed_creation(core, "cmp", true, |feedback| make(cache, module, feedback));
+     // SAFETY: the cache and the module are the device's, and the create that used them has
+     // returned; a module may be destroyed while pipelines made of it are in use.
+     unsafe {
