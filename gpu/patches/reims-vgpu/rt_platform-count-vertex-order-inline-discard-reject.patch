@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:55:51 +0400
+Subject: [PATCH] rt_platform: count vertex-order inline discard rejections
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/render.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 411651741d9c248d8f09bb00f65f6eaf750df88c..258017ccce42d437655ad154d2ad19d014aaa853 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1824,6 +1824,8 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+             crate::answer::Counter::new("rt-inline-discard-rej-fetch");
+         static REJ_SELF_ATT: crate::answer::Counter =
+             crate::answer::Counter::new("rt-inline-discard-rej-self-att");
++        static REJ_VERTEX: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-vertex");
+         static REJ_BEGUN: crate::answer::Counter =
+             crate::answer::Counter::new("rt-inline-discard-rej-begun");
+         let held = self.open.lock();
+@@ -1860,6 +1862,10 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+                 REJ_SELF_ATT.count();
+                 Ok(false)
+             }
++            Ok(Some("vertex-order")) => {
++                REJ_VERTEX.count();
++                Ok(false)
++            }
+             Ok(Some("begun")) => {
+                 REJ_BEGUN.count();
+                 Ok(false)

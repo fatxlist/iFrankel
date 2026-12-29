@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:55:50 +0400
+Subject: [PATCH] render_encoder: stop emitting global vertex barrier and extra
+ overs in prepare_inline_discard
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 43 +++++++++++--------
+ 1 file changed, 24 insertions(+), 19 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 8029b3dfb2e559c857737b50af6c725ce39bf6ae..c860a6ab4cc7c2de060df28b907e10828f176cc3 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4753,19 +4753,18 @@ impl RenderCommandEncoder {
+                     let draws = &p.inner.compiled.draws;
+                     draws.vertex_writes || draws.vertex_textures
+                 });
++                // Fragment-only heap textures never trigger `vertex_waits()` (which checks only
++                // non-fragment stages). When `any_vertex_risk` is false, only linked buffers matter.
+                 let any_linked = unseen.placed()
+-                    && (buffers
++                    && buffers
+                         .iter()
+-                        .any(|&b| BufferObject::object(b).placement().is_some_and(|p| p.linked()))
+-                        || textures.iter().any(|&t| {
+-                            TextureObject::object(t)
+-                                .placement()
+-                                .is_some_and(|p| p.linked())
+-                        }));
++                        .any(|&b| BufferObject::object(b).placement().is_some_and(|p| p.linked()));
+                 !any_vertex_risk && !any_linked
+             }
+         };
+-        let needs_vertex_order = !vertex_waits_free;
++        if !vertex_waits_free {
++            return Ok(Some("vertex-order"));
++        }
+         for &tex in textures {
+             let bytes = TextureObject::object(tex).texel_bytes_in();
+             if self.pass.targets().any(|t| bytes.meet(&t.texture)) {
+@@ -4773,18 +4772,27 @@ impl RenderCommandEncoder {
+             }
+         }
+         // All fallible preconditions passed; pre-flush any pre-pass barriers now while `!self.begun`.
+-        if copies_over || self.core.counters.live(Gauge::ManagedOvers) > 0 {
++        let has_copied_tex = copies_over
++            && textures
++                .iter()
++                .any(|&t| over::copied(Some(TextureObject::object(t))) != 0);
++        let overs_ahead = copies_over && self.building().overs_ahead();
++        if has_copied_tex || overs_ahead || self.core.counters.live(Gauge::ManagedOvers) > 0 {
+             let mut backs = Vec::new();
+-            let copies = if copies_over {
+-                let reached = textures
++            let copies = if has_copied_tex || overs_ahead {
++                let reached_tex = textures
+                     .iter()
+-                    .map(|&t| (Reached::Texture(TextureObject::object(t)), Access::Read))
+-                    .chain(
++                    .map(|&t| (Reached::Texture(TextureObject::object(t)), Access::Read));
++                let reached_buf = overs_ahead
++                    .then(|| {
+                         buffers
+                             .iter()
+-                            .map(|&b| (Reached::Buffer(b.span()), Access::Read)),
+-                    );
+-                self.building().overs_owed(reached, false)
++                            .map(|&b| (Reached::Buffer(b.span()), Access::Read))
++                    })
++                    .into_iter()
++                    .flatten();
++                self.building()
++                    .overs_owed(reached_tex.chain(reached_buf), false)
+             } else {
+                 over::Copies::default()
+             };
+@@ -4803,9 +4811,6 @@ impl RenderCommandEncoder {
+         if self.begun {
+             return Ok(Some("begun"));
+         }
+-        if needs_vertex_order && !self.building().unseen().vertices_wait() {
+-            self.ordered()?;
+-        }
+         if self.core.heap_ids.any_linked() {
+             let met = self.away.met();
+             self.move_images(&met)?;

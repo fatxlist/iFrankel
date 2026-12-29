@@ -138,3 +138,4 @@ Runtime-split-Places-into-small-large-blocks-and-sof.patch
 Runtime-persist-pre-seed-and-small-seeded-pipeline-c.patch
 Avoid-empty-clear-render-pass-in-feedback_moves-and-.patch
 render_encoder-allow-pre-pass-vertex-order-and-row-t.patch
+render_encoder-stop-emitting-global-vertex-barrier-a.patch

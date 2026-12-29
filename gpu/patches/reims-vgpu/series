@@ -76,3 +76,4 @@ rt_platform-cap-Android-own_memory_budget-to-2-GiB-a.patch
 graphics-pause-precompile-and-throttle-background-co.patch
 Arm-inline-memoryless-discard-via-render_pass_hints.patch
 decode-rt-unblock-inline-discard-for-sample-heap-met.patch
+rt_platform-count-vertex-order-inline-discard-reject.patch
