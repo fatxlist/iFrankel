@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:52:18 +0400
+Subject: [PATCH] render_encoder: allow pre-pass vertex order and row textures
+ in prepare_inline_discard
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     | 73 ++++++++++---------
+ crates/metal2vulkan/tests/api_signatures.tsv  |  3 +-
+ 2 files changed, 40 insertions(+), 36 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 70fad972ec43d8cba43f41cde4fa30a63ab73feb..8029b3dfb2e559c857737b50af6c725ce39bf6ae 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4646,21 +4646,27 @@ impl RenderCommandEncoder {
+         })
+     }
+ 
++    /// Whether this encoder still has discardable `Memoryless` attachments whose inline stores
++    /// could be omitted before rendering begins.
++    pub fn has_discardable(&self) -> bool {
++        !self.begun && !self.secondary && !self.discard.is_empty()
++    }
++
+     /// Verifies that every draw in this pass can run inline on dynamic rendering without
+-    /// interrupting the rendering instance, pre-flushes any required `over`, `away`, and heap-alias
+-    /// barriers ahead of `begin`, and enables omitting discardable `Memoryless` stores (and
+-    /// keeping `render_area_hint`) without a secondary command buffer.
++    /// interrupting the rendering instance, pre-flushes any required `over`, vertex-ordering,
++    /// `away`, and heap-alias barriers ahead of `begin`, and enables omitting discardable
++    /// `Memoryless` stores (and keeping `render_area_hint`) without a secondary command buffer.
+     ///
+-    /// Returns `Ok(true)` when inline discarding is armed, or `Ok(false)` with no side effects
+-    /// when any precondition is not met.
++    /// Returns `Ok(None)` when inline discarding is armed, or `Ok(Some(reason))` with no side
++    /// effects when any precondition is not met.
+     pub fn prepare_inline_discard(
+         &mut self,
+         pipelines: &[&RenderPipelineState],
+         textures: &[&Texture],
+         buffers: &[&Buffer],
+-    ) -> Result<bool, Error> {
++    ) -> Result<Option<&'static str>, Error> {
+         if self.begun || self.secondary || self.discard.is_empty() {
+-            return Ok(false);
++            return Ok(Some("empty"));
+         }
+         if self.pass.objects.is_some()
+             || self.pass.samples != vk::SampleCountFlags::TYPE_1
+@@ -4671,46 +4677,39 @@ impl RenderCommandEncoder {
+             || self.visibility.is_some()
+             || !self.core.tile_reads(1)
+         {
+-            return Ok(false);
++            return Ok(Some("pass"));
+         }
+         if (self.pass.colors.iter().flatten())
+             .any(|t| t.stand_in.is_some() || t.ycbcr.is_some())
+         {
+-            return Ok(false);
++            return Ok(Some("pass"));
+         }
+         let copies_over = self.building().copies_over();
+         if copies_over && self.declared.copied > 0 {
+-            return Ok(false);
++            return Ok(Some("pass"));
+         }
+-        let has_copied_tex = copies_over
+-            && textures
+-                .iter()
+-                .any(|&t| over::copied(Some(TextureObject::object(t))) != 0);
+-        let mut has_rows = false;
+         for p in pipelines {
+             let compiled = &p.inner.compiled;
+             let draws = &compiled.draws;
+-            if draws.reads_unbound
+-                || draws.writes_unbound
+-                || draws.patches
++            if draws.reads_unbound || draws.writes_unbound {
++                return Ok(Some("pipe-unbound"));
++            }
++            if draws.patches
+                 || compiled.mesh.is_some()
+                 || !draws.stored.is_empty()
+                 || !draws.planes_fetched.is_empty()
+                 || draws.buffers.iter().any(|&(_, _, acc, _)| acc.writes())
+                 || draws.textures.iter().any(|&(_, _, acc)| acc.writes())
+             {
+-                return Ok(false);
+-            }
+-            if has_copied_tex && !draws.rows.is_empty() {
+-                has_rows = true;
++                return Ok(Some("pipe-write"));
+             }
+             for &color in &draws.fetched {
+                 if draws.in_place_colors.binary_search(&color).is_err() {
+-                    return Ok(false);
++                    return Ok(Some("pipe-fetch"));
+                 }
+                 let Some(target) = self.pass.colors.get(color as usize).and_then(Option::as_ref)
+                 else {
+-                    return Ok(false);
++                    return Ok(Some("pipe-fetch"));
+                 };
+                 let held = target.texture.emulation();
+                 let fmt = target.texture.descriptor().pixel_format;
+@@ -4726,7 +4725,7 @@ impl RenderCommandEncoder {
+                                 | crate::PixelFormat::BGRA10XR
+                         ));
+                 if !ok {
+-                    return Ok(false);
++                    return Ok(Some("pipe-fetch"));
+                 }
+             }
+             for &color in &draws.in_place_colors {
+@@ -4735,19 +4734,16 @@ impl RenderCommandEncoder {
+                 }
+                 let Some(target) = self.pass.colors.get(color as usize).and_then(Option::as_ref)
+                 else {
+-                    return Ok(false);
++                    return Ok(Some("pipe-fetch"));
+                 };
+                 if target.stand_in.is_some()
+                     || target.attachment.aspects != vk::ImageAspectFlags::COLOR
+                     || target.texture.emulation() != FormatEmulation::Direct
+                 {
+-                    return Ok(false);
++                    return Ok(Some("pipe-fetch"));
+                 }
+             }
+         }
+-        if has_rows {
+-            return Ok(false);
+-        }
+         let vertex_waits_free = {
+             let unseen = self.building().unseen();
+             if unseen.vertices_wait() {
+@@ -4769,13 +4765,11 @@ impl RenderCommandEncoder {
+                 !any_vertex_risk && !any_linked
+             }
+         };
+-        if !vertex_waits_free {
+-            return Ok(false);
+-        }
++        let needs_vertex_order = !vertex_waits_free;
+         for &tex in textures {
+             let bytes = TextureObject::object(tex).texel_bytes_in();
+             if self.pass.targets().any(|t| bytes.meet(&t.texture)) {
+-                return Ok(false);
++                return Ok(Some("self-att"));
+             }
+         }
+         // All fallible preconditions passed; pre-flush any pre-pass barriers now while `!self.begun`.
+@@ -4806,6 +4800,12 @@ impl RenderCommandEncoder {
+                 self.overs_between(copies, backs)?;
+             }
+         }
++        if self.begun {
++            return Ok(Some("begun"));
++        }
++        if needs_vertex_order && !self.building().unseen().vertices_wait() {
++            self.ordered()?;
++        }
+         if self.core.heap_ids.any_linked() {
+             let met = self.away.met();
+             self.move_images(&met)?;
+@@ -4867,8 +4867,11 @@ impl RenderCommandEncoder {
+             .owed(textures.iter().map(|&t| TextureObject::object(t)));
+         self.move_images(&away::barriers(&owed))?;
+         self.away.moved(owed);
++        if self.begun {
++            return Ok(Some("begun"));
++        }
+         self.inline_discard = true;
+-        Ok(true)
++        Ok(None)
+     }
+ 
+     /// Moves each image of `moves` whole to the feedback layout: the rendering ends, one barrier
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 2e50632a62c3c90fd16db12bb3af4ec82e884c33..7802c99d1605592aca81c3ee83f321f822f2f6a9 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6589,9 +6589,10 @@ method	metal2vulkan-runtime::RenderCommandEncoder::draw_primitives_indirect	pub
+ method	metal2vulkan-runtime::RenderCommandEncoder::end_encoding	pub fn end_encoding(mut self)
+ method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer	pub fn execute_commands_in_buffer(&mut self, buffer: &IndirectCommandBuffer, range: std::ops::Range<u32>) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer_with_range	pub fn execute_commands_in_buffer_with_range(&mut self, buffer: &IndirectCommandBuffer, range_buffer: &Buffer, offset: u64) -> Result<(), Error>
++method	metal2vulkan-runtime::RenderCommandEncoder::has_discardable	pub fn has_discardable(&self) -> bool
+ method	metal2vulkan-runtime::RenderCommandEncoder::memory_barrier	pub fn memory_barrier(&mut self) -> Result<(), Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::pass_kept_whole	pub fn pass_kept_whole(&self) -> Option<KeptWhole>
+-method	metal2vulkan-runtime::RenderCommandEncoder::prepare_inline_discard	pub fn prepare_inline_discard(&mut self, pipelines: &[&RenderPipelineState], textures: &[&Texture], buffers: &[&Buffer]) -> Result<bool, Error>
++method	metal2vulkan-runtime::RenderCommandEncoder::prepare_inline_discard	pub fn prepare_inline_discard(&mut self, pipelines: &[&RenderPipelineState], textures: &[&Texture], buffers: &[&Buffer]) -> Result<Option<&'static str>, Error>
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_alpha_test_reference_value	pub fn set_alpha_test_reference_value(&mut self, value: f32)
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_blend_color	pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32)
+ method	metal2vulkan-runtime::RenderCommandEncoder::set_color_store_action	pub fn set_color_store_action(&mut self, action: StoreAction, index: usize) -> Result<(), Error>

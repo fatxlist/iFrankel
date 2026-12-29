@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:53:00 +0400
+Subject: [PATCH] decode/rt: unblock inline discard for sample/heap/meta ops
+ and count reject reasons
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/core/platform/render.rs               |  3 +
+ .../src/rt_platform/render.rs                 | 66 ++++++++++++-
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 99 +++++++++++++++++--
+ crates/reims-vgpu/src/graphics/decode/mod.rs  | 23 +++++
+ .../reims-vgpu/src/graphics/decode/render.rs  | 26 ++++-
+ 5 files changed, 204 insertions(+), 13 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/render.rs b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+index 32fb12b080b399e02916de8d92a770e597167fd0..031bff1038c32f5a773fb0401ce3cd7f8c3743f6 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/render.rs
+@@ -1076,4 +1076,7 @@ pub trait RenderEncoder<P: Platform>: Handle {
+     ) -> RaiseResult<bool> {
+         Ok(false)
+     }
++    /// Notes that pre-pass inline discard was skipped before `prepare_inline_discard` because of
++    /// `tag` (`0` for a lookup miss, `0xffff` for stream truncation or a non-render op).
++    fn note_inline_discard_rejected(&self, _tag: u16) {}
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 49f4ee8b70620e8378584d36c9977f8a3c1d8376..411651741d9c248d8f09bb00f65f6eaf750df88c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1814,6 +1814,18 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+     ) -> RaiseResult<bool> {
+         static INLINE_DISCARDS: crate::answer::Counter =
+             crate::answer::Counter::new("rt-inline-discards");
++        static REJ_PASS: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-pass");
++        static REJ_UNBOUND: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-unbound");
++        static REJ_WRITE: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-write");
++        static REJ_FETCH: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-fetch");
++        static REJ_SELF_ATT: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-self-att");
++        static REJ_BEGUN: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-begun");
+         let held = self.open.lock();
+         let mut open = held.borrow_mut();
+         let Some(rt_enc) = open.rt.as_mut() else {
+@@ -1823,17 +1835,67 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+         let rt_texs: Vec<&rt::Texture> = textures.iter().map(|t| t.rt()).collect();
+         let rt_bufs: Vec<&rt::Buffer> = buffers.iter().map(|b| b.rt()).collect();
+         match rt_enc.prepare_inline_discard(&rt_pipes, &rt_texs, &rt_bufs) {
+-            Ok(true) => {
++            Ok(None) => {
+                 INLINE_DISCARDS.count();
+                 Ok(true)
+             }
+-            Ok(false) => Ok(false),
++            Ok(Some("empty")) => Ok(false),
++            Ok(Some("pass")) => {
++                REJ_PASS.count();
++                Ok(false)
++            }
++            Ok(Some("pipe-unbound")) => {
++                REJ_UNBOUND.count();
++                Ok(false)
++            }
++            Ok(Some("pipe-write")) => {
++                REJ_WRITE.count();
++                Ok(false)
++            }
++            Ok(Some("pipe-fetch")) => {
++                REJ_FETCH.count();
++                Ok(false)
++            }
++            Ok(Some("self-att")) => {
++                REJ_SELF_ATT.count();
++                Ok(false)
++            }
++            Ok(Some("begun")) => {
++                REJ_BEGUN.count();
++                Ok(false)
++            }
++            Ok(Some(_)) => Ok(false),
+             Err(error) => {
+                 self.kept.stopped(&Stop::from(error));
+                 Ok(false)
+             }
+         }
+     }
++
++    fn note_inline_discard_rejected(&self, tag: u16) {
++        use std::sync::atomic::{AtomicBool, Ordering};
++        static REJ_LOOKUP: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-lookup");
++        static REJ_OPS: crate::answer::Counter =
++            crate::answer::Counter::new("rt-inline-discard-rej-ops");
++        static LOGGED: AtomicBool = AtomicBool::new(false);
++        let held = self.open.lock();
++        let open = held.borrow();
++        let Some(rt_enc) = open.rt.as_ref() else {
++            return;
++        };
++        if !rt_enc.has_discardable() {
++            return;
++        }
++        if tag == 0 {
++            REJ_LOOKUP.count();
++        } else {
++            REJ_OPS.count();
++        }
++        if !LOGGED.swap(true, Ordering::Relaxed) {
++            log::info!("reims-vgpu: inline-discard first rejected op tag=0x{tag:04x}");
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index d79fe62199473883183e732704f3ad2197849293..5393996caa3b7d35a050d23c27bbbaf465b2a618 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4975,24 +4975,30 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+                 *encoder = Some(match cb.render_encoder(ON, &pass)? {
+                     Some(enc) => {
+-                        if hints.inline_discard_ok && !hints.inline_pipelines.is_empty() {
++                        if !hints.inline_discard_ok {
++                            enc.note_inline_discard_rejected(
++                                hints.inline_reject_tag.unwrap_or(0xffff),
++                            );
++                        } else if !hints.inline_pipelines.is_empty() {
+                             let pipes: Option<Vec<_>> = hints
+                                 .inline_pipelines
+                                 .iter()
+-                                .map(|&id| self.get_render_pipeline(id).ok().flatten())
++                                .map(|&id| self.peek_render_pipeline(id))
+                                 .collect();
+                             let texs: Option<Vec<_>> = hints
+                                 .inline_textures
+                                 .iter()
+-                                .map(|&id| self.get_texture(id).ok().flatten())
++                                .map(|&id| self.peek_texture(id))
+                                 .collect();
+                             let bufs: Option<Vec<_>> = hints
+                                 .inline_buffers
+                                 .iter()
+-                                .map(|&id| self.get_buffer(id).ok().flatten())
++                                .map(|&id| self.peek_buffer(id))
+                                 .collect();
+                             if let (Some(pipes), Some(texs), Some(bufs)) = (pipes, texs, bufs) {
+                                 let _ = enc.prepare_inline_discard(&pipes, &texs, &bufs)?;
++                            } else {
++                                enc.note_inline_discard_rejected(0);
+                             }
+                         }
+                         super::work::render_encoder(self.context);
+@@ -5408,6 +5414,7 @@ struct RenderPassHints {
+     prefer_own_inputs: bool,
+     used_colors: Option<u8>,
+     inline_discard_ok: bool,
++    inline_reject_tag: Option<u16>,
+     inline_pipelines: Vec<u64>,
+     inline_textures: Vec<u64>,
+     inline_buffers: Vec<u64>,
+@@ -5432,6 +5439,7 @@ fn render_pass_hints(
+     let mut scissor_valid = true;
+     let mut colors_valid = true;
+     let mut inline_discard_ok = true;
++    let mut inline_reject_tag: Option<u16> = None;
+     let mut inline_pipelines = Vec::new();
+     let mut inline_textures = Vec::new();
+     let mut inline_buffers = Vec::new();
+@@ -5448,6 +5456,7 @@ fn render_pass_hints(
+                 prefer_own_inputs,
+                 used_colors: None,
+                 inline_discard_ok: false,
++                inline_reject_tag: inline_reject_tag.or(Some(0xffff)),
+                 inline_pipelines: Vec::new(),
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -5471,6 +5480,11 @@ fn render_pass_hints(
+                 prefer_own_inputs,
+                 used_colors: colors_valid.then_some(used_colors),
+                 inline_discard_ok,
++                inline_reject_tag: if inline_discard_ok {
++                    None
++                } else {
++                    inline_reject_tag
++                },
+                 inline_pipelines,
+                 inline_textures,
+                 inline_buffers,
+@@ -5494,6 +5508,7 @@ fn render_pass_hints(
+                 prefer_own_inputs,
+                 used_colors: None,
+                 inline_discard_ok: false,
++                inline_reject_tag: inline_reject_tag.or(Some(0xffff)),
+                 inline_pipelines: Vec::new(),
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -5509,6 +5524,7 @@ fn render_pass_hints(
+             )
+         {
+             inline_discard_ok = false;
++            inline_reject_tag = Some(tag);
+             inline_pipelines.clear();
+             inline_textures.clear();
+             inline_buffers.clear();
+@@ -5564,6 +5580,7 @@ fn render_pass_hints(
+                 prefer_own_inputs: true,
+                 used_colors: None,
+                 inline_discard_ok: false,
++                inline_reject_tag: inline_reject_tag.or(Some(0xffff)),
+                 inline_pipelines: Vec::new(),
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -5576,6 +5593,7 @@ fn render_pass_hints(
+         prefer_own_inputs,
+         used_colors: None,
+         inline_discard_ok: false,
++        inline_reject_tag: inline_reject_tag.or(Some(0xffff)),
+         inline_pipelines: Vec::new(),
+         inline_textures: Vec::new(),
+         inline_buffers: Vec::new(),
+@@ -18661,6 +18679,7 @@ mod tests {
+                 prefer_own_inputs: true,
+                 used_colors: Some(0b11),
+                 inline_discard_ok: true,
++                inline_reject_tag: None,
+                 inline_pipelines: vec![1, 2],
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -18674,6 +18693,7 @@ mod tests {
+                 prefer_own_inputs: true,
+                 used_colors: Some(0b01),
+                 inline_discard_ok: true,
++                inline_reject_tag: None,
+                 inline_pipelines: vec![1, 2],
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -18687,6 +18707,7 @@ mod tests {
+                 prefer_own_inputs: false,
+                 used_colors: Some(0b01),
+                 inline_discard_ok: true,
++                inline_reject_tag: None,
+                 inline_pipelines: vec![1, 2],
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -18701,6 +18722,7 @@ mod tests {
+                 prefer_own_inputs: false,
+                 used_colors: None,
+                 inline_discard_ok: true,
++                inline_reject_tag: None,
+                 inline_pipelines: vec![1, 99],
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -18714,6 +18736,7 @@ mod tests {
+                 prefer_own_inputs: false,
+                 used_colors: None,
+                 inline_discard_ok: true,
++                inline_reject_tag: None,
+                 inline_pipelines: Vec::new(),
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -18727,6 +18750,7 @@ mod tests {
+                 prefer_own_inputs: false,
+                 used_colors: Some(0),
+                 inline_discard_ok: true,
++                inline_reject_tag: None,
+                 inline_pipelines: Vec::new(),
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+@@ -18748,12 +18772,15 @@ mod tests {
+                 prefer_own_inputs: false,
+                 used_colors: None,
+                 inline_discard_ok: false,
++                inline_reject_tag: Some(RGFX_OP_RENDER_SET_COLOR_STORE_ACTION),
+                 inline_pipelines: Vec::new(),
+                 inline_textures: Vec::new(),
+                 inline_buffers: Vec::new(),
+             }
+         );
+-        // Inline discard collects deduplicated resources and rejects barriers, heap use, writes, ICB, and truncation.
++        // Inline discard collects deduplicated resources, allows read/sample resources, heaps,
++        // fences, store-action options, and disabled visibility mode, and rejects barriers,
++        // writes, active visibility mode, ICB, and truncation.
+         let tex_op = op(
+             RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
+             RgfxOpSetFragmentTexture {
+@@ -18782,20 +18809,76 @@ mod tests {
+         .concat();
+         let h = render_pass_hints(&with_res, |_| (false, Some(0b01)));
+         assert!(h.inline_discard_ok);
++        assert_eq!(h.inline_reject_tag, None);
+         assert_eq!(h.inline_pipelines, vec![1]);
+         assert_eq!(h.inline_textures, vec![77]);
+         assert_eq!(h.inline_buffers, vec![88]);
+ 
+         let with_barrier = [set_pipe(1), op(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE, &[0; 24]), draw(), end.clone()].concat();
+-        assert!(!render_pass_hints(&with_barrier, |_| (false, Some(0b01))).inline_discard_ok);
++        let hb = render_pass_hints(&with_barrier, |_| (false, Some(0b01)));
++        assert!(!hb.inline_discard_ok);
++        assert_eq!(hb.inline_reject_tag, Some(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE));
+ 
+         let with_heap = [set_pipe(1), op(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_USE_HEAPS, &[0; 8]), draw(), end.clone()].concat();
+-        assert!(!render_pass_hints(&with_heap, |_| (false, Some(0b01))).inline_discard_ok);
++        assert!(render_pass_hints(&with_heap, |_| (false, Some(0b01))).inline_discard_ok);
++
++        let with_use_read_sample = [
++            set_pipe(1),
++            op(
++                reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_USE_RESOURCES,
++                reims_vgpu_graphics::ops::render::RgfxOpUseResources { count: 0, usage: 5 }.as_bytes(),
++            ),
++            draw(),
++            end.clone(),
++        ].concat();
++        assert!(render_pass_hints(&with_use_read_sample, |_| (false, Some(0b01))).inline_discard_ok);
++
++        let with_use_write = [
++            set_pipe(1),
++            op(
++                reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_USE_RESOURCES,
++                reims_vgpu_graphics::ops::render::RgfxOpUseResources { count: 0, usage: 2 }.as_bytes(),
++            ),
++            draw(),
++            end.clone(),
++        ].concat();
++        let hw = render_pass_hints(&with_use_write, |_| (false, Some(0b01)));
++        assert!(!hw.inline_discard_ok);
++        assert_eq!(hw.inline_reject_tag, Some(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_USE_RESOURCES));
++
++        let with_safe_meta = [
++            set_pipe(1),
++            op(RGFX_OP_RENDER_UPDATE_FENCE, &[0; 16]),
++            op(RGFX_OP_RENDER_WAIT_FOR_FENCE, &[0; 16]),
++            op(reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS, &[0; 16]),
++            op(
++                RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
++                RgfxOpSetVisibilityResultMode { mode: 0, offset: 0 }.as_bytes(),
++            ),
++            draw(),
++            end.clone(),
++        ].concat();
++        assert!(render_pass_hints(&with_safe_meta, |_| (false, Some(0b01))).inline_discard_ok);
++
++        let with_vis_active = [
++            set_pipe(1),
++            op(
++                RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE,
++                RgfxOpSetVisibilityResultMode { mode: 1, offset: 0 }.as_bytes(),
++            ),
++            draw(),
++            end.clone(),
++        ].concat();
++        let hv = render_pass_hints(&with_vis_active, |_| (false, Some(0b01)));
++        assert!(!hv.inline_discard_ok);
++        assert_eq!(hv.inline_reject_tag, Some(RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE));
+ 
+         let with_icb = [set_pipe(1), op(RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER, &[0; 24]), end.clone()].concat();
+         assert!(!render_pass_hints(&with_icb, |_| (false, Some(0b01))).inline_discard_ok);
+ 
+         let unterminated = [set_pipe(1), draw()].concat();
+-        assert!(!render_pass_hints(&unterminated, |_| (false, Some(0b01))).inline_discard_ok);
++        let hu = render_pass_hints(&unterminated, |_| (false, Some(0b01)));
++        assert!(!hu.inline_discard_ok);
++        assert_eq!(hu.inline_reject_tag, Some(0xffff));
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 8aad94ac3794b47085768d4b15ca057cb24a1da6..f182eb2ce0ec013d3dea47edff219f4fe94a3e2b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -9029,6 +9029,29 @@ macro_rules! resolvers {
+ }
+ 
+ impl<P: Platform> GraphicsDecoder<P> {
++    /// Read-only lookups for pre-scanning render passes without triggering `note_laid`,
++    /// `note_shape`, `note_over_cache`, or `note_unshaped` side effects.
++    pub(crate) fn peek_render_pipeline(&self, id: u64) -> Option<&P::RenderPipeline> {
++        match self.named(id) {
++            Some(ObjHandle::RenderPipeline(h)) => Some(h),
++            _ => None,
++        }
++    }
++
++    pub(crate) fn peek_texture(&self, id: u64) -> Option<&P::Texture> {
++        match self.named(id) {
++            Some(ObjHandle::Texture(h)) => Some(h),
++            _ => None,
++        }
++    }
++
++    pub(crate) fn peek_buffer(&self, id: u64) -> Option<&P::Buffer> {
++        match self.named(id) {
++            Some(ObjHandle::Buffer(h)) => Some(h),
++            _ => None,
++        }
++    }
++
+     /// The texture `id` names; an exec fault when `id` is 0 or names no texture. A texture over
+     /// a plane of a laid-out device cache, or over its wide home, is noted among the uses of the
+     /// encoder being walked ([`Self::note_laid`]), and a view of a shape's image that the use
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 9474e7bce1b73b6ca95fb75e644e0f92bbdc28e7..e76613c7daa83f8589e2fded16488053b9c12db7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -263,8 +263,8 @@ pub(super) fn collect_inline_discard_op(
+         let Some(m) = head::<H>(payload) else {
+             return false;
+         };
+-        // Only MTLResourceUsageRead (bit 0) or 0 is allowed.
+-        if usage(&m) & !1 != 0 {
++        // Only MTLResourceUsageRead (bit 0), MTLResourceUsageSample (bit 2), or 0 is allowed.
++        if usage(&m) & !5 != 0 {
+             return false;
+         }
+         let Some(entries) = run::<H, RgfxResourceBinding>(payload, count(&m)) else {
+@@ -419,6 +419,12 @@ pub(super) fn collect_inline_discard_op(
+             textures,
+             buffers,
+         ),
++        RGFX_OP_RENDER_SET_VISIBILITY_RESULT_MODE => {
++            let Some(m) = head::<RgfxOpSetVisibilityResultMode>(payload) else {
++                return false;
++            };
++            m.mode == 0
++        }
+         RGFX_OP_RENDER_DRAW_PRIMITIVES
+         | RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
+         | RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE
+@@ -450,7 +456,21 @@ pub(super) fn collect_inline_discard_op(
+         | RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED
+         | RGFX_OP_RENDER_SET_STENCIL_FRONT_REFERENCE_VALUE
+         | RGFX_OP_RENDER_SET_DEPTH_CLEARED
+-        | RGFX_OP_RENDER_SET_STENCIL_CLEARED => true,
++        | RGFX_OP_RENDER_SET_STENCIL_CLEARED
++        | RGFX_OP_RENDER_USE_HEAPS
++        | RGFX_OP_RENDER_USE_HEAPS_STAGES
++        | RGFX_OP_RENDER_UPDATE_FENCE
++        | RGFX_OP_RENDER_WAIT_FOR_FENCE
++        | RGFX_OP_RENDER_SET_COLOR_STORE_ACTION_OPTIONS
++        | RGFX_OP_RENDER_SET_DEPTH_STORE_ACTION_OPTIONS
++        | RGFX_OP_RENDER_SET_STENCIL_STORE_ACTION_OPTIONS
++        | RGFX_OP_RENDER_SET_TESSELLATION_FACTOR_SCALE
++        | RGFX_OP_RENDER_SET_THREADGROUP_MEMORY_LENGTH
++        | RGFX_OP_RENDER_SET_TILE_BUFFERS
++        | RGFX_OP_RENDER_SET_TILE_BUFFER_OFFSET
++        | RGFX_OP_RENDER_SET_TILE_TEXTURES
++        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES
++        | RGFX_OP_RENDER_SET_TILE_SAMPLER_STATES_LOD_CLAMPS => true,
+         _ => false,
+     }
+ }
