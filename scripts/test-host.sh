@@ -46,6 +46,7 @@ PREBUILT_TESTS="
   procsignaltest
   airdropenvtest
   procstatparsetest
+  backlighttest
   rcpc2test
   readaheadtest
   scalertest
@@ -84,6 +85,7 @@ HOST_TESTS="
   stattest
   bsdproctest
   procstatparsetest
+  backlighttest
   xattrtest
   pkgspawntest
   bundletest
@@ -178,6 +180,7 @@ HOST_TESTS="
   displaygeometrytest
   displayreleasetest
   displaystalltest
+  statusmemtest
   keygrabtest
   scalertransfertest
   clipboardrestoretest
@@ -287,6 +290,7 @@ if [ -x "$CXX" ]; then
   link_test sysvshmtest    tests/host/sysvshmtest.cpp "$OBJ/sysv_shm.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test bsdproctest    tests/host/bsdproctest.cpp "$OBJ/bsd_proc.o"
   link_test procstatparsetest tests/host/procstatparsetest.cpp
+  link_test backlighttest  tests/host/backlighttest.cpp
   link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test darwintest     tests/host/darwintest.cpp "$OBJ/darwin.o"
@@ -390,6 +394,7 @@ if [ -x "$CXX" ]; then
   link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test clonecuttest   -Wl,--wrap=lseek,--wrap=ioctl tests/host/clonecuttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test statusmemtest  tests/host/statusmemtest.cpp
   link_test semopentest    tests/host/semopentest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaystalltest tests/host/displaystalltest.cpp

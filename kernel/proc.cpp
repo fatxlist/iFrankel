@@ -13,6 +13,7 @@
 #include "hostlink.h"
 #include "identity.h"
 #include "launch_boost.h"
+#include "start_boost.h"
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -93,6 +94,7 @@ std::atomic<uint32_t> g_reaper{kIdle};
 bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
+  start_boost::begin(start_boost::kForkNs);
   loader::stop_cache_prefetch();
   mig::before_fork();
   battery::before_fork();
@@ -173,6 +175,7 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
   mig::after_fork(child == 0);
+  if (child > 0) start_boost::begin(start_boost::kForkNs, start_boost::kFast);  // the fastest is the child's
   errno = saved_errno;
   return child;
 }
@@ -1463,6 +1466,7 @@ static void clear_assumed_identity();
   char resolved[path::kMax];
   record_exec_image(path_buf, resolved, sizeof resolved, argc, argv);
   launch_boost::end();
+  start_boost::begin(start_boost::kExecNs);
   g_frame_thread_sent = false;
   exec_affinity(resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
@@ -1780,6 +1784,7 @@ static void clear_assumed_identity();
   // hdiutil's output supplies the shell arguments. Neither the spawn deadline nor
   // the suspended interval should include extracting or ejecting an image.
   if (hdiutil) {
+    start_boost::end();  // the host program it runs would inherit the clamp for good
     char** reply = diskimage::run_exec(request);
     for (int i = 0; i < argc; ++i) free(argv[i]);
     free(argv);
@@ -1834,6 +1839,11 @@ bool is_ui_shell(const char* path) {
 bool interactive_main_thread() { return spawned_as_app() || (g && is_ui_shell(self().path)); }
 
 bool frame_thread_sent() { return g_frame_thread_sent; }
+
+bool should_send_frame_thread() {
+  if (g_frame_thread_sent || !interactive_main_thread()) return false;
+  return !(g && is_early_shed_appex(self().path));
+}
 
 bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 
@@ -2157,7 +2167,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
-    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
+    // WebKit helpers sit behind idle non-core daemons so a transient dip below severe_pct
+    // sheds background daemons first instead of reloading the foreground page in the same tick.
+    if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 2 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
@@ -2166,7 +2178,7 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
       (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
     // a non-core system daemon binary, never an app or protected daemon
     if (!busy) return 1;
-    return pct < levels.critical_pct ? 2 : -1;
+    return pct < levels.critical_pct ? 3 : -1;
   }
   return -1;
 }
@@ -2272,6 +2284,13 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
       swap_used_pct >= 45 && (pct < 22 || (pct < 28 && live_procs > 140));
   const bool bg_daemon_pressure =
       hidden_long && swap_used_pct >= 25 && pct < 35 && (live_procs == 0 || live_procs > 110);
+  // With swap sized at half of RAM, the 45%-of-RAM trigger coincides with
+  // 90% swap occupancy. Android may already be ending the foreground app.
+  // In the gap use the narrower idle-exit rules, and only on a crowded
+  // foreground guest with tight available memory and substantial swap use.
+  p.expedite_idle_exit = !is_mac && !hidden_for_ns && live_procs > 140 && pct < 22 &&
+                         !fg_daemon_pressure && swap_used_pct >= 25 &&
+                         swap_free_kb >= 0 && swap_free_kb <= swap_total_kb / 4;
   if (fg_daemon_pressure || bg_daemon_pressure) {
     p.shed_idle_daemons = true;
     p.early_appex_limit = 8;
@@ -2325,6 +2344,10 @@ IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int li
     p.budget = 2;
   }
   return p;
+}
+
+int effective_idle_exit_budget(const IdleExitPolicy& iep, const SwapPressurePolicy& sp) {
+  return sp.expedite_idle_exit ? std::max(iep.budget, 2) : iep.budget;
 }
 
 bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
@@ -2747,6 +2770,8 @@ void shed_under_pressure() {
                                                      hidden_for, is_mac, live_procs)
                               : SwapPressurePolicy{};
   const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
+  const int idle_budget = effective_idle_exit_budget(iep, sp);
+  constexpr int64_t kTightIdleNs = 30000000000LL;
   const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   const int swap_tier0_cap =
       (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
@@ -2761,7 +2786,7 @@ void shed_under_pressure() {
   if (!identity::mac() &&
       shed_suspended_apps(now, pct, levels, total_kb, avail_kb, swap_total_kb, swap_free_kb) && !critical)
     return;
-  if (orig_budget <= 0 && sp.swap_budget <= 0 && iep.budget <= 0) return;
+  if (orig_budget <= 0 && sp.swap_budget <= 0 && idle_budget <= 0) return;
 
   struct Victim {
     int32_t pid;
@@ -2823,16 +2848,18 @@ void shed_under_pressure() {
         snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
         ++n;
       }
-      if (iep.budget > 0) {
-        if (is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
+      if (idle_budget > 0) {
+        const bool early = sp.expedite_idle_exit &&
+            is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, kTightIdleNs, false);
+        if (early || is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
           idle_cands[nidle].pid = p.pid;
           idle_cands[nidle].host = p.host_pid;
           idle_cands[nidle].tier = 0;
-          idle_cands[nidle].from_swap_policy = false;
+          idle_cands[nidle].from_swap_policy = early;
           idle_cands[nidle].stamp_ns = std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns);
           snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
           ++nidle;
-        } else if (!is_mac &&
+        } else if (!is_mac && iep.budget > 0 &&
                    is_reapable_idle_managed_appex(p.path, p.dirty, p.memstat, held,
                                                   p.held_since_ns, now, iep.min_idle_ns)) {
           idle_cands[nidle].pid = p.pid;
@@ -2903,7 +2930,7 @@ void shed_under_pressure() {
 
   // 2. Shed extensions and idle daemons by tier.
   int swap_tier0_killed = 0;
-  for (int tier = 0; tier <= 2 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
+  for (int tier = 0; tier <= 3 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
     for (int i = 0; i < n && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++i) {
       if (victims[i].tier != tier) continue;
       bool charge_swap = false;
@@ -2944,24 +2971,27 @@ void shed_under_pressure() {
       if (victims[i].from_swap_policy) idle_history.reaped(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
-           tier == 2 ? ", at work" : "");
+           tier == 3 ? ", at work" : "");
     }
+    // Wait one tick to re-sample MemAvailable after shedding lower tiers unless memory is critical.
+    if (tier == 1 && orig_killed > 0 && pct >= levels.critical_pct) break;
   }
 
   // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
-  // strictly capped by iep.budget and protected by IdleExitHistory so daemons respawned
+  // strictly capped by idle_budget and protected by IdleExitHistory so daemons respawned
   // quickly by live clients are pinned out and never churned in a loop.
-  if (iep.budget > 0 && nidle > 0) {
+  if (idle_budget > 0 && nidle > 0) {
     std::sort(idle_cands, idle_cands + nidle, [](const Victim& a, const Victim& b) {
       return a.stamp_ns < b.stamp_ns;
     });
     int idle_killed = 0;
-    for (int i = 0; i < nidle && idle_killed < iep.budget; ++i) {
+    for (int i = 0; i < nidle && idle_killed < idle_budget; ++i) {
       if (was_killed(idle_cands[i].pid)) continue;
       if (!history.may_shed(idle_cands[i].path, now, /*severe=*/false)) continue;
       if (!idle_history.may_reap(idle_cands[i].path, idle_cands[i].stamp_ns)) continue;
-      if (!reap_picked_idle_exit(idle_cands[i].pid, idle_cands[i].host, now, iep.min_idle_ns,
-                                 !is_mac)) {
+      const bool early = idle_cands[i].from_swap_policy;
+      if (!reap_picked_idle_exit(idle_cands[i].pid, idle_cands[i].host, now,
+                                 early ? kTightIdleNs : iep.min_idle_ns, !is_mac && !early)) {
         continue;
       }
       ++idle_killed;

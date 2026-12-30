@@ -158,6 +158,9 @@ bool is_ui_shell(const char* path);
 bool interactive_main_thread();
 // True once exec_image_impl has already registered the launching app's main thread with gpu-host.
 bool frame_thread_sent();
+// Whether bsdthread_register should register the calling process's main thread into gpu-host's
+// 31-slot ADPF guest hint session (excluding background .appex extensions).
+bool should_send_frame_thread();
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 // execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
 // process becomes that program, with a plain environment (PATH) and the added strings
@@ -381,9 +384,9 @@ struct ShedLevels {
   long ondemand_pct;     // below it, idle on-demand extensions (widgets, posters) whatever
                          // their number (12% where memory is ample, 1.2 GB at least)
   long interactive_pct;  // below it, interactive extensions too (Share.appex, Folder.appex): 12%
-  long severe_pct;       // below it, WebKit helpers and non-core daemons (6%, 600 MB at least,
-                         // but always under interactive_pct: 11% at most)
-  long critical_pct;     // below it, busy daemons too (DirtyState::busy): half of severe_pct
+  long severe_pct;       // below it, non-core daemons (tier 1) and then WebKit helpers (tier 2)
+                         // (6%, 600 MB at least, but always under interactive_pct: 11% at most)
+  long critical_pct;     // below it, busy daemons too (tier 3, DirtyState::busy): half of severe_pct
 };
 ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
@@ -417,6 +420,7 @@ struct SwapPressurePolicy {
   int keep_suspended_apps = -1;     // -1: do not shed user apps; >=0: keep N most-recent LRU
   int keep_suspended_helpers = -1;  // -1: do not shed helper .apps; >=0: keep N most-recent LRU
   int64_t min_suspended_ns = 0;     // minimum continuous suspension age before shedding an app
+  bool expedite_idle_exit = false;  // shorten only the clean idle-exit window on a crowded guest
   bool shed_idle_daemons = false;   // shed clean non-core idle daemons even above severe_pct
   int early_appex_limit = 16;       // tighter cap on early-shed extensions under swap/background pressure
   int swap_budget = 0;              // per-tick cap for swap/background shedding
@@ -450,6 +454,7 @@ struct IdleExitPolicy {
 };
 IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
                                 bool is_mac);
+int effective_idle_exit_budget(const IdleExitPolicy& iep, const SwapPressurePolicy& sp);
 bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
                            int64_t now_ns, int64_t min_idle_ns, bool allow_early_appex = true);
 // True when a RunningBoard-managed .appex extension (which does not use DirtyState::kIdleExit)
