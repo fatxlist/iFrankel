@@ -97,6 +97,8 @@ class ParseBenchLogTest(unittest.TestCase):
             self.assertAlmostEqual(gpu["stp"]["median"], 12.0)
             self.assertAlmostEqual(gpu["stp"]["max"], 20.0)
             self.assertAlmostEqual(gpu["stp_longest_max"], 45.0)
+            self.assertAlmostEqual(gpu["stp_longest_all_max"], 90.0)
+            self.assertEqual(gpu["low_frame_windows"], 1)
             # Uses last degradation snapshot.
             self.assertEqual(gpu["degradation"]["rt-translations"], 120)
             self.assertEqual(gpu["degradation"]["rt-pipelines-created"], 70)
@@ -107,6 +109,8 @@ class ParseBenchLogTest(unittest.TestCase):
             self.assertIn("FPS (N>=10): count=3 med=80.0", res.stdout)
             self.assertIn("dropped=3 waits_for_release=3 max_held=6", res.stdout)
             self.assertIn("swap-to-pic ms (N>=10): count=3 med=12.0", res.stdout)
+            self.assertIn("[all-windows max longest=90.0]", res.stdout)
+            self.assertIn("(low-frame windows<10: 1)", res.stdout)
             self.assertIn("Present timeouts: 5", res.stdout)
             self.assertIn("rt-translations: 120", res.stdout)
             self.assertIn("rt-imports-live-most: 42", res.stdout)
@@ -129,7 +133,39 @@ class ParseBenchLogTest(unittest.TestCase):
             self.assertIn("HID queue full: log_lines=2 total_drops=8", res.stdout)
             self.assertIn("Refresh switches: 120.0 Hz -> 60.0 Hz", res.stdout)
             self.assertIn("FramePace lines: 1", res.stdout)
+            self.assertIn("FramePace later: 0=0 1=1 2=0 3+=0 max=1", res.stdout)
             self.assertIn("frame pace: swap 12", res.stdout)
+
+    def test_new_hid_drop_and_frame_pace_summary(self):
+        ik_new = """\
+hid: queue full, dropped DOWN (size=192, total=1, down=1, move=0, up=0, cancel=0)
+hid: queue full, dropped MOVE (size=192, total=8, down=1, move=6, up=1, cancel=0)
+frame pace: swap 12 asks for the refresh 16667 us after it was given, its picture kept 2 refreshes later; transit budget 3400 us
+frame pace summary: swaps=100 later=[60,25,10,5] max_later=3 budget_us=2800
+frame pace summary: swaps=50 later=[40,10,0,0] max_later=1 budget_us=2100
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_path = self._write(tmp, "gpu-host.log", BASE_GPU_LOG)
+            ik_path = self._write(tmp, "ikernel.log", ik_new)
+            parsed = parse_bench_log.parse_ikernel_log(ik_path)
+            self.assertTrue(parsed["hid_phase_seen"])
+            self.assertEqual(parsed["hid_drop_lines"], 2)
+            self.assertEqual(parsed["hid_total_drops"], 8)
+            self.assertEqual(
+                parsed["hid_phase_drops"],
+                {"down": 1, "move": 6, "up": 1, "cancel": 0},
+            )
+            # Summary takes precedence over per-swap lines when present.
+            self.assertEqual(parsed["frame_pace_later"], [100, 35, 10, 5])
+            self.assertEqual(parsed["frame_pace_max_later"], 3)
+
+            res = self._run(str(gpu_path), "--ikernel", str(ik_path))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(
+                "HID queue full: log_lines=2 total_drops=8 (down=1, move=6, up=1, cancel=0)",
+                res.stdout,
+            )
+            self.assertIn("FramePace later: 0=100 1=35 2=10 3+=5 max=3", res.stdout)
 
     def test_compare_deltas_and_no_cold_warning(self):
         with tempfile.TemporaryDirectory() as tmp:

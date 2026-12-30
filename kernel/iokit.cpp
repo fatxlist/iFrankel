@@ -3363,6 +3363,10 @@ void* show_swaps(void*) {
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   uint64_t last_present_ms = 0;
+  uint64_t pace_win_start_ms = 0;
+  uint32_t pace_bins[4] = {};
+  uint32_t pace_max_later = 0;
+  uint32_t pace_swaps = 0;
   for (;;) {
     Swap swap;
     bool superseded_evented = false;
@@ -3478,6 +3482,19 @@ void* show_swaps(void*) {
              "later; transit budget %llu us",
              swap.id, (long long)(asked_ns - swap.queued_ns) / 1000, kept,
              (unsigned long long)budget_ns / 1000);
+      ++pace_swaps;
+      ++pace_bins[kept < 3 ? kept : 3];
+      if (kept > pace_max_later) pace_max_later = kept;
+      if (!pace_win_start_ms) pace_win_start_ms = last_present_ms;
+      if (last_present_ms >= pace_win_start_ms + 5000 && pace_swaps) {
+        logf("frame pace summary: swaps=%u later=[%u,%u,%u,%u] max_later=%u budget_us=%llu",
+             pace_swaps, pace_bins[0], pace_bins[1], pace_bins[2], pace_bins[3], pace_max_later,
+             (unsigned long long)budget_ns / 1000);
+        pace_win_start_ms = last_present_ms;
+        pace_swaps = 0;
+        pace_max_later = 0;
+        for (auto& b : pace_bins) b = 0;
+      }
     }
     if (swap.held) iosurface::unhold(swap.surface);
     swap.layers.clear();
@@ -3989,7 +4006,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   auto& f = fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
   if (!car && !finger) home_cores::on_touch_phase(phase);
-  if (!car && phase == 0) gpu::touch_resume();
+  if (!car && phase <= 1) gpu::touch_resume();
   const Finger prev = f;
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;

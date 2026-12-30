@@ -250,6 +250,8 @@ bool color_matrix(const float m[9], uint64_t generation) {
   color_gen_history.emplace_back(generation, m[8]);
   return true;
 }
+std::atomic<int> touch_resume_calls{0};
+void touch_resume() { touch_resume_calls.fetch_add(1, std::memory_order_relaxed); }
 }  // namespace gpu
 
 static int g_changed_calls = 0;       // the panel link's own pictures
@@ -974,7 +976,16 @@ static void test_touch_startup() {
   for (bool trace : {false, true}) {
     g_log_mask = trace ? static_cast<uint32_t>(Log::kFrames) : 0;
     commpage::time_reads = 0;
-    for (uint32_t phase : {0u, 1u, 2u}) send(Input::kTouch, 1, 0, phase);
+    gpu::touch_resume_calls.store(0, std::memory_order_relaxed);
+    send(Input::kTouch, 1, 0, 0);
+    const int after_down = gpu::touch_resume_calls.load(std::memory_order_relaxed);
+    send(Input::kTouch, 1, 0, 1);
+    const int after_move = gpu::touch_resume_calls.load(std::memory_order_relaxed);
+    send(Input::kTouch, 1, 0, 2);
+    const int after_up = gpu::touch_resume_calls.load(std::memory_order_relaxed);
+    expect("touch_resume called on DOWN", after_down, 1);
+    expect("touch_resume called on MOVE", after_move, 2);
+    expect("touch_resume not called on UP", after_up, 2);
     expect(trace ? "only a move samples arrival time" : "one timestamp per touch event",
            commpage::time_reads, trace ? 4 : 3);
   }

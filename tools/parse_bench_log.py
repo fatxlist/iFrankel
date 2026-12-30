@@ -56,10 +56,19 @@ FALLBACKS_RE = re.compile(r"fallbacks=(\d+)")
 HID_DROP_RE = re.compile(
     r"hid: queue full, dropped event \(size=(\d+), total_drops=(\d+)\)"
 )
+HID_DROP_NEW_RE = re.compile(
+    r"hid: queue full, dropped (\w+) \(size=(\d+), total=(\d+), "
+    r"down=(\d+), move=(\d+), up=(\d+), cancel=(\d+)\)"
+)
 IKERNEL_REFRESH_RE = re.compile(
     r"(?:live )?refresh[^\n]*?([0-9]+(?:\.[0-9]+)?)\s*Hz", re.IGNORECASE
 )
 FRAME_PACE_RE = re.compile(r"frame\s*pace", re.IGNORECASE)
+FRAME_PACE_KEPT_RE = re.compile(r"kept (\d+) refreshes later")
+FRAME_PACE_SUMMARY_RE = re.compile(
+    r"frame pace summary: swaps=(\d+) later=\[(\d+),(\d+),(\d+),(\d+)\] "
+    r"max_later=(\d+) budget_us=(\d+)"
+)
 
 CORE_DEGRAD_KEYS = (
     "rt-translations",
@@ -117,8 +126,10 @@ def parse_gpu_log(path, min_frames=10):
         "waits_for_release": 0,
         "max_held": 0,
         "display_windows_all": 0,
+        "low_frame_windows": 0,
         "stp_values": [],
         "stp_longest_max": 0.0,
+        "stp_longest_all_max": 0.0,
         "stp_windows_all": 0,
         "timeouts": 0,
         "guest_work_samples": 0,
@@ -175,6 +186,8 @@ def parse_gpu_log(path, min_frames=10):
                 result["max_held"] = held
             if frames >= min_frames and secs > 0:
                 result["fps_values"].append(frames / secs)
+            elif frames > 0:
+                result["low_frame_windows"] += 1
         elif m := PRESENTATION_BACKEND_RE.search(line):
             backend = m[1]
             if backend not in result["presentation_backends"]:
@@ -221,6 +234,8 @@ def parse_gpu_log(path, min_frames=10):
             med_ms = float(m[3])
             longest_ms = float(m[4])
             result["stp_windows_all"] += 1
+            if longest_ms > result["stp_longest_all_max"]:
+                result["stp_longest_all_max"] = longest_ms
             if frames >= min_frames:
                 result["stp_values"].append(med_ms)
                 if longest_ms > result["stp_longest_max"]:
@@ -266,8 +281,13 @@ def parse_ikernel_log(path):
         "max_fallbacks": 0,
         "hid_drop_lines": 0,
         "hid_total_drops": 0,
+        "hid_phase_seen": False,
+        "hid_phase_drops": {"down": 0, "move": 0, "up": 0, "cancel": 0},
         "refresh_switches": [],
         "frame_pace_lines": [],
+        "frame_pace_later": [0, 0, 0, 0],
+        "frame_pace_max_later": None,
+        "frame_pace_has_summary": False,
     }
     if err is not None:
         return result
@@ -276,6 +296,8 @@ def parse_ikernel_log(path):
         return result
 
     last_hz = None
+    per_swap_later = [0, 0, 0, 0]
+    per_swap_max_later = None
     for line in text.splitlines():
         if m := DISPLAY_PATH_RE.search(line):
             desc = m[1].strip()
@@ -284,6 +306,20 @@ def parse_ikernel_log(path):
                 fb = int(fm[1])
                 if fb > result["max_fallbacks"]:
                     result["max_fallbacks"] = fb
+        elif m := HID_DROP_NEW_RE.search(line):
+            result["hid_drop_lines"] += 1
+            result["hid_phase_seen"] = True
+            total = int(m[3])
+            if total > result["hid_total_drops"]:
+                result["hid_total_drops"] = total
+            for phase, val in (
+                ("down", int(m[4])),
+                ("move", int(m[5])),
+                ("up", int(m[6])),
+                ("cancel", int(m[7])),
+            ):
+                if val > result["hid_phase_drops"][phase]:
+                    result["hid_phase_drops"][phase] = val
         elif m := HID_DROP_RE.search(line):
             result["hid_drop_lines"] += 1
             total = int(m[2])
@@ -296,6 +332,22 @@ def parse_ikernel_log(path):
                 last_hz = hz
         if FRAME_PACE_RE.search(line):
             result["frame_pace_lines"].append(line.strip())
+            if sm := FRAME_PACE_SUMMARY_RE.search(line):
+                result["frame_pace_has_summary"] = True
+                for i in range(4):
+                    result["frame_pace_later"][i] += int(sm[i + 2])
+                mx = int(sm[6])
+                if result["frame_pace_max_later"] is None or mx > result["frame_pace_max_later"]:
+                    result["frame_pace_max_later"] = mx
+            elif km := FRAME_PACE_KEPT_RE.search(line):
+                kept = int(km[1])
+                per_swap_later[kept if kept < 3 else 3] += 1
+                if per_swap_max_later is None or kept > per_swap_max_later:
+                    per_swap_max_later = kept
+
+    if not result["frame_pace_has_summary"] and per_swap_max_later is not None:
+        result["frame_pace_later"] = per_swap_later
+        result["frame_pace_max_later"] = per_swap_max_later
 
     return result
 
@@ -434,14 +486,19 @@ def format_single_report(gpu, ikernel=None):
         lines.append("  empty log (no data)")
     else:
         fps = gpu.get("fps")
+        low_note = (
+            f" (low-frame windows<10: {gpu['low_frame_windows']})"
+            if gpu.get("low_frame_windows", 0) > 0
+            else ""
+        )
         if fps:
             lines.append(
                 f"  FPS (N>=10): count={fps['count']} med={fps['median']:.1f} "
-                f"p5={fps['p5']:.1f} p95={fps['p95']:.1f} max={fps['max']:.1f}"
+                f"p5={fps['p5']:.1f} p95={fps['p95']:.1f} max={fps['max']:.1f}{low_note}"
             )
         else:
             lines.append(
-                f"  FPS (N>=10): no qualifying windows (total display lines: {gpu['display_windows_all']})"
+                f"  FPS (N>=10): no qualifying windows (total display lines: {gpu['display_windows_all']}){low_note}"
             )
         lines.append(
             f"  Display totals: dropped={gpu['dropped']} "
@@ -480,15 +537,20 @@ def format_single_report(gpu, ikernel=None):
             lines.append(f"  Live refresh: {sw}")
 
         stp = gpu.get("stp")
+        all_max_note = (
+            f" [all-windows max longest={gpu['stp_longest_all_max']:.1f}]"
+            if gpu.get("stp_longest_all_max", 0.0) > gpu.get("stp_longest_max", 0.0)
+            else ""
+        )
         if stp:
             lines.append(
                 f"  swap-to-pic ms (N>=10): count={stp['count']} med={stp['median']:.1f} "
                 f"p95={stp['p95']:.1f} max={stp['max']:.1f} "
-                f"(max longest={gpu['stp_longest_max']:.1f})"
+                f"(max longest={gpu['stp_longest_max']:.1f}){all_max_note}"
             )
         else:
             lines.append(
-                f"  swap-to-pic ms (N>=10): no qualifying windows (total hint lines: {gpu['stp_windows_all']})"
+                f"  swap-to-pic ms (N>=10): no qualifying windows (total hint lines: {gpu['stp_windows_all']}){all_max_note}"
             )
         lines.append(f"  Present timeouts: {gpu['timeouts']}")
         if gpu["guest_work_samples"] or gpu["guest_work_errors"]:
@@ -547,10 +609,18 @@ def format_single_report(gpu, ikernel=None):
                     lines.append(f"  Display fallbacks: {ikernel['max_fallbacks']}")
             else:
                 lines.append("  Display path(s): none")
-            lines.append(
-                f"  HID queue full: log_lines={ikernel['hid_drop_lines']} "
-                f"total_drops={ikernel['hid_total_drops']}"
-            )
+            if ikernel["hid_phase_seen"]:
+                pd = ikernel["hid_phase_drops"]
+                lines.append(
+                    f"  HID queue full: log_lines={ikernel['hid_drop_lines']} "
+                    f"total_drops={ikernel['hid_total_drops']} "
+                    f"(down={pd['down']}, move={pd['move']}, up={pd['up']}, cancel={pd['cancel']})"
+                )
+            else:
+                lines.append(
+                    f"  HID queue full: log_lines={ikernel['hid_drop_lines']} "
+                    f"total_drops={ikernel['hid_total_drops']}"
+                )
             if ikernel["refresh_switches"]:
                 sw = " -> ".join(f"{hz:.1f} Hz" for hz in ikernel["refresh_switches"])
                 lines.append(f"  Refresh switches: {sw}")
@@ -558,6 +628,12 @@ def format_single_report(gpu, ikernel=None):
                 lines.append("  Refresh switches: none")
             if ikernel["frame_pace_lines"]:
                 lines.append(f"  FramePace lines: {len(ikernel['frame_pace_lines'])}")
+                if ikernel["frame_pace_max_later"] is not None:
+                    b = ikernel["frame_pace_later"]
+                    lines.append(
+                        f"  FramePace later: 0={b[0]} 1={b[1]} 2={b[2]} 3+={b[3]} "
+                        f"max={ikernel['frame_pace_max_later']}"
+                    )
                 for fp in ikernel["frame_pace_lines"][-3:]:
                     lines.append(f"    {fp}")
             else:
