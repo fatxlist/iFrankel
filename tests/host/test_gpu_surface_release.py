@@ -87,7 +87,6 @@ struct SurfaceBlock {
   bool making = false;
   bool releasing = false;
   bool idle = false;
-  bool idle_short = false;
   bool presented = false;
   bool release_refused = false;
   bool unheld = false;
@@ -119,9 +118,12 @@ struct Host {
   static constexpr size_t kMaxIdlePresentedBlocks = 2;
   static constexpr uint64_t kMaxIdlePresentedBytes = 256ull << 20;
   static constexpr auto kIdlePresentedTtl = std::chrono::seconds(3);
-  static constexpr size_t kMaxIdleOtherBlocks = 4;
-  static constexpr uint64_t kMaxIdleOtherBytes = 56ull << 20;
-  static constexpr auto kIdleOtherTtl = std::chrono::milliseconds(50);
+  static constexpr size_t kMaxIdleOtherBlocks = 32;
+  static constexpr uint64_t kLowRamIdleOtherBytes = 56ull << 20;
+  static constexpr uint64_t kMaxIdleOtherBytes = 128ull << 20;
+  static constexpr uint64_t kLowRamBytes = (6ull << 30) + (512ull << 20);
+  static constexpr auto kIdleOtherTtl = std::chrono::seconds(2);
+  uint64_t idle_other_bytes_ = kMaxIdleOtherBytes;
   uint8_t region_buf_[40 * kSurfaceTotal]{};
   volatile uint8_t* region_ = region_buf_;
 
@@ -144,7 +146,6 @@ struct Host {
   std::deque<SurfaceReturn> surface_returns_;
   std::condition_variable surface_returns_changed_;
   std::atomic<size_t> idle_surfaces_{0};
-  std::atomic<size_t> idle_short_surfaces_{0};
   std::atomic<bool> idle_evict_pending_{false};
   uint64_t surface_unheld_releases_ = 0;
 
@@ -363,7 +364,12 @@ int main() {
       assert(h.last_flags_ == (RGFX_BLOCK_RELEASE_NO_CLIENT | RGFX_BLOCK_RELEASE_UNHELD));
     }
     assert(h.surface_unheld_releases_ == 1);
-    // Non-presented surface gets short grace window (50 ms) and auto-reaps via worker.
+    // Non-presented live surface stays warm (up to 32 blocks / 2 s TTL), and
+    // low-RAM devices stay capped at 56 MiB.
+    static_assert(Host::idle_other_bytes_for_ram(6ull << 30) == Host::kLowRamIdleOtherBytes);
+    static_assert(Host::idle_other_bytes_for_ram((6ull << 30) + (512ull << 20)) ==
+                  Host::kLowRamIdleOtherBytes);
+    static_assert(Host::idle_other_bytes_for_ram(8ull << 30) == Host::kMaxIdleOtherBytes);
     {
       const uint32_t id = 109;
       const uint64_t off = 4 * kSurfaceTotal;
@@ -378,11 +384,21 @@ int main() {
       Host::store32(h.region_ + off + kSurfaceClientsAt, 1);
       h.surfaces_by_offset_[off] = &b;
       assert(h.surface_let_go(c, off) == kIOReturnSuccess);
-      assert(h.idle_short_surfaces_.load() == 1);
+      assert(h.surfaces_.at(id).idle);
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      assert(h.surfaces_.count(id) == 1 && h.surfaces_.at(id).idle);
+      std::vector<Host::SurfaceReturn> expired;
+      {
+        std::lock_guard<std::mutex> g(h.surface_lock_);
+        expired = h.collect_idle_evictions_locked(
+            Host::kMaxIdlePresentedBlocks, Host::kMaxIdlePresentedBytes,
+            h.surfaces_.at(id).idle_since + Host::kIdleOtherTtl, true);
+      }
+      assert(expired.size() == 1 && expired[0].surface == id);
+      h.enqueue_surface_releases(std::move(expired));
       std::unique_lock<std::mutex> g(h.mock_lock_);
       assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2), [&] { return h.reclaimed_count_ == 3; }));
       assert(h.reclaimed_offset_ == off);
-      assert(h.idle_short_surfaces_.load() == 0);
     }
     {
       std::unique_lock<std::mutex> g(h.lock_);
@@ -547,7 +563,7 @@ int main() {
   }
 
   // 6. Drop-before-first-present: promoting an idle non-presented block via
-  //    mark_surface_presented_locked decrements idle_short_surfaces_, enforces
+  //    mark_surface_presented_locked promotes an idle block, enforces
   //    presented-tier limits immediately, and never leaks or underflows counters.
   {
     auto& h = *new Host();
@@ -579,7 +595,7 @@ int main() {
     b3.presented = false;
     h.surfaces_by_offset_[off3] = &b3;
     assert(h.surface_let_go(c, off3) == kIOReturnSuccess);
-    assert(h.idle_surfaces_.load() == 3 && h.idle_short_surfaces_.load() == 1);
+    assert(h.idle_surfaces_.load() == 3);
 
     // Promote b3 while idle: short counter drops to 0 and oldest presented (200) evicts.
     std::vector<Host::SurfaceReturn> evict;
@@ -587,7 +603,7 @@ int main() {
       std::lock_guard<std::mutex> g(h.surface_lock_);
       h.mark_surface_presented_locked(h.surfaces_.at(202), &evict);
     }
-    assert(h.idle_short_surfaces_.load() == 0);
+    assert(h.idle_surfaces_.load() == 2);
     assert(evict.size() == 1 && evict[0].surface == 200);
     h.enqueue_surface_releases(std::move(evict), /*allow_sync_fallback=*/false);
     {
@@ -595,13 +611,13 @@ int main() {
       assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2), [&] { return h.reclaimed_count_ == 1; }));
       assert(h.reclaimed_offset_ == kSurfaceTotal);
     }
-    // Clearing b3 later must not underflow idle_short_surfaces_.
+    // Clearing b3 later leaves idle_surfaces_ at 0.
     {
       std::lock_guard<std::mutex> g(h.surface_lock_);
       h.clear_idle_locked(h.surfaces_.at(202));
       h.clear_idle_locked(h.surfaces_.at(201));
     }
-    assert(h.idle_surfaces_.load() == 0 && h.idle_short_surfaces_.load() == 0);
+    assert(h.idle_surfaces_.load() == 0);
     {
       std::unique_lock<std::mutex> g(h.lock_);
       c.closed = true;
@@ -735,6 +751,123 @@ int main() {
                                  [&] { return h.reclaimed_count_ == static_cast<int>(total); }));
     }
     assert(h.idle_surfaces_.load() == 0 && h.surfaces_.empty());
+    {
+      std::unique_lock<std::mutex> g(h.lock_);
+      c.closed = true;
+      --c.calls;
+      assert(c.wakes_changed.wait_for(g, std::chrono::seconds(2), [&] { return c.calls == 0; }));
+    }
+    h.surface_worker_.detach();
+  }
+
+  // 9. Selector 8 overflow on live client: when surface_returns_ is full and gpu-surf-rel
+  //    is blocked in post(RGFX_CMD_BLOCK_RELEASE), surface_let_go() must never fall back to
+  //    synchronous surface_release() or wait on surface_changed_ (which deadlocks
+  //    RgfxCompletionThread on g_ordered_lock against kRgfxSelDoorbell).
+  {
+    auto& h = *new Host();
+    h.surface_worker_ = std::thread([&] { h.surface_release_loop(); });
+    Client c;
+    c.calls = 1;
+    {
+      std::lock_guard<std::mutex> g(h.mock_lock_);
+      h.block_release_ = true;
+    }
+    // 1 in-flight on worker + kMaxSurfaceReturns queued.
+    const uint32_t queued_total = static_cast<uint32_t>(Host::kMaxSurfaceReturns) + 1;
+    std::vector<Host::SurfaceReturn> items;
+    for (uint32_t i = 0; i < queued_total; ++i) {
+      const uint32_t id = 700 + i;
+      const uint64_t off = (i + 1) * kSurfaceTotal;
+      auto& b = h.surfaces_[id];
+      b.surface = id;
+      b.offset = off;
+      b.size = 4096;
+      b.length = 4096;
+      b.presented = true;
+      b.unheld = true;
+      b.releasing = true;
+      h.surfaces_by_offset_[off] = &b;
+      items.push_back({nullptr, c.context, id, off, 0});
+    }
+    h.enqueue_surface_releases({items[0]}, /*allow_sync_fallback=*/false);
+    {
+      std::unique_lock<std::mutex> g(h.mock_lock_);
+      assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2), [&] { return h.release_entered_; }));
+    }
+    std::vector<Host::SurfaceReturn> rest(items.begin() + 1, items.end());
+    h.enqueue_surface_releases(std::move(rest), /*allow_sync_fallback=*/false);
+    {
+      std::lock_guard<std::mutex> g(h.lock_);
+      assert(h.surface_returns_.size() == Host::kMaxSurfaceReturns);
+    }
+
+    // 33rd unheld surface dropped via selector 8 while client is live.
+    const uint32_t overflow_id = 800;
+    const uint64_t overflow_off = (queued_total + 1) * kSurfaceTotal;
+    {
+      auto& b = h.surfaces_[overflow_id];
+      b.surface = overflow_id;
+      b.offset = overflow_off;
+      b.size = 4096;
+      b.length = 4096;
+      b.holds[c.id] = 1;
+      b.presented = true;
+      b.unheld = true;
+      b.syncing = true;  // must not block selector 8 either
+      Host::store32(h.region_ + overflow_off + kSurfaceClientsAt, 1);
+      h.surfaces_by_offset_[overflow_off] = &b;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(h.surface_let_go(c, overflow_off) == kIOReturnSuccess);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    assert(elapsed_ms < 50);
+    assert(h.load32(overflow_off + kSurfaceClientsAt) == 0);
+    assert(h.surfaces_.at(overflow_id).idle && !h.surfaces_.at(overflow_id).releasing);
+    assert(c.calls == 1);  // not pinned by parked overflow
+
+    // Also test live (!unheld) surface eviction overflow via selector 8.
+    for (uint32_t i = 0; i < 3; ++i) {
+      const uint32_t id = 810 + i;
+      const uint64_t off = (queued_total + 2 + i) * kSurfaceTotal;
+      auto& b = h.surfaces_[id];
+      b.surface = id;
+      b.offset = off;
+      b.size = 4096;
+      b.length = 4096;
+      b.holds[c.id] = 1;
+      b.presented = true;
+      b.unheld = false;
+      Host::store32(h.region_ + off + kSurfaceClientsAt, 1);
+      h.surfaces_by_offset_[off] = &b;
+      const auto tl = std::chrono::steady_clock::now();
+      assert(h.surface_let_go(c, off) == kIOReturnSuccess);
+      assert(std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - tl).count() < 50);
+    }
+
+    // Clear syncing and unblock worker: all queued + overflow unheld surfaces and the
+    // excess live presented surface (3 > kMaxIdlePresentedBlocks == 2) drain cleanly.
+    {
+      std::lock_guard<std::mutex> g(h.surface_lock_);
+      h.surfaces_.at(overflow_id).syncing = false;
+    }
+    h.surface_changed_.notify_all();
+    {
+      std::lock_guard<std::mutex> g(h.mock_lock_);
+      h.block_release_ = false;
+    }
+    h.mock_cv_.notify_all();
+    {
+      std::unique_lock<std::mutex> g(h.mock_lock_);
+      assert(h.mock_cv_.wait_for(g, std::chrono::seconds(2),
+                                 [&] { return h.reclaimed_count_ >= static_cast<int>(queued_total + 2); }));
+    }
+    {
+      std::lock_guard<std::mutex> g(h.surface_lock_);
+      assert(h.surfaces_.count(overflow_id) == 0);
+    }
     {
       std::unique_lock<std::mutex> g(h.lock_);
       c.closed = true;

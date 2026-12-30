@@ -51,6 +51,7 @@
 
 class DisplayOut {
  public:
+  static constexpr uint64_t kLowRamBytes = (6ull << 30) + (512ull << 20);
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
