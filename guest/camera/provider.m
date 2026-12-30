@@ -42,6 +42,7 @@ extern bool cameraEncoderActive(void);
 #define CAMERA_CMD_TARGET_FPS 6u
 
 #define CAMERA_FRAME_TAG_SCENE_META 2u
+#define CAMERA_FRAME_TAG_STREAM_SIZES 3u
 #define SCENE_META_AE_STABLE (1u << 0)
 #define SCENE_META_AE_LIMITS_REACHED (1u << 1)
 #define SCENE_META_DARK_SCENE (1u << 2)
@@ -970,7 +971,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     CMTime base = kCMTimeInvalid;
     CMTime lastPts = kCMTimeInvalid;
     // Keep viewfinder preview shallow to minimize display latency; expand during recording.
-    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @4};
+    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @3};
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Bound the backlog without limiting individual still requests.
     NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
@@ -992,6 +993,22 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           state->sceneMeta = nextMeta;
           pthread_mutex_unlock(&state->lock);
         }
+        continue;
+      }
+      if (tag == CAMERA_FRAME_TAG_STREAM_SIZES) {
+        struct FrameSize nextSizes[2];
+        if (!read_all(fd, nextSizes, sizeof(nextSizes))) break;
+        if (!supported_size(nextSizes[0]) || !supported_size(nextSizes[1])) break;
+        size_t nextCapacity = MAX((size_t)nextSizes[0].width * nextSizes[0].height,
+                                  (size_t)nextSizes[1].width * nextSizes[1].height);
+        if (nextCapacity > capacity) {
+          uint8_t *grown = realloc(buf, 8 + nextCapacity * 3 / 2);
+          if (!grown) break;
+          buf = grown;
+          capacity = nextCapacity;
+        }
+        sizes[0] = nextSizes[0];
+        sizes[1] = nextSizes[1];
         continue;
       }
       if (tag > 1) break;

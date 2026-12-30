@@ -5,6 +5,8 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
 
+extern bool cameraEncoderActive(void);
+
 // The D27 camera graph uses this helper to copy timing and sample metadata when
 // a node replaces an image. It also updates the caller's cached format description.
 extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
@@ -67,7 +69,10 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   }
   _lastPts = pts;
   bool highFps = (_frameInterval > 0.010 && _frameInterval < 0.025);
-  double maxLag = highFps ? 0.050 : 0.085;
+  // During 60 fps recording, cap viewfinder BGRA conversion/upload at ~30 Hz so the recorded
+  // H.264 stream keeps full 60 fps headroom.
+  if (highFps && cameraEncoderActive() && now - _lastPreview < 0.030) return YES;
+  double maxLag = highFps ? 0.032 : 0.052;
   double cadence = highFps ? 0.014 : 0.028;
   if (now - pts > maxLag && now - _lastPreview < cadence) return YES;
   _lastPreview = now;
@@ -92,7 +97,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   static CFDictionaryRef auxAttributes;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    auxAttributes = (CFDictionaryRef)[@{(id)kCVPixelBufferPoolAllocationThresholdKey: @4} retain];
+    auxAttributes = (CFDictionaryRef)[@{(id)kCVPixelBufferPoolAllocationThresholdKey: @3} retain];
   });
   CVPixelBufferRef image = NULL;
   if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, _pool, auxAttributes, &image))

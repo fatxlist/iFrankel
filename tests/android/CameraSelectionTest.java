@@ -165,6 +165,28 @@ public final class CameraSelectionTest {
         assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(3.56, 10.0f), 3.6, "custom ratio");
         assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(4.27, 4.0f), 4.0, "clamp to logicalMaxZoom");
         assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(3.5, 2.5f), 2.5, "custom clamp to logicalMaxZoom");
+
+        // 60 fps YUV preview size selection (Pixel 10: 4:3 is 30 fps only, 16:9 1920x1080 is 60 fps).
+        int[] p10w = {1440, 1920, 1280, 3840};
+        int[] p10h = {1080, 1080, 720, 2160};
+        long[] p10d = {33_333_333L, 16_666_666L, 16_666_666L, 16_666_666L};
+        if (CameraSelection.selectHighFpsPreviewSizeIndex(p10w, p10h, p10d, 1920, 1080) != 1)
+            throw new AssertionError("Pixel 10 must pick 1920x1080 for 60 fps preview");
+        if (CameraSelection.selectHighFpsPreviewSizeIndex(
+                new int[]{1440, 1920}, new int[]{1080, 1440},
+                new long[]{33_333_333L, 33_333_333L}, 1920, 1080) != -1)
+            throw new AssertionError("30 fps only sizes must return -1");
+        if (CameraSelection.selectHighFpsPreviewSizeIndex(
+                new int[]{1280, 1440}, new int[]{720, 640},
+                new long[]{16_666_666L, 16_666_666L}, 1920, 1080) != 0)
+            throw new AssertionError("equal-area tie must prefer 16:9");
+        if (CameraSelection.selectHighFpsPreviewSizeIndex(
+                new int[]{1919, 1280}, new int[]{1080, 720},
+                new long[]{16_666_666L, 16_666_666L}, 1920, 1080) != 1)
+            throw new AssertionError("odd dimensions must be rejected");
+        if (CameraSelection.selectHighFpsPreviewSizeIndex(
+                new int[]{1920}, new int[]{1080}, new long[]{0L}, 1920, 1080) != -1)
+            throw new AssertionError("zero minFrameDuration must be rejected");
     }
 
     private static void assertClose(Float actual, float expected, String label) {

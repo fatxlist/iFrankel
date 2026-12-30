@@ -208,4 +208,37 @@ final class CameraSelection<T> {
         }
         return exact30 >= 0 ? exact30 : best24;
     }
+
+    /**
+     * Selects the best 60 fps-capable YUV preview size index within display/1080p bounds
+     * (minFrameDurationNs in (0, 17 ms], even dimensions), preferring the largest pixel area
+     * and breaking ties toward 16:9 (e.g. 1920x1080 on Pixel 10 where 4:3 sizes are 30 fps only).
+     */
+    static int selectHighFpsPreviewSizeIndex(int[] widths, int[] heights, long[] minDurationsNs,
+                                             int maxLongSide, int maxShortSide) {
+        if (widths == null || heights == null || minDurationsNs == null
+                || widths.length != heights.length || widths.length != minDurationsNs.length
+                || maxLongSide <= 0 || maxShortSide <= 0) {
+            return -1;
+        }
+        int best = -1;
+        long bestArea = -1L;
+        long bestAspectDelta = Long.MAX_VALUE;
+        for (int i = 0; i < widths.length; i++) {
+            int w = widths[i], h = heights[i];
+            long dur = minDurationsNs[i];
+            if (w <= 0 || h <= 0 || ((w | h) & 1) != 0) continue;
+            if (dur <= 0L || dur > 17_000_000L) continue;
+            int longSide = Math.max(w, h), shortSide = Math.min(w, h);
+            if (longSide > maxLongSide || shortSide > maxShortSide) continue;
+            long area = (long) w * h;
+            long aspectDelta = Math.abs(longSide * 9L - shortSide * 16L);
+            if (area > bestArea || (area == bestArea && aspectDelta < bestAspectDelta)) {
+                best = i;
+                bestArea = area;
+                bestAspectDelta = aspectDelta;
+            }
+        }
+        return best;
+    }
 }

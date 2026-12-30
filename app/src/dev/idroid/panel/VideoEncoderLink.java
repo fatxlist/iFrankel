@@ -63,6 +63,9 @@ final class VideoEncoderLink {
         if (Build.VERSION.SDK_INT < 29) return;
         boolean screen = (mode == MODE_SCREEN_HEVC);
         boolean carplay = (mode == MODE_CARPLAY_AVC);
+        if (mode == MODE_CAMERA_AVC) {
+            try { socket.setReceiveBufferSize(4 * 1024 * 1024); } catch (IOException ignored) {}
+        }
         DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         if (screen) {
@@ -126,7 +129,7 @@ final class VideoEncoderLink {
                             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
                     if (useCbr)
                         format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-                    if (carplay) format.setInteger(MediaFormat.KEY_OPERATING_RATE, rate);
+                    if (carplay || (!screen && rate > 30)) format.setInteger(MediaFormat.KEY_OPERATING_RATE, rate);
                     codec = MediaCodec.createByCodecName(entry.getName());
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     codec.start();
