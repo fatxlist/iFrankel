@@ -301,7 +301,12 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 					key := fmt.Sprintf("%dx%d", w, h)
 					if strings.HasSuffix(p, key) && lens.Width >= w && lens.Height >= h {
 						f = key
-						formats[f] = map[string]any{"Width": w, "Height": h, "CaptureStreamFormat": format, "MaxFrameRateOverride": maxFPS}
+						fmtMaxFPS := maxFPS
+						// High-fps Camera2 preview is capped at 1080p; keep 4K formats at 30 fps.
+						if w > 1920 || h > 1080 {
+							fmtMaxFPS = 30
+						}
+						formats[f] = map[string]any{"Width": w, "Height": h, "CaptureStreamFormat": format, "MaxFrameRateOverride": fmtMaxFPS}
 						break
 					}
 				}

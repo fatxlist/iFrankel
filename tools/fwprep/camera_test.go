@@ -591,10 +591,13 @@ func TestCameraBackARKitFormats(t *testing.T) {
 		t.Fatalf("Back FigCaptureStreamFormats MaxFrameRate = %#v, want 60", backStream["MaxFrameRate"])
 	}
 	backFmts = backMS["AVCaptureDeviceFormats"].(map[string]any)
-	for _, k := range []string{"720p30", "1920x1080", "3840x2160"} {
+	for _, k := range []string{"720p30", "1920x1080"} {
 		if backFmts[k].(map[string]any)["MaxFrameRateOverride"] != uint64(60) {
 			t.Fatalf("Back format %s MaxFrameRateOverride = %#v, want 60", k, backFmts[k])
 		}
+	}
+	if backFmts["3840x2160"].(map[string]any)["MaxFrameRateOverride"] != uint64(30) {
+		t.Fatalf("Back 4K format should stay 30 fps: %#v", backFmts["3840x2160"])
 	}
 	if backFmts["4096x3072"].(map[string]any)["MaxFrameRateOverride"] != uint64(30) {
 		t.Fatalf("Back photo format should stay 30 fps: %#v", backFmts["4096x3072"])

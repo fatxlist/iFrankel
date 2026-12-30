@@ -187,6 +187,22 @@ public final class CameraSelectionTest {
         if (CameraSelection.selectHighFpsPreviewSizeIndex(
                 new int[]{1920}, new int[]{1080}, new long[]{0L}, 1920, 1080) != -1)
             throw new AssertionError("zero minFrameDuration must be rejected");
+
+        // Session reconfigure anti-loop guard after stepDownConfiguration().
+        if (CameraSelection.shouldReconfigureSession(false, false, true, true))
+            throw new AssertionError("matching geometry must not reconfigure");
+        if (CameraSelection.shouldReconfigureSession(true, true, true, true))
+            throw new AssertionError("matching geometry must not reconfigure even when request changed");
+        if (!CameraSelection.shouldReconfigureSession(false, false, false, true))
+            throw new AssertionError("preview mismatch without step-down must reconfigure");
+        if (!CameraSelection.shouldReconfigureSession(false, false, true, false))
+            throw new AssertionError("still mismatch without step-down must reconfigure");
+        if (CameraSelection.shouldReconfigureSession(true, false, false, true))
+            throw new AssertionError("stepped-down 30->60 preview fallback must not loop for same request");
+        if (CameraSelection.shouldReconfigureSession(true, false, true, false))
+            throw new AssertionError("stepped-down dropped still stream must not loop for same request");
+        if (!CameraSelection.shouldReconfigureSession(true, true, false, true))
+            throw new AssertionError("changing request (e.g. 60->30) must allow reconfigure after step-down");
     }
 
     private static void assertClose(Float actual, float expected, String label) {

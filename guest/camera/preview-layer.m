@@ -152,8 +152,11 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image,
   _lastPts = pts;
   bool highFps = (_frameInterval > 0.010 && _frameInterval < 0.025);
   double maxLag = highFps ? 0.040 : 0.060;
-  double cadence = highFps ? 0.014 : 0.028;
-  if (now - pts > maxLag && now - _lastPreview < cadence) return YES;
+  // When frames are older than maxLag, drop them so the queue drains back to live,
+  // while keeping a heartbeat floor (20 fps @60 / 10 fps @30) so sustained lag never
+  // freezes the viewfinder.
+  double heartbeat = highFps ? 0.050 : 0.100;
+  if (now - pts > maxLag && _lastPreview > 0.0 && now - _lastPreview < heartbeat) return YES;
   _lastPreview = now;
   return NO;
 }

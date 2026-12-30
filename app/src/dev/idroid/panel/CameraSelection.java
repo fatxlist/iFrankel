@@ -241,4 +241,16 @@ final class CameraSelection<T> {
         }
         return best;
     }
+
+    /**
+     * Decides whether a configured Camera2 session should be reconfigured to match the currently
+     * desired preview/still geometry. Prevents infinite reconfigure loops when a session had to
+     * step down from the exact requested configuration, while still reconfiguring whenever the
+     * guest's request (source, 60 fps mode, or target preview size) changes.
+     */
+    static boolean shouldReconfigureSession(boolean steppedDown, boolean requestChanged,
+                                            boolean previewMatches, boolean stillMatches) {
+        if (previewMatches && stillMatches) return false;
+        return !steppedDown || requestChanged;
+    }
 }
