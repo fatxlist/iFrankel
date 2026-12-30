@@ -320,7 +320,7 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
       return Sys::fail(d::err(err));
     }
     if (stream == 5 || stream == 6 || stream == 7 || stream == 12) {
-      int rcvbuf = 4 * 1024 * 1024;
+      int rcvbuf = 256 * 1024;
       int sndbuf = 256 * 1024;
       setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
       setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));

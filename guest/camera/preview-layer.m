@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nv12.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #import <CoreMedia/CMSync.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
-
-extern bool cameraEncoderActive(void);
+#include <stdlib.h>
 
 // The D27 camera graph uses this helper to copy timing and sample metadata when
 // a node replaces an image. It also updates the caller's cached format description.
@@ -21,14 +23,70 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
   double _lastPreview;
   double _lastPts;
   double _frameInterval;
+  uint8_t *_halfNv12;
+  size_t _halfCap;
 }
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample;
 - (CMSampleBufferRef)copyPreview:(CMSampleBufferRef)sample image:(CVPixelBufferRef)source;
 @end
 
+// Fast 2x2 box-filter downscale of NV12 (viewfinder-only; photos and recordings stay full-res).
+static void downsample_nv12_half(const vImage_Buffer src[2], uint8_t *dstY, uint8_t *dstUV,
+                                 size_t dstW, size_t dstH) {
+  const uint8_t *yBase = (const uint8_t *)src[0].data;
+  const size_t yStride = src[0].rowBytes;
+  for (size_t y = 0; y < dstH; y++) {
+    const uint8_t *row0 = yBase + (2 * y) * yStride;
+    const uint8_t *row1 = row0 + yStride;
+    uint8_t *out = dstY + y * dstW;
+    size_t x = 0;
+#ifdef __ARM_NEON
+    for (; x + 16 <= dstW; x += 16) {
+      uint8x16x2_t a = vld2q_u8(row0 + 2 * x);
+      uint8x16x2_t b = vld2q_u8(row1 + 2 * x);
+      uint8x16_t avg0 = vrhaddq_u8(a.val[0], a.val[1]);
+      uint8x16_t avg1 = vrhaddq_u8(b.val[0], b.val[1]);
+      vst1q_u8(out + x, vhaddq_u8(avg0, avg1));
+    }
+#endif
+    for (; x < dstW; x++) {
+      unsigned v0 = ((unsigned)row0[2 * x] + row0[2 * x + 1] + 1u) >> 1;
+      unsigned v1 = ((unsigned)row1[2 * x] + row1[2 * x + 1] + 1u) >> 1;
+      out[x] = (uint8_t)((v0 + v1) >> 1);
+    }
+  }
+  const uint8_t *uvBase = (const uint8_t *)src[1].data;
+  const size_t uvStride = src[1].rowBytes;
+  const size_t uvW = dstW / 2;
+  const size_t uvH = dstH / 2;
+  for (size_t y = 0; y < uvH; y++) {
+    const uint8_t *row0 = uvBase + (2 * y) * uvStride;
+    const uint8_t *row1 = row0 + uvStride;
+    uint8_t *out = dstUV + y * dstW;
+    size_t x = 0;
+#ifdef __ARM_NEON
+    for (; x + 8 <= uvW; x += 8) {
+      uint16x8x2_t a = vld2q_u16((const uint16_t *)row0 + 2 * x);
+      uint16x8x2_t b = vld2q_u16((const uint16_t *)row1 + 2 * x);
+      uint8x16_t avg0 = vrhaddq_u8(vreinterpretq_u8_u16(a.val[0]), vreinterpretq_u8_u16(a.val[1]));
+      uint8x16_t avg1 = vrhaddq_u8(vreinterpretq_u8_u16(b.val[0]), vreinterpretq_u8_u16(b.val[1]));
+      vst1q_u8(out + 2 * x, vhaddq_u8(avg0, avg1));
+    }
+#endif
+    for (; x < uvW; x++) {
+      for (size_t c = 0; c < 2; c++) {
+        unsigned v0 = ((unsigned)row0[4 * x + c] + row0[4 * x + 2 + c] + 1u) >> 1;
+        unsigned v1 = ((unsigned)row1[4 * x + c] + row1[4 * x + 2 + c] + 1u) >> 1;
+        out[2 * x + c] = (uint8_t)((v0 + v1) >> 1);
+      }
+    }
+  }
+}
+
 // A synchronous VideoToolbox transfer can wait on the same GPU that is
 // processing the capture graph. Convert only the preview copy on the CPU.
-static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
+static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image,
+                           uint8_t **halfBuf, size_t *halfCap) {
   CFTypeRef matrix = CVBufferCopyAttachment(source, kCVImageBufferYCbCrMatrixKey, NULL);
   const vImage_YpCbCrToARGBMatrix *coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4;
   if (matrix) {
@@ -40,6 +98,8 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   }
   if (!coefficients) return false;
   bool full = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  size_t srcW = CVPixelBufferGetWidth(source), srcH = CVPixelBufferGetHeight(source);
+  size_t dstW = CVPixelBufferGetWidth(image), dstH = CVPixelBufferGetHeight(image);
   if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly)) return false;
   if (CVPixelBufferLockBaseAddress(image, 0)) {
     CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
@@ -51,7 +111,29 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
                                CVPixelBufferGetHeightOfPlane(source, i),
                                CVPixelBufferGetWidthOfPlane(source, i),
                                CVPixelBufferGetBytesPerRowOfPlane(source, i)};
-  bool converted = nv12_to_bgra(planes, image, coefficients, full);
+  bool converted = false;
+  if (dstW * 2 == srcW && dstH * 2 == srcH && halfBuf && halfCap) {
+    size_t need = dstW * dstH * 3 / 2;
+    if (need > *halfCap) {
+      uint8_t *grown = realloc(*halfBuf, need);
+      if (grown) {
+        *halfBuf = grown;
+        *halfCap = need;
+      }
+    }
+    if (*halfCap >= need) {
+      uint8_t *dstY = *halfBuf;
+      uint8_t *dstUV = dstY + dstW * dstH;
+      downsample_nv12_half(planes, dstY, dstUV, dstW, dstH);
+      vImage_Buffer half[2] = {
+        {dstY, dstH, dstW, dstW},
+        {dstUV, dstH / 2, dstW / 2, dstW},
+      };
+      converted = nv12_to_bgra(half, image, coefficients, full);
+    }
+  } else {
+    converted = nv12_to_bgra(planes, image, coefficients, full);
+  }
   CVPixelBufferUnlockBaseAddress(image, 0);
   CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
   return converted;
@@ -69,10 +151,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   }
   _lastPts = pts;
   bool highFps = (_frameInterval > 0.010 && _frameInterval < 0.025);
-  // During 60 fps recording, cap viewfinder BGRA conversion/upload at ~30 Hz so the recorded
-  // H.264 stream keeps full 60 fps headroom.
-  if (highFps && cameraEncoderActive() && now - _lastPreview < 0.030) return YES;
-  double maxLag = highFps ? 0.032 : 0.052;
+  double maxLag = highFps ? 0.040 : 0.060;
   double cadence = highFps ? 0.014 : 0.028;
   if (now - pts > maxLag && now - _lastPreview < cadence) return YES;
   _lastPreview = now;
@@ -80,7 +159,10 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
 }
 
 - (CMSampleBufferRef)copyPreview:(CMSampleBufferRef)sample image:(CVPixelBufferRef)source {
-  size_t width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source);
+  size_t srcW = CVPixelBufferGetWidth(source), srcH = CVPixelBufferGetHeight(source);
+  bool halfScale = (srcW >= 1440 && srcH >= 1000 && (srcW & 3) == 0 && (srcH & 3) == 0);
+  size_t width = halfScale ? srcW / 2 : srcW;
+  size_t height = halfScale ? srcH / 2 : srcH;
   if (!_pool || width != _width || height != _height) {
     NSDictionary *attributes = @{(id)kCVPixelBufferWidthKey: @(width),
                                  (id)kCVPixelBufferHeightKey: @(height),
@@ -103,7 +185,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, _pool, auxAttributes, &image))
     return NULL;
   CMSampleBufferRef copy = NULL;
-  bool converted = convertPreview(source, image);
+  bool converted = convertPreview(source, image, &_halfNv12, &_halfCap);
   if (!converted && (_transfer || !VTPixelTransferSessionCreate(NULL, &_transfer)))
     converted = !VTPixelTransferSessionTransferImage(_transfer, source, image);
   if (converted)
@@ -113,6 +195,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
 }
 
 - (void)dealloc {
+  free(_halfNv12);
   if (_format) CFRelease(_format);
   if (_pool) CVPixelBufferPoolRelease(_pool);
   if (_transfer) {

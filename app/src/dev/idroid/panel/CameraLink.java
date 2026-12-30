@@ -392,7 +392,7 @@ final class CameraLink implements Closeable {
             }
             if (mode != 5 && mode != 6 && mode != 7 && mode != 12) return;
             socket.setSoTimeout(0);
-            try { socket.setSendBufferSize(4 * 1024 * 1024); } catch (IOException ignored) {}
+            try { socket.setSendBufferSize(256 * 1024); } catch (IOException ignored) {}
             client = new Client(socket, peerPid, mode == 7, mode == 6, mode == 12);
             Client previous;
             List<LocalSocket> staleZoomPeers = null;
@@ -1999,6 +1999,10 @@ final class CameraLink implements Closeable {
             private OutputStream readyOut;
             private boolean readyIsShot;
             private int readyShotGen;
+            private int statFrames;
+            private int statOverwrites;
+            private long statWindowStartNs;
+            private long statWriteNs;
 
             @Override public void onImageAvailable(ImageReader source) {
                 if (readerGeneration != generation || readerSessionGen != sessionGeneration
@@ -2040,6 +2044,7 @@ final class CameraLink implements Closeable {
                             || action == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL) {
                         int slot = 1 - inFlightSlot;
                         boolean isShot = action == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL;
+                        if (readySlot != -1 && !isShot) statOverwrites++;
                         pack(slot, next, isShot);
                         readySlot = slot;
                         readyClient = targetClient;
@@ -2101,12 +2106,34 @@ final class CameraLink implements Closeable {
                 inFlightSlot = slot;
                 byte[] frame = frames[slot];
                 sender.post(() -> {
+                    long writeNs = 0L;
                     if (current == targetClient && !closed) {
+                        long t0 = tag == 0 ? System.nanoTime() : 0L;
                         try { targetOut.write(frame); }
                         catch (IOException e) { disconnect(targetClient.socket); }
+                        if (tag == 0) writeNs = System.nanoTime() - t0;
                     }
+                    final long frameWriteNs = writeNs;
                     handler.post(() -> {
                         inFlightSlot = -1;
+                        if (tag == 0) {
+                            long nowNs = System.nanoTime();
+                            if (statWindowStartNs == 0L) statWindowStartNs = nowNs;
+                            statFrames++;
+                            statWriteNs += frameWriteNs;
+                            if (statFrames >= 60) {
+                                double elapsedS = Math.max(0.001, (nowNs - statWindowStartNs) / 1e9);
+                                double fps = statFrames / elapsedS;
+                                double avgWriteMs = (statWriteNs / (double) statFrames) / 1e6;
+                                Log.i("iDroidCamera", String.format(java.util.Locale.US,
+                                        "preview %dx%d: %.1f fps, overwrites=%d, write=%.1f ms",
+                                        width, height, fps, statOverwrites, avgWriteMs));
+                                statFrames = 0;
+                                statOverwrites = 0;
+                                statWriteNs = 0L;
+                                statWindowStartNs = nowNs;
+                            }
+                        }
                         if (readerGeneration != generation || readerSessionGen != sessionGeneration) {
                             readySlot = -1;
                             readyClient = null;
