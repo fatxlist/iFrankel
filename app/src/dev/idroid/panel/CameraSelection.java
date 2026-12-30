@@ -49,6 +49,20 @@ final class CameraSelection<T> {
     }
 
     /**
+     * Maps a physical telephoto subcamera's optical zoom ratio and its logical rear camera's
+     * max zoom to the guest display zoom button (e.g. 5x on Pixel 10, 3x, 2x), or 0.0 when
+     * the subcamera is not a telephoto lens or exceeds logical zoom support.
+     */
+    static double logicalTelephotoDisplayZoom(double opticalZoom, float logicalMaxZoom) {
+        if (!Double.isFinite(opticalZoom) || !Float.isFinite(logicalMaxZoom)) return 0.0;
+        if (opticalZoom <= 1.4 || logicalMaxZoom <= 1.4f) return 0.0;
+        if (opticalZoom >= 4.1 && opticalZoom <= 5.15 && logicalMaxZoom >= 5.0f) return 5.0;
+        if (opticalZoom >= 2.65 && opticalZoom <= 3.15 && logicalMaxZoom >= 3.0f) return 3.0;
+        if (opticalZoom >= 1.8 && opticalZoom <= 2.15 && logicalMaxZoom >= 2.0f) return 2.0;
+        return Math.min(logicalMaxZoom, Math.floor(opticalZoom * 10.0 + 0.5) / 10.0);
+    }
+
+    /**
      * Translates a guest zoom factor (>= 1x) relative to the selected Camera2 source's
      * baseline ratio (e.g., 0.6x for ultra-wide or 1.0x for main wide), clamped to the
      * camera's supported CONTROL_ZOOM_RATIO_RANGE. Returns baseZoom unchanged when no

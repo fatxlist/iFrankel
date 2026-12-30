@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -275,7 +276,9 @@ func TestCameraPadProfile(t *testing.T) {
 	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160}}`), 0644); err != nil {
+	// A telephoto-equipped host must not break the iPad path: no D27 sensor files
+	// exist here, and no telephoto device belongs in the J310 profile.
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Front Camera":{"width":3840,"height":2160},"Back Telephoto Camera":{"width":4096,"height":3072,"DisplayZoom":5}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for boot := 0; boot < 2; boot++ {
@@ -614,5 +617,217 @@ func TestCameraBackARKitFormats(t *testing.T) {
 	}
 	if frontMS["AVCaptureSessionPresets"].(map[string]any)["AVCaptureSessionPresetHigh60"].(map[string]any)["MaxFrameRate"] != uint64(30) {
 		t.Fatalf("Front High60 preset should stay 30 fps when lens max is 30")
+	}
+}
+
+func TestCameraTelephotoAndSensorSetup(t *testing.T) {
+	var decoded cameraLens
+	if err := json.Unmarshal([]byte(`{"width":4080,"height":3060,"DisplayZoom":5,"OpticalZoom":4.8}`), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.DisplayZoom == nil || *decoded.DisplayZoom != 5 || decoded.OpticalZoom == nil || *decoded.OpticalZoom != 4.8 {
+		t.Fatalf("zoom fields did not decode: %+v", decoded)
+	}
+	if got := profileLensName(telephotoCamera); got != telephotoCamera {
+		t.Fatalf("profileLensName(%q) = %q, want %q", telephotoCamera, got, telephotoCamera)
+	}
+
+	// Verify profile synthesis: stream=12, PortTypeBackTelephoto, SensorID=0x777,
+	// iDroidDisplayZoom, baseCaptureDeviceUniqueName="Back Camera", and ultra-wide
+	// hasAutoFocus preserved without being overridden to true.
+	presets := func() map[string]any {
+		return map[string]any{"AVCaptureSessionPresets": map[string]any{
+			"Common": map[string]any{}, "Photo": map[string]any{}, "High": map[string]any{},
+		}}
+	}
+	source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{
+		map[string]any{"uniqueName": "Back Camera", "hasAutoFocus": false, "MultiStream": presets()},
+		map[string]any{"uniqueName": ultraWideCamera, "hasAutoFocus": false, "MultiStream": map[string]any{}},
+		map[string]any{"uniqueName": "Front Camera", "MultiStream": presets()},
+	}}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afTrue := true
+	ultraZoom := 0.5
+	teleZoom := 5.0
+	zeroZoom := 0.0
+	out, err := configureCameraProfile(source, map[string]cameraLens{
+		"Back Camera":   {Width: 4080, Height: 3060, HasAutoFocus: &afTrue, DisplayZoom: &zeroZoom},
+		ultraWideCamera: {Width: 4000, Height: 3000, HasAutoFocus: &afTrue, DisplayZoom: &ultraZoom},
+		"Front Camera":  {Width: 3264, Height: 2448},
+		telephotoCamera: {Width: 4000, Height: 3000, HasAutoFocus: &afTrue, DisplayZoom: &teleZoom},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct{ AVCaptureDevices []map[string]any }
+	if _, err := plist.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]map[string]any{}
+	for _, d := range parsed.AVCaptureDevices {
+		byName[d["uniqueName"].(string)] = d
+	}
+	if len(byName) != 4 {
+		t.Fatalf("got %d devices, want 4: %v", len(byName), byName)
+	}
+
+	tele := byName[telephotoCamera]
+	if tele == nil {
+		t.Fatal("missing Back Telephoto Camera device")
+	}
+	if tele["iDroidStream"] != uint64(12) || tele["iDroidPortType"] != "PortTypeBackTelephoto" ||
+		tele["baseCaptureDeviceUniqueName"] != "Back Camera" {
+		t.Fatalf("telephoto device metadata = %#v", tele)
+	}
+	if tele["iDroidDisplayZoom"] != 5.0 {
+		t.Fatalf("telephoto iDroidDisplayZoom = %#v, want 5.0", tele["iDroidDisplayZoom"])
+	}
+	if tele["hasAutoFocus"] != true {
+		t.Fatalf("telephoto hasAutoFocus = %#v, want true", tele["hasAutoFocus"])
+	}
+
+	ultra := byName[ultraWideCamera]
+	if ultra["hasAutoFocus"] != false {
+		t.Fatalf("ultra-wide hasAutoFocus was overridden: got %#v, want false", ultra["hasAutoFocus"])
+	}
+	if ultra["iDroidDisplayZoom"] != 0.5 {
+		t.Fatalf("ultra-wide iDroidDisplayZoom = %#v, want 0.5", ultra["iDroidDisplayZoom"])
+	}
+	ultraPresets := ultra["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
+	if _, ok := ultraPresets["Photo"]; !ok || len(ultraPresets) != 3 {
+		t.Fatalf("ultra-wide inherited presets = %#v", ultraPresets)
+	}
+
+	back := byName["Back Camera"]
+	if _, ok := back["iDroidDisplayZoom"]; ok {
+		t.Fatalf("zero DisplayZoom should not write iDroidDisplayZoom: %#v", back["iDroidDisplayZoom"])
+	}
+	if back["hasAutoFocus"] != true {
+		t.Fatalf("Back Camera hasAutoFocus = %#v, want true", back["hasAutoFocus"])
+	}
+
+	wantSensors := map[string]struct {
+		fmtKey string
+		id     uint64
+	}{
+		"Back Camera":   {"4080x3060", 0x703},
+		ultraWideCamera: {"4000x3000", 0x772},
+		"Front Camera":  {"3264x2448", 0x714},
+		telephotoCamera: {"4000x3000", 0x777},
+	}
+	for name, want := range wantSensors {
+		sf := byName[name]["MultiStream"].(map[string]any)["FigCaptureStreamFormats"].(map[string]any)[want.fmtKey].(map[string]any)
+		if sf["SensorID"] != want.id {
+			t.Fatalf("%s SensorID = %#v, want %#x", name, sf["SensorID"], want.id)
+		}
+	}
+
+	// End-to-end cameraCmd test on a phone root: writes BackTelephoto-ModuleConfig.plist,
+	// updates CameraSetup.plist, and triggers refreshCachePatches(root) in the same run.
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	d27Dir := filepath.Join(root, filepath.Dir(cameraProfile))
+	if err := os.MkdirAll(d27Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, cameraProfile), source, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(d27Dir, "BackWide-ModuleConfig.plist"), map[string]any{
+		"ModuleConfig": map[string]any{
+			"Sensor": map[string]any{
+				"SensorID":        0x703,
+				"SensorID_String": "0x0703",
+				"TuningFlag":      true,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(d27Dir, "CameraSetup.plist"), map[string]any{
+		"TuningParameters": map[string]any{
+			"PortTypeBack": map[string]any{
+				"0x0703": map[string]any{"Gain": 42},
+			},
+			"DefaultSensorIDs": map[string]any{
+				"PortTypeBack": "0x0703",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(root, "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Non-dyld header placeholder so refreshCachePatches updates the version stamp without needing firmware code.
+	if err := os.WriteFile(filepath.Join(cacheDir, "dyld_shared_cache_arm64e"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	provider := filepath.Join(base, "ISP.mediacapture")
+	if err := os.WriteFile(provider, []byte("provider"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	caps := filepath.Join(base, "camera-capabilities.json")
+	if err := os.WriteFile(caps, []byte(`{
+		"Back Camera":{"width":4080,"height":3060},
+		"Back Ultra Wide Camera":{"width":4000,"height":3000,"DisplayZoom":0.5},
+		"Front Camera":{"width":3264,"height":2448},
+		"Back Telephoto Camera":{"width":4000,"height":3000,"DisplayZoom":5}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cameraCmd([]string{root, provider, caps}); err != nil {
+		t.Fatal(err)
+	}
+
+	teleModBytes, err := os.ReadFile(filepath.Join(d27Dir, "BackTelephoto-ModuleConfig.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var teleMod map[string]any
+	if _, err := plist.Unmarshal(teleModBytes, &teleMod); err != nil {
+		t.Fatal(err)
+	}
+	sensor := teleMod["ModuleConfig"].(map[string]any)["Sensor"].(map[string]any)
+	if sensor["SensorID"] != uint64(0x777) || sensor["SensorID_String"] != "0x0777" || sensor["TuningFlag"] != true {
+		t.Fatalf("BackTelephoto-ModuleConfig Sensor = %#v", sensor)
+	}
+
+	setupBytes, err := os.ReadFile(filepath.Join(d27Dir, "CameraSetup.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setup map[string]any
+	if _, err := plist.Unmarshal(setupBytes, &setup); err != nil {
+		t.Fatal(err)
+	}
+	tuning := setup["TuningParameters"].(map[string]any)
+	teleTuning, _ := tuning["PortTypeBackTelephoto"].(map[string]any)
+	entry0777, _ := teleTuning["0x0777"].(map[string]any)
+	if entry0777["Gain"] != uint64(42) {
+		t.Fatalf("CameraSetup PortTypeBackTelephoto = %#v", teleTuning)
+	}
+	defaultIDs := tuning["DefaultSensorIDs"].(map[string]any)
+	if defaultIDs["PortTypeBackTelephoto"] != "0x0777" {
+		t.Fatalf("CameraSetup DefaultSensorIDs = %#v", defaultIDs)
+	}
+
+	stampBytes, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStamp := strings.TrimSuffix(phoneCachePatchVersion, "\n") + "|camera|u0.5|t5\n"
+	if string(stampBytes) != wantStamp {
+		t.Fatalf("cameraCmd cache stamp = %q, want %q", stampBytes, wantStamp)
 	}
 }

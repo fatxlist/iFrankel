@@ -17,6 +17,8 @@ type cameraLens struct {
 	Width, Height                       int
 	MaxFrameRate                        int
 	PixelSize, FocalLength, LensFNumber *float64
+	DisplayZoom                         *float64 `json:"DisplayZoom"`
+	OpticalZoom                         *float64 `json:"OpticalZoom"`
 	HasAutoFocus                        *bool
 }
 
@@ -42,6 +44,10 @@ const ultraWideCamera = "Back Ultra Wide Camera"
 // An iPad's only front camera (Center Stage), which becomes the "Front Camera".
 const padFrontCamera = "Front Ultra Wide Camera"
 
+// The telephoto the phone's own camera has but the D27 firmware does not (an iPhone 14 is
+// dual-camera): its D27 device is cloned from the back camera's profile entry.
+const telephotoCamera = "Back Telephoto Camera"
+
 var cameraLensKinds = map[string]struct {
 	stream int
 	port   string
@@ -49,13 +55,24 @@ var cameraLensKinds = map[string]struct {
 	"Back Camera":   {5, "PortTypeBack"},
 	ultraWideCamera: {6, "PortTypeBackSuperWide"},
 	"Front Camera":  {7, "PortTypeFront"},
+	telephotoCamera: {12, "PortTypeBackTelephoto"},
+}
+
+// The sensor IDs the guest's capture stack matches a stream to its sensor configuration by:
+// the firmware's own wide (0x703), ultra wide (0x772) and front (0x714), and a new one for the
+// telephoto the firmware has no configuration for (0x777).
+var cameraSensorIDs = map[string]int{
+	"Back Camera":   0x703,
+	ultraWideCamera: 0x772,
+	"Front Camera":  0x714,
+	telephotoCamera: 0x777,
 }
 
 // profileLensName is the inventory's name of the D27 profile device `unique`, or "" for none: the
 // wide lenses by their own names, and the ultra wide one by any name that says so.
 func profileLensName(unique string) string {
 	switch unique {
-	case "Back Camera", "Front Camera", ultraWideCamera:
+	case "Back Camera", "Front Camera", ultraWideCamera, telephotoCamera:
 		return unique
 	}
 	folded := strings.ToLower(strings.ReplaceAll(unique, " ", ""))
@@ -102,6 +119,12 @@ func cameraCmd(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Telephoto synthesis and the D27 sensor configuration are the phone profile's alone:
+	// an iPad root has only its J310 files and cannot serve them.
+	phoneProfile := path == filepath.Join(root, cameraProfile)
+	if !phoneProfile {
+		delete(lenses, telephotoCamera)
+	}
 	profile, err := configureCameraProfile(source, lenses, withMic)
 	if err != nil {
 		return err
@@ -131,18 +154,28 @@ func cameraCmd(args []string) error {
 			return err
 		}
 	}
+	if phoneProfile {
+		if _, ok := lenses[telephotoCamera]; ok {
+			if err := prepareTelephotoSensor(root); err != nil {
+				return err
+			}
+		}
+	}
 	if err = defaultCameraEncoding(root); err != nil {
 		return err
 	}
 	// The D27 guest selects robust panorama without a working robust processor.
 	// Its high-resolution result then lacks CropRect and Camera crashes on stop.
 	// Use the standard assembler for the bridged stream.
-	if path == filepath.Join(root, cameraProfile) && lenses["Back Camera"].Width > 0 {
+	if phoneProfile && lenses["Back Camera"].Width > 0 {
 		if err = seedCameraPreference(root, "com.apple.act.plist", "robustPano.enable", false); err != nil {
 			return err
 		}
 	}
-	return publishCameraServices(filepath.Join(root, registryDir, registryFile))
+	if err = publishCameraServices(filepath.Join(root, registryDir, registryFile)); err != nil {
+		return err
+	}
+	return refreshCachePatches(root)
 }
 
 func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic bool) ([]byte, error) {
@@ -151,11 +184,45 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		return nil, err
 	}
 	devices, _ := profile["AVCaptureDevices"].([]any)
+	// The D27 profile is a dual-camera one: it has no telephoto device of its own. Where the
+	// phone has that lens, give it a device cloned from the back camera's entry (the session
+	// presets and stream formats are replaced with the telephoto lens's own below).
+	if _, ok := lenses[telephotoCamera]; ok {
+		hasTele := false
+		var backEntry map[string]any
+		for _, entry := range devices {
+			device, _ := entry.(map[string]any)
+			unique, _ := device["uniqueName"].(string)
+			if profileLensName(unique) == telephotoCamera {
+				hasTele = true
+			}
+			if unique == "Back Camera" {
+				backEntry = device
+			}
+		}
+		if !hasTele && backEntry != nil {
+			raw, err := plist.Marshal(backEntry, plist.BinaryFormat)
+			if err != nil {
+				return nil, err
+			}
+			var clone map[string]any
+			if _, err := plist.Unmarshal(raw, &clone); err != nil {
+				return nil, err
+			}
+			clone["uniqueName"] = telephotoCamera
+			// The ultra wide lens is attached to the back camera by this key (the capture
+			// stack builds its multi-camera virtual device from it); attach the telephoto
+			// the same way.
+			clone["baseCaptureDeviceUniqueName"] = "Back Camera"
+			devices = append(devices, clone)
+		}
+	}
 	var active []any
 	var microphone map[string]any
 	seen := map[string]bool{}
-	// The back camera's preset names, which the ultra wide device takes where it has none.
-	backPresets := map[string]any{}
+	// The original back camera's preset names, which the ultra wide device takes where it
+	// has none. Snapshot them before any lens mutates its own preset map.
+	var backPresets []string
 	hasFront := false
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
@@ -164,7 +231,10 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			microphone = device
 		case "Back Camera":
 			multi, _ := device["MultiStream"].(map[string]any)
-			backPresets, _ = multi["AVCaptureSessionPresets"].(map[string]any)
+			presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
+			for p := range presets {
+				backPresets = append(backPresets, p)
+			}
 		case "Front Camera":
 			hasFront = true
 		}
@@ -194,7 +264,7 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
 			// takes the back camera's names, each set to this lens's own format below.
 			presets = map[string]any{}
-			for p := range backPresets {
+			for _, p := range backPresets {
 				presets[p] = map[string]any{}
 			}
 		}
@@ -268,12 +338,21 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 		device["stillImageNoiseReductionAndFusionScheme"] = 0
 		device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": presets, "AVCaptureDeviceFormats": formats,
-			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": maxFPS}}}
-		if lens.HasAutoFocus != nil {
+			"FigCaptureStreamFormats": map[string]any{format: map[string]any{
+				"SensorWidth": lens.Width, "SensorHeight": lens.Height,
+				"MaxFrameRate": maxFPS, "SensorID": cameraSensorIDs[name],
+			}}}
+		// D27's ultra wide tuning has no focus actuator or gravity factor: the capture
+		// stack reads those for a stream that has autofocus, so this lens keeps the
+		// profile's fixed-focus behavior even if Camera2 reports autofocus.
+		if lens.HasAutoFocus != nil && (name != ultraWideCamera || !*lens.HasAutoFocus) {
 			device["hasAutoFocus"] = *lens.HasAutoFocus
 			if !*lens.HasAutoFocus {
 				device["smoothAutoFocusSupported"] = false
 			}
+		}
+		if lens.DisplayZoom != nil && *lens.DisplayZoom > 0 {
+			device["iDroidDisplayZoom"] = *lens.DisplayZoom
 		}
 		props := map[string]any{}
 		for key, value := range map[string]*float64{"PixelSize": lens.PixelSize, "FocalLength": lens.FocalLength, "LensFNumber": lens.LensFNumber} {
@@ -330,6 +409,65 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 	}
 	return plist.Marshal(profile, plist.BinaryFormat)
+}
+
+// prepareTelephotoSensor gives the guest's capture stack a sensor configuration for the
+// telephoto, which the dual-camera firmware does not have: its ModuleConfig cloned from the
+// wide lens's with a new sensor ID, and a CameraSetup tuning entry and default sensor ID for
+// PortTypeBackTelephoto. The tuning values are the wide lens's own; they are unused where the
+// Apple ISP is off (the Camera2 NV12 passthrough), but the lookup must succeed.
+func prepareTelephotoSensor(root string) error {
+	dir := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/D27")
+	raw, err := os.ReadFile(filepath.Join(dir, "BackWide-ModuleConfig.plist"))
+	if err != nil {
+		return err
+	}
+	var module map[string]any
+	if _, err := plist.Unmarshal(raw, &module); err != nil {
+		return err
+	}
+	sensor, _ := module["ModuleConfig"].(map[string]any)["Sensor"].(map[string]any)
+	if sensor == nil {
+		return fmt.Errorf("BackWide-ModuleConfig.plist has no Sensor")
+	}
+	sensor["SensorID"] = cameraSensorIDs[telephotoCamera]
+	sensor["SensorID_String"] = fmt.Sprintf("0x%04x", cameraSensorIDs[telephotoCamera])
+	out, err := plist.Marshal(module, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeCameraFile(filepath.Join(dir, "BackTelephoto-ModuleConfig.plist"), out); err != nil {
+		return err
+	}
+
+	setupPath := filepath.Join(dir, "CameraSetup.plist")
+	raw, err = os.ReadFile(setupPath)
+	if err != nil {
+		return err
+	}
+	var setup map[string]any
+	if _, err := plist.Unmarshal(raw, &setup); err != nil {
+		return err
+	}
+	tuning, _ := setup["TuningParameters"].(map[string]any)
+	if tuning == nil {
+		return fmt.Errorf("CameraSetup.plist has no TuningParameters")
+	}
+	back, _ := tuning["PortTypeBack"].(map[string]any)
+	if back == nil {
+		return fmt.Errorf("CameraSetup.plist has no PortTypeBack tuning")
+	}
+	tuning["PortTypeBackTelephoto"] = map[string]any{
+		fmt.Sprintf("0x%04x", cameraSensorIDs[telephotoCamera]): back[fmt.Sprintf("0x%04x", cameraSensorIDs["Back Camera"])]}
+	ids, _ := tuning["DefaultSensorIDs"].(map[string]any)
+	if ids != nil {
+		ids["PortTypeBackTelephoto"] = fmt.Sprintf("0x%04x", cameraSensorIDs[telephotoCamera])
+	}
+	out, err = plist.Marshal(setup, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeCameraFile(setupPath, out)
 }
 
 func writeCameraFile(path string, data []byte) error {

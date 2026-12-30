@@ -7,11 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -1736,5 +1740,432 @@ func TestCacheFlushedBeforeStamp(t *testing.T) {
 				t.Errorf("stamp %q after %d flushes", s, flushes)
 			}
 		})
+	}
+}
+
+// cameraCapabilityPatches emits only ultra, tele and defaultZoom patches (no 4K getters,
+// no 4K/60 menu filter, and no 720p30 menu patch).
+func TestCameraCapabilityPatchesWithout4K(t *testing.T) {
+	forbidden := []uint64{
+		0x1BF3CA980, // is4k24VideoSupportedForDevice:
+		0x1BF3CAA3C, // is4k30VideoSupportedForDevice:
+		0x1BF3CABD8, // is4k60VideoSupportedForDevice:
+		0x1BF3CACE0, // is4K120VideoSupportedForDevice:
+		0x1BF2AA580, // 4K/60 filter stub
+		0x1BF326D84, // shouldSwitchToVideoConfiguration:
+		0x1BF3D1AB8, // isFront4k30VideoSupported
+		0x1BF3D2404, // _isFrontReno4k30VideoSupported
+		0x1BF326BC8, // 720p30 menu option
+	}
+	checkNoForbidden := func(t *testing.T, patches []codePatch) {
+		t.Helper()
+		for _, p := range patches {
+			if slices.Contains(forbidden, p.addr) {
+				t.Fatalf("unexpected 4K/menu patch at %#x: %+v", p.addr, p)
+			}
+			if !p.camera || p.sum == "" {
+				t.Fatalf("generated patch at %#x missing camera=true or sum: %+v", p.addr, p)
+			}
+		}
+	}
+
+	if got := cameraCapabilityPatches(cameraPatchParams{}); len(got) != 0 {
+		t.Fatalf("absent inventory produced patches: %v", got)
+	}
+	if got := cameraCapabilityPatches(cameraPatchParams{present: true}); len(got) != 0 {
+		t.Fatalf("wide-only inventory produced patches: %v", got)
+	}
+
+	ultraOnly := cameraCapabilityPatches(cameraPatchParams{present: true, ultra: true, ultraDisplay: 0.5})
+	checkNoForbidden(t, ultraOnly)
+	hasAddr := func(list []codePatch, addr uint64) bool {
+		return slices.ContainsFunc(list, func(p codePatch) bool { return p.addr == addr })
+	}
+	if !hasAddr(ultraOnly, 0x1BF2AA4DC) || !hasAddr(ultraOnly, 0x1BF1E27F8) ||
+		hasAddr(ultraOnly, 0x1BF3D1DA0) || hasAddr(ultraOnly, 0x1BF3CF3D4) {
+		t.Fatalf("unexpected ultra-only patch set: %v", ultraOnly)
+	}
+
+	teleOnly := cameraCapabilityPatches(cameraPatchParams{present: true, tele: true, teleDisplay: 5.0})
+	checkNoForbidden(t, teleOnly)
+	if !hasAddr(teleOnly, 0x1BF2AA4DC) || !hasAddr(teleOnly, 0x1BF3D1DA0) ||
+		!hasAddr(teleOnly, 0x1BF3D1DB0) || hasAddr(teleOnly, 0x1BF1E27F8) || hasAddr(teleOnly, 0x1BF3CF3D4) {
+		t.Fatalf("unexpected tele-only patch set: %v", teleOnly)
+	}
+
+	both := cameraCapabilityPatches(cameraPatchParams{
+		present: true, ultra: true, ultraDisplay: 0.5, tele: true, teleDisplay: 5.0,
+	})
+	checkNoForbidden(t, both)
+	for _, addr := range []uint64{0x1BF2AA4DC, 0x1BF1E27F8, 0x1BF3D1DA0, 0x1BF3D1DB0, 0x1BF3CF3D4} {
+		if !hasAddr(both, addr) {
+			t.Fatalf("ultra+tele missing patch %#x", addr)
+		}
+	}
+}
+
+// cameraPatchParamsForCacheDir resolves camera-capabilities.json across plain roots,
+// both Cryptex layouts (/System/Cryptexes/OS and /private/preboot/Cryptexes/OS),
+// standalone directories, and -camera-inventory.
+func TestCameraInventoryLayouts(t *testing.T) {
+	oldPatches, oldParams, oldOverride, oldUUID := activePatches, activeCameraPatchParams, cameraInventoryOverride, activeCacheUUID
+	defer func() {
+		activePatches, activeCameraPatchParams, cameraInventoryOverride, activeCacheUUID = oldPatches, oldParams, oldOverride, oldUUID
+	}()
+
+	inventory := `{"Back Camera":{"videoWidth":3840,"videoHeight":2160},"Back Ultra Wide Camera":{"DisplayZoom":0.5},"Back Telephoto Camera":{"DisplayZoom":5}}`
+	writeInventory := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(inventory), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phoneHeader := func(t *testing.T, dir string) {
+		t.Helper()
+		id, err := hex.DecodeString(phoneCacheUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const cacheRel = "System/Library/Caches/com.apple.dyld"
+	for _, c := range []struct {
+		name     string
+		cacheRel string
+	}{
+		{"plain root", cacheRel},
+		{"preboot cryptex root", "private/preboot/Cryptexes/OS/" + cacheRel},
+		{"system cryptex root", "System/Cryptexes/OS/" + cacheRel},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "root")
+			dir := filepath.Join(root, filepath.FromSlash(c.cacheRel))
+			phoneHeader(t, dir)
+			writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
+			selectCodePatches(dir)
+			want := cameraPatchParams{present: true, ultra: true, ultraDisplay: 0.5, tele: true, teleDisplay: 5}
+			if activeCameraPatchParams != want {
+				t.Fatalf("params = %+v, want %+v", activeCameraPatchParams, want)
+			}
+			if got := readCameraPatchParams(root); got != activeCameraPatchParams {
+				t.Fatalf("stamp params %+v differ from applied %+v", got, activeCameraPatchParams)
+			}
+			if sig := cameraPatchSignature(activeCameraPatchParams); sig != "|camera|u0.5|t5" {
+				t.Fatalf("signature = %q, want |camera|u0.5|t5", sig)
+			}
+			if !slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1BF3D1DA0 }) {
+				t.Error("phone cache: the telephoto capability patch is missing")
+			}
+			for _, bad := range []uint64{0x1BF326BC8, 0x1BF2AA580, 0x1BF326D84, 0x1BF3D1AB8, 0x1BF3D2404, 0x1BF3CAA3C} {
+				if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == bad }) {
+					t.Errorf("phone cache unexpectedly selected %#x", bad)
+				}
+			}
+		})
+	}
+
+	t.Run("another cache gets none", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		dir := filepath.Join(root, filepath.FromSlash("System/Cryptexes/OS/"+cacheRel))
+		phoneHeader(t, dir)
+		writeInventory(t, filepath.Join(base, "camera-capabilities.json"))
+		id, err := hex.DecodeString(strings.Repeat("ab", 16))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 0x100)
+		copy(b[0x58:], id)
+		if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.camera }) {
+			t.Error("a cache that is not the iPhone's got CameraUI patches")
+		}
+	})
+
+	t.Run("standalone override", func(t *testing.T) {
+		dir := t.TempDir()
+		phoneHeader(t, dir)
+		path := filepath.Join(t.TempDir(), "camera-capabilities.json")
+		writeInventory(t, path)
+		cameraInventoryOverride = path
+		defer func() { cameraInventoryOverride = "" }()
+		selectCodePatches(dir)
+		if !activeCameraPatchParams.tele || !activeCameraPatchParams.ultra {
+			t.Fatal("-camera-inventory was not used")
+		}
+	})
+}
+
+// Obsolete generated CameraUI entries recorded in an existing idroid-camera-patches.json
+// (such as 1bf2aa580, 1bf326d84, 1bf3d1ab8, 1bf3d2404, 1bf326bc8 on Pixel 10) must be
+// automatically restored (unpatch: true) back to Orig without failing on SHA-256 mismatch,
+// while active ultra/tele/defaultZoom patches are kept or updated.
+func TestCameraAutoUnpatchesObsoleteStateEntries(t *testing.T) {
+	oldCode, oldPatches, oldParams, oldOverride, oldUUID := codePatches, activePatches, activeCameraPatchParams, cameraInventoryOverride, activeCacheUUID
+	defer func() {
+		codePatches, activePatches, activeCameraPatchParams, cameraInventoryOverride, activeCacheUUID = oldCode, oldPatches, oldParams, oldOverride, oldUUID
+	}()
+	codePatches = nil // isolate generated CameraUI patches and unpatches
+
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	dir := filepath.Join(root, "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inventory := filepath.Join(base, "camera-capabilities.json")
+	if err := os.WriteFile(inventory, []byte(`{"Back Ultra Wide Camera":{"DisplayZoom":0.5},"Back Telephoto Camera":{"DisplayZoom":5}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	obsolete := []struct {
+		addr uint64
+		orig []uint32
+		curr []uint32
+	}{
+		{0x1BF2AA580, slices.Repeat([]uint32{0xD503201F}, 32), slices.Repeat([]uint32{0x52800000}, 32)},
+		{0x1BF326D84, []uint32{0x340004A0}, []uint32{0x17FE0EFE}},
+		{0x1BF3D1AB8, []uint32{0xAA0003E1, 0xD65F03C0}, []uint32{0x52800000, 0xD65F03C0}},
+		{0x1BF3D2404, []uint32{0xAA0003E2, 0xD65F03C0}, []uint32{0x52800000, 0xD65F03C0}},
+		{0x1BF326BC8, []uint32{0x7100191F, 0x1A9F17F9}, []uint32{0x52800039, 0xD503201F}},
+	}
+
+	// Build a synthetic phone cache containing mappings for both the current active
+	// CameraUI patches (already holding an earlier generated form for tele=3.2) and
+	// all 5 obsolete entries (currently holding their patched Curr words, which do NOT
+	// match any firmware SHA-256).
+	oldActive := cameraCapabilityPatches(cameraPatchParams{
+		present: true, ultra: true, ultraDisplay: 0.5, tele: true, teleDisplay: 3.2,
+	})
+	sizes := map[uint64]uint64{}
+	initialCacheWords := map[uint64][]uint32{}
+	prevState := map[uint64]cameraPatchState{}
+	for _, p := range oldActive {
+		sizes[p.addr] = uint64(len(p.words)) * 4
+		orig := make([]uint32, len(p.words))
+		for i := range orig {
+			orig[i] = 0xD503201F + uint32(i)
+		}
+		initialCacheWords[p.addr] = slices.Clone(p.words)
+		prevState[p.addr] = cameraPatchState{Orig: orig, Curr: slices.Clone(p.words)}
+	}
+	for _, ob := range obsolete {
+		sizes[ob.addr] = uint64(len(ob.orig)) * 4
+		initialCacheWords[ob.addr] = slices.Clone(ob.curr)
+		prevState[ob.addr] = cameraPatchState{Orig: slices.Clone(ob.orig), Curr: slices.Clone(ob.curr)}
+	}
+
+	var addrs []uint64
+	for a := range sizes {
+		addrs = append(addrs, a)
+	}
+	sort.Slice(addrs, func(i, j int) bool { return addrs[i] < addrs[j] })
+
+	total := 0
+	for _, a := range addrs {
+		total += int(sizes[a])
+	}
+	id, err := hex.DecodeString(phoneCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 0x1000+total)
+	copy(b, "dyld_v1  arm64e")
+	copy(b[0x58:], id)
+	le.PutUint32(b[0x10:], 0x100)
+	le.PutUint32(b[0x14:], uint32(len(addrs)))
+	offsets := map[uint64]uint64{}
+	foff := uint64(0x1000)
+	for i, a := range addrs {
+		offsets[a] = foff
+		e := b[0x100+i*32:]
+		le.PutUint64(e, a)
+		le.PutUint64(e[8:], sizes[a])
+		le.PutUint64(e[16:], foff)
+		for j, w := range initialCacheWords[a] {
+			le.PutUint32(b[foff+uint64(j)*4:], w)
+		}
+		foff += sizes[a]
+	}
+	cachePath := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(cachePath, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	activeCacheUUID = phoneCacheUUID
+	if err := writeCameraPatchState(dir, prevState); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatalf("refreshCachePatches failed to auto-unpatch obsolete state entries: %v", err)
+	}
+	if cameraPatchesSkipped {
+		t.Fatal("cameraPatchesSkipped was set during obsolete entry unpatch")
+	}
+
+	after, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every obsolete address must be restored back to Orig.
+	for _, ob := range obsolete {
+		off := offsets[ob.addr]
+		got := make([]uint32, len(ob.orig))
+		for i := range got {
+			got[i] = le.Uint32(after[off+uint64(i)*4:])
+		}
+		if !slices.Equal(got, ob.orig) {
+			t.Fatalf("obsolete patch at %#x was not restored: got %#x, want %#x", ob.addr, got, ob.orig)
+		}
+	}
+	// Active telephoto stub must be updated from 3.2 to 5.0.
+	slotOff := offsets[0x1BF2AA4DC]
+	teleBits := uint64(le.Uint32(after[slotOff+28:]))<<32 | uint64(le.Uint32(after[slotOff+24:]))
+	if got := math.Float64frombits(teleBits); got != 5.0 {
+		t.Fatalf("telephoto zoom literal = %g, want 5.0", got)
+	}
+	// State file must drop all obsolete addresses while retaining active ones with original Orig.
+	_, newState := readCameraPatchState(dir)
+	for _, ob := range obsolete {
+		if _, exists := newState[ob.addr]; exists {
+			t.Fatalf("obsolete address %#x still present in %s", ob.addr, cameraPatchStateFile)
+		}
+	}
+	if len(newState) != len(oldActive) {
+		t.Fatalf("recorded %d active patches, want %d", len(newState), len(oldActive))
+	}
+	for _, p := range oldActive {
+		if !slices.Equal(newState[p.addr].Orig, prevState[p.addr].Orig) {
+			t.Fatalf("active patch %#x lost its original words: got %#x, want %#x",
+				p.addr, newState[p.addr].Orig, prevState[p.addr].Orig)
+		}
+	}
+	// Stamp must advance to phone-16|camera|u0.5|t5.
+	stampBytes, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(stampBytes) != "phone-16|camera|u0.5|t5\n" {
+		t.Fatalf("stamp = %q, want %q", stampBytes, "phone-16|camera|u0.5|t5\n")
+	}
+
+	// Removing camera-capabilities.json must restore all remaining active patches back to Orig
+	// and remove idroid-camera-patches.json completely.
+	if err := os.Remove(inventory); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatalf("refreshCachePatches after removing inventory: %v", err)
+	}
+	afterRemoval, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range oldActive {
+		off := offsets[p.addr]
+		got := make([]uint32, len(p.words))
+		for i := range got {
+			got[i] = le.Uint32(afterRemoval[off+uint64(i)*4:])
+		}
+		if !slices.Equal(got, prevState[p.addr].Orig) {
+			t.Fatalf("patch %#x not restored after inventory removal: got %#x, want %#x",
+				p.addr, got, prevState[p.addr].Orig)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, cameraPatchStateFile)); !os.IsNotExist(err) {
+		t.Fatalf("%s should be removed when all camera patches are unpatched: %v", cameraPatchStateFile, err)
+	}
+}
+
+// An interrupted A-to-B inventory transition must not leave A's completion stamp able to
+// bypass recovery when the inventory returns to A.
+func TestRefreshCachePatchStampInterruptedInventory(t *testing.T) {
+	oldCode, oldPatches, oldWriter := codePatches, activePatches, writeCachePatchStamp
+	defer func() { codePatches, activePatches, writeCachePatchStamp = oldCode, oldPatches, oldWriter }()
+
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	dir := filepath.Join(root, "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const addr = uint64(0x180000400)
+	original, replacement := uint32(0xD503201F), uint32(0x52800020)
+	raw := make([]byte, 4)
+	le.PutUint32(raw, original)
+	sum := sha256.Sum256(raw)
+	codePatches = []codePatch{{addr: addr, expect: []uint32{original}, words: []uint32{replacement},
+		sum: hex.EncodeToString(sum[:])}}
+
+	cache := make([]byte, 0x2000)
+	copy(cache, "dyld_v1  arm64e")
+	id, err := hex.DecodeString(strings.Repeat("ab", 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(cache[0x58:], id)
+	le.PutUint32(cache[0x10:], 0x100)
+	le.PutUint32(cache[0x14:], 1)
+	le.PutUint64(cache[0x100:], 0x180000000)
+	le.PutUint64(cache[0x108:], 0x1000)
+	le.PutUint64(cache[0x110:], 0x1000)
+	le.PutUint32(cache[0x1000+addr-0x180000000:], original)
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), cache, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inventory := filepath.Join(base, "camera-capabilities.json")
+	setInventory := func(zoom string) {
+		t.Helper()
+		data := fmt.Sprintf(`{"Back Telephoto Camera":{"DisplayZoom":%s}}`, zoom)
+		if err := os.WriteFile(inventory, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := 0
+	writeCachePatchStamp = func(path string, data []byte) error {
+		writes++
+		if writes == 2 {
+			return errors.New("interrupted before the completion stamp")
+		}
+		return writeFileAtomic(path, data)
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+
+	setInventory("3.2")
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	setInventory("2.5")
+	if err := refreshCachePatches(root); err == nil {
+		t.Fatal("the injected stamp interruption did not fail")
+	}
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("the old A stamp survived the interrupted A-to-B transition: %v", err)
+	}
+
+	setInventory("3.2")
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatalf("returning to A did not recover: %v", err)
+	}
+	if writes != 3 {
+		t.Fatalf("completion-stamp writes = %d, want 3", writes)
+	}
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != "phone-16|camera|t3.2\n" {
+		t.Fatalf("recovered A stamp = %q, %v", b, err)
 	}
 }

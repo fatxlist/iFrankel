@@ -135,7 +135,7 @@ func TestCameraBridgeGeometricCorrection(t *testing.T) {
 								}
 								equal(name+" photo", formats[physical], geometry(lens.Width, lens.Height, 30))
 								equal(name+" 1080p", formats["1920x1080"], geometry(1920, 1080, fps))
-								equal(name+" physical stream", multi["FigCaptureStreamFormats"], map[string]any{physical: map[string]any{"SensorWidth": uint64(lens.Width), "SensorHeight": uint64(lens.Height), "MaxFrameRate": uint64(fps)}})
+								equal(name+" physical stream", multi["FigCaptureStreamFormats"], map[string]any{physical: map[string]any{"SensorWidth": uint64(lens.Width), "SensorHeight": uint64(lens.Height), "MaxFrameRate": uint64(fps), "SensorID": uint64(cameraSensorIDs[name])}})
 							}
 							for name := range lenses {
 								equal(name+" retained", seen[name], name != ultraWideCamera || tc.profileUltra)

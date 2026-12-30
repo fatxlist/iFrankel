@@ -9,19 +9,29 @@ configured file so later upgrades can regenerate either lens. It selects JPEG
 when the guest user has not previously chosen an encoding. A first camera request prompts for
 Android camera access.
 
-The bridge sends NV12 preview and still buffers over a local socket. If Camera2
-rejects the paired streams, it uses preview frames for still capture. During a
-socket write, the bridge keeps just the most recent waiting preview. Still
-images are delivered in order. Frame-rate updates cross the stream control socket
-as `[3, minFps, maxFps]` so video capture can switch Camera2's
-`CONTROL_AE_TARGET_FPS_RANGE` up to 60 fps on capable devices while keeping
-default 30 fps behavior for photo and 30 fps video modes.
+The bridge sends NV12 preview and still buffers over a local socket (`mode 5`
+`/dev/idroid-camera-stream` for rear wide, `mode 6`
+`/dev/idroid-camera-ultrawide-stream` for rear ultra-wide, `mode 7`
+`/dev/idroid-camera-front-stream` for front, and `mode 12`
+`/dev/idroid-camera-telephoto-stream` for rear telephoto — `mode 9` is reserved
+for the AirPlay screen encoder). If Camera2 rejects the paired streams, it uses
+preview frames for still capture. During a socket write, the bridge keeps just
+the most recent waiting preview. Still images are delivered in order. Frame-rate
+updates cross the stream control socket as `[6, minFps, maxFps]` so video
+capture can switch Camera2's `CONTROL_AE_TARGET_FPS_RANGE` up to 60 fps on
+capable devices while keeping default 30 fps behavior for photo and 30 fps video
+modes.
 
-The guest viewfinder skips closely spaced late frames at the preview sink,
-downstream of the recording branch. It converts NV12 to BGRA with vImage for
-BT.601 and BT.709 and falls back to VideoToolbox for other matrices or if
-conversion fails. Check preview latency during and after recording, then
-inspect the saved frame timestamps separately.
+The ISP `pump()` runs at `QOS_CLASS_USER_INTERACTIVE` and anchors camera sensor
+timestamps to `CMClockGetHostTimeClock()`, re-anchoring after >2 s stalls,
+backward jumps, or whenever subsequent frames arrive faster than a cold first
+frame (so `CAImageQueue` never sleeps on a future PTS) while enforcing strict
+`+1 µs` monotonicity for `VideoToolbox` / `AVAssetWriter`. The guest viewfinder
+caps its BGRA preview pool to three buffers and skips closely spaced frames
+more than 35 ms late at the preview sink, downstream of the recording branch. It
+converts NV12 to BGRA with vImage for BT.601 and BT.709 and falls back to
+VideoToolbox for other matrices or if conversion fails. Check preview latency
+during and after recording, then inspect the saved frame timestamps separately.
 
 On a foreground device, close the guest Camera and run
 `python3 spikes/camera/test-stream.py --package dev.idroid.panel` to exercise
@@ -59,15 +69,22 @@ socket handshake timeout before sending the final frame.
 ## Video zoom
 
 On D27, CameraUI assumes a combined rear camera and reapplies a 2×
-conversion when rebuilding the capture graph. CameraZoom.m loads only
-in the system Camera app and uses a 1× conversion for the separate wide
-stream published by fwprep.
+conversion when rebuilding the capture graph. `CameraZoom.m` loads only
+in the system Camera app and applies the 1× `wideFactor` override only when a
+single rear `Back Camera` stream is present; multi-lens rear profiles (`Back Ultra Wide Camera`
+or `Back Telephoto Camera`, where fwprep derives `DisplayZoom` buttons such as
+2×, 3× or 5× from the physical telephoto optical ratio) keep CameraUI's native
+multi-camera zoom model.
 
-CameraZoom.m also forwards rear `AVCaptureFigVideoDevice` zoom changes over
+`CameraZoom.m` also forwards rear `AVCaptureFigVideoDevice` zoom changes over
 `/dev/idroid-camera-zoom` (`camera.sock` mode 10) to Android Camera2's
 `CONTROL_ZOOM_RATIO` (scaled relative to the active lens baseline, such as 0.6× for
-ultra-wide). Mode 10 opens with a 4-byte max-zoom handshake so unsupported devices keep
-iOS digital zoom and requests above the host limit retain only the residual digital crop.
+ultra-wide or 5× for telephoto). Mode 10 opens with a 150 ms max/min-zoom handshake
+so hot handoff between rear lenses tolerates Camera2 reopen latency, unsupported
+devices keep iOS digital zoom, and requests above the host limit retain only the
+residual digital crop. Each cached `hardwareZoomKey` is tagged with the active
+`zoomConnGen` and cleared whenever the mode-10 socket disconnects or rotates to a
+new stream generation, so a newly handed-off lens always starts cleanly at 1.0×.
 Timed ramps step exponentially on a dedicated background queue and honor cancellation.
 
 With the phone stationary, switch Video from 720p to 4K and back at

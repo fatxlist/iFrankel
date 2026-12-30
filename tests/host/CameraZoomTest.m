@@ -178,13 +178,20 @@ static int drainPeerPackets(int fd, float *lastOut) {
 int main(void) {
   @autoreleasepool {
     NSDictionary *wide = @{@"uniqueName": @"Back Camera", @"iDroidStream": @5};
+    NSDictionary *front = @{@"uniqueName": @"Front Camera", @"iDroidStream": @7};
     NSDictionary *dual = @{@"uniqueName": @"Back Dual Wide Camera"};
     NSDictionary *ultra = @{@"uniqueName": @"Back Ultra Wide Camera"};
+    NSDictionary *tele = @{@"uniqueName": @"Back Telephoto Camera"};
     assert(!separateWideStream(nil));
     assert(!separateWideStream(@[ultra]));
+    assert(!separateWideStream(@[tele]));
     assert(!separateWideStream(@[@{@"uniqueName": @"Back Camera"}]));
+    assert(separateWideStream(@[wide]));
+    assert(separateWideStream(@[wide, front]));
     assert(!separateWideStream(@[wide, dual]));
-    assert(separateWideStream(@[wide, ultra]));
+    assert(!separateWideStream(@[wide, ultra]));
+    assert(!separateWideStream(@[wide, tele]));
+    assert(!separateWideStream(@[wide, ultra, tele]));
 
     originalFactor = factor;
     reported = 2;
@@ -445,6 +452,39 @@ int main(void) {
     Method expM = class_getInstanceMethod([FakeZoomDevice class], @selector(rampExponentiallyToVideoZoomFactor:withDuration:));
     assert(methodHasSignature(tuningM, "v", 4, "f", "qQiI"));
     assert(methodHasSignature(expM, "v", 4, "f", "d"));
+
+    // 9. Disconnect or zoomConnGen rotation invalidates cached hardwareZoomKey so a switched
+    //    rear module starts cleanly from its own 1.0 baseline.
+    resetFakeZoomState();
+    fakeHandshakeMax = 20.0f;
+    wideDev.nativeZoom = 1.0;
+    [wideDev setVideoZoomFactor:3.5];
+    assertNear([wideDev videoZoomFactor], 3.5);
+    assert(objc_getAssociatedObject(wideDev, &hardwareZoomKey) != nil);
+    assert(objc_getAssociatedObject(wideDev, &hardwareZoomConnGenKey) != nil);
+
+    // Peer closes without reconnect yet -> getter sees zoomFd < 0 and clears stale zoom.
+    close(fakePeerFd);
+    fakePeerFd = -1;
+    assertNear([wideDev videoZoomFactor], 1.0);
+    assert(objc_getAssociatedObject(wideDev, &hardwareZoomKey) == nil);
+    assert(objc_getAssociatedObject(wideDev, &hardwareZoomConnGenKey) == nil);
+
+    // Reconnect occurs before getter is called (zoomConnGen advances on the new module) ->
+    // getter and currentDisplayedZoom detect the generation mismatch and reset to 1.0.
+    [wideDev setVideoZoomFactor:4.0];
+    assertNear([wideDev videoZoomFactor], 4.0);
+    uint64_t genBefore = [objc_getAssociatedObject(wideDev, &hardwareZoomConnGenKey) unsignedLongLongValue];
+    assert(genBefore > 0);
+    close(fakePeerFd);
+    fakePeerFd = -1;
+    uint64_t genAfter = 0;
+    assert(hostSupportsHardwareZoom(YES, 0, &genAfter));
+    assert(genAfter != genBefore);
+    assertNear(currentDisplayedZoom(wideDev), 1.0);
+    assertNear([wideDev videoZoomFactor], 1.0);
+    assert(objc_getAssociatedObject(wideDev, &hardwareZoomKey) == nil);
+    assert(objc_getAssociatedObject(wideDev, &hardwareZoomConnGenKey) == nil);
 
     [wideDev removeObserver:obs forKeyPath:@"rampingVideoZoom"];
     resetFakeZoomState();

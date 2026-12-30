@@ -17,6 +17,25 @@ final class CameraYuv {
         scratch = new byte[width * (rotation == 90 || rotation == 270 ? ROWS : 2)];
     }
 
+    private static native boolean pack(byte[] dst, int start, int width, int height, int rotation,
+                                       ByteBuffer y, int yPos, int yRow, int yPixel,
+                                       ByteBuffer u, int uPos, int uRow, int uPixel,
+                                       ByteBuffer v, int vPos, int vRow, int vPixel);
+
+    void copy(byte[] dst, int start, ByteBuffer y, int yRow, int yPixel,
+              ByteBuffer u, int uRow, int uPixel, ByteBuffer v, int vRow, int vPixel,
+              boolean nativeAvailable) {
+        if (nativeAvailable && (rotation == 0 || rotation == 180)
+                && y.isDirect() && u.isDirect() && v.isDirect()
+                && pack(dst, start, width, height, rotation,
+                        y, y.position(), yRow, yPixel,
+                        u, u.position(), uRow, uPixel,
+                        v, v.position(), vRow, vPixel)) {
+            return;
+        }
+        copy(dst, start, y, yRow, yPixel, u, uRow, uPixel, v, vRow, vPixel);
+    }
+
     void copy(byte[] dst, int start, ByteBuffer y, int yRow, int yPixel,
               ByteBuffer u, int uRow, int uPixel, ByteBuffer v, int vRow, int vPixel) {
         int uv = start + width * height;

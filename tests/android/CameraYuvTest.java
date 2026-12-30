@@ -59,6 +59,24 @@ public final class CameraYuvTest {
         if (!Arrays.equals(expected, actual))
             throw new AssertionError(w + "x" + h + " rotation " + rotation + " pad " + pad
                     + " stride " + pixel + " order " + order);
+        byte[] overload = new byte[actual.length];
+        System.arraycopy(expected, 0, overload, 0, HEADER);
+        System.arraycopy(expected, HEADER + w * h * 3 / 2, overload, HEADER + w * h * 3 / 2, 5);
+        converter.copy(overload, HEADER, y.duplicate(), yRow, 1, u.duplicate(), uRow, pixel,
+                v.duplicate(), vRow, pixel, false);
+        if (!Arrays.equals(expected, overload))
+            throw new AssertionError("copy(..., false) mismatch " + w + "x" + h + " rotation " + rotation
+                    + " pad " + pad + " stride " + pixel + " order " + order);
+        if (nativeAvailable) {
+            byte[] nativeOut = new byte[actual.length];
+            System.arraycopy(expected, 0, nativeOut, 0, HEADER);
+            System.arraycopy(expected, HEADER + w * h * 3 / 2, nativeOut, HEADER + w * h * 3 / 2, 5);
+            converter.copy(nativeOut, HEADER, y.duplicate(), yRow, 1, u.duplicate(), uRow, pixel,
+                    v.duplicate(), vRow, pixel, true);
+            if (!Arrays.equals(expected, nativeOut))
+                throw new AssertionError("copy(..., true) mismatch " + w + "x" + h + " rotation " + rotation
+                        + " pad " + pad + " stride " + pixel + " order " + order);
+        }
         if (rotation == 0 && w >= 4 && h >= 4) {
             boolean detected = CameraYuv.isInterleavedNv12(u, uRow, pixel, v, vRow, pixel, w, h, nativeAvailable);
             boolean expectNv12 = pixel == 2 && order == 1;

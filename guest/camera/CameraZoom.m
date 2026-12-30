@@ -16,13 +16,17 @@
 
 #define CAMERA_ZOOM_DEVICE "/dev/idroid-camera-zoom"
 
-// fwprep publishes separate Camera2 streams. A physical wide stream already
-// starts at 1x, even when a separate ultra wide stream is available.
+// fwprep publishes separate Camera2 streams. Only a lone rear wide camera needs
+// the 2x -> 1x override; multi-lens rear profiles use CameraUI's multi-camera zoom.
 static BOOL separateWideStream(NSArray *devices) {
   BOOL wide = NO;
   for (NSDictionary *device in devices) {
-    if ([device[@"uniqueName"] isEqual:@"Back Dual Wide Camera"]) return NO;
-    if ([device[@"uniqueName"] isEqual:@"Back Camera"] && [device[@"iDroidStream"] isEqual:@5])
+    NSString *name = device[@"uniqueName"];
+    if ([name isEqual:@"Back Dual Wide Camera"] ||
+        [name isEqual:@"Back Ultra Wide Camera"] ||
+        [name isEqual:@"Back Telephoto Camera"])
+      return NO;
+    if ([name isEqual:@"Back Camera"] && [device[@"iDroidStream"] isEqual:@5])
       wide = YES;
   }
   return wide;
@@ -121,6 +125,7 @@ static double hostMinZoom = 1.0;
 static uint64_t zoomConnGen = 0;
 static BOOL hooksInstalled = NO;
 static char hardwareZoomKey;
+static char hardwareZoomConnGenKey;
 static SEL selPosition;
 static SEL selGetZoom;
 static SEL selSetZoom;
@@ -166,7 +171,7 @@ static dispatch_queue_t getRampQueue(void) {
 static BOOL readHandshakeRange(int fd, float *outMax, float *outMin) {
   uint8_t buf[4];
   size_t got = 0;
-  uint64_t deadline = zoomNowNs() + 50000000ULL;
+  uint64_t deadline = zoomNowNs() + 150000000ULL;
   while (got < sizeof(buf)) {
     uint64_t now = zoomNowNs();
     if (now >= deadline) return NO;
@@ -221,6 +226,12 @@ static BOOL readHandshakeRange(int fd, float *outMax, float *outMin) {
   return YES;
 }
 
+static void clearHardwareZoomLocked(id self) {
+  if (!self) return;
+  objc_setAssociatedObject(self, &hardwareZoomKey, nil, OBJC_ASSOCIATION_COPY);
+  objc_setAssociatedObject(self, &hardwareZoomConnGenKey, nil, OBJC_ASSOCIATION_COPY);
+}
+
 static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedConnGen,
                                        double *outMaxZoom, double *outMinZoom,
                                        uint64_t *outConnGen) {
@@ -237,6 +248,10 @@ static BOOL ensureZoomConnectionLocked(BOOL allowReconnect, uint64_t expectedCon
         zoomFd = -1;
         hostMaxZoom = 1.0;
         hostMinZoom = 1.0;
+        zoomConnGen++;
+        pthread_mutex_lock(&rampLock);
+        clearHardwareZoomLocked(activeRampDevice);
+        pthread_mutex_unlock(&rampLock);
       }
     }
   }
@@ -284,16 +299,32 @@ static BOOL hostSupportsHardwareZoom(BOOL allowReconnect, uint64_t expectedConnG
 
 static void clearHardwareZoom(id self) {
   pthread_mutex_lock(&rampLock);
-  objc_setAssociatedObject(self, &hardwareZoomKey, nil, OBJC_ASSOCIATION_COPY);
+  clearHardwareZoomLocked(self);
   pthread_mutex_unlock(&rampLock);
 }
 
 static BOOL readHardwareZoom(id self, double *outZoom) {
+  pthread_mutex_lock(&zoomLock);
+  (void)ensureZoomConnectionLocked(NO, 0, NULL, NULL, NULL);
+  BOOL connected = (zoomFd >= 0);
+  uint64_t liveGen = zoomConnGen;
   pthread_mutex_lock(&rampLock);
   NSNumber *n = objc_getAssociatedObject(self, &hardwareZoomKey);
-  BOOL has = (n != nil);
-  double value = has ? [n doubleValue] : 1.0;
+  NSNumber *g = objc_getAssociatedObject(self, &hardwareZoomConnGenKey);
+  BOOL has = NO;
+  double value = 1.0;
+  if (n != nil) {
+    if (connected && g != nil && [g unsignedLongLongValue] == liveGen) {
+      has = YES;
+      value = [n doubleValue];
+    } else {
+      clearHardwareZoomLocked(self);
+    }
+  } else if (g != nil) {
+    clearHardwareZoomLocked(self);
+  }
   pthread_mutex_unlock(&rampLock);
+  pthread_mutex_unlock(&zoomLock);
   if (has && outZoom) *outZoom = value;
   return has;
 }
@@ -340,7 +371,12 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
       n = send(zoomFd, pkt, sizeof(pkt), MSG_DONTWAIT);
     } while (n < 0 && errno == EINTR);
     if (n == (ssize_t)sizeof(pkt)) {
-      objc_setAssociatedObject(self, &hardwareZoomKey, @(requested), OBJC_ASSOCIATION_COPY);
+      NSNumber *zoomObj = [[NSNumber alloc] initWithDouble:requested];
+      NSNumber *genObj = [[NSNumber alloc] initWithUnsignedLongLong:connGen];
+      objc_setAssociatedObject(self, &hardwareZoomKey, zoomObj, OBJC_ASSOCIATION_COPY);
+      objc_setAssociatedObject(self, &hardwareZoomConnGenKey, genObj, OBJC_ASSOCIATION_COPY);
+      [zoomObj release];
+      [genObj release];
       result = ZoomSendOk;
       pthread_mutex_unlock(&rampLock);
     } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -349,11 +385,14 @@ static ZoomSendResult commitHardwareZoom(id self, double requested, double *outD
       pthread_mutex_unlock(&rampLock);
       break;
     } else {
+      clearHardwareZoomLocked(self);
+      clearHardwareZoomLocked(activeRampDevice);
       pthread_mutex_unlock(&rampLock);
       close(zoomFd);
       zoomFd = -1;
       hostMaxZoom = 1.0;
       hostMinZoom = 1.0;
+      zoomConnGen++;
       if (!allowReconnect) break;
     }
   }

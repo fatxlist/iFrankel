@@ -6,10 +6,45 @@
 
 // Stand in for the private object factory. The pump and pixel pools are real.
 static struct StreamState state;
-void *CMBaseObjectGetDerivedStorage(CFTypeRef stream) { return &state; }
-const void *FigCaptureDeviceGetClassID(void) { abort(); }
-const void *FigCaptureStreamGetClassID(void) { abort(); }
-int CMDerivedObjectCreate(CFAllocatorRef a, const void *b, const void *c, CFTypeRef *d) { abort(); }
+
+@interface FakeCMObject : NSObject {
+ @public
+  const struct Table *_table;
+  void *_storage;
+}
+@end
+
+@implementation FakeCMObject
+- (instancetype)initWithTable:(const struct Table *)table {
+  if ((self = [super init])) {
+    _table = table;
+    _storage = calloc(1, table->base->storage);
+    assert(_storage != NULL);
+  }
+  return self;
+}
+- (void)dealloc {
+  if (_table && _table->base && _table->base->finalize)
+    _table->base->finalize((CFTypeRef)self);
+  free(_storage);
+  [super dealloc];
+}
+@end
+
+void *CMBaseObjectGetDerivedStorage(CFTypeRef obj) {
+  if (obj && [(id)obj isKindOfClass:[FakeCMObject class]])
+    return ((FakeCMObject *)obj)->_storage;
+  return &state;
+}
+const void *FigCaptureDeviceGetClassID(void) { return "FigCaptureDevice"; }
+const void *FigCaptureStreamGetClassID(void) { return "FigCaptureStream"; }
+int CMDerivedObjectCreate(CFAllocatorRef a, const void *t, const void *c, CFTypeRef *d) {
+  (void)a;
+  (void)c;
+  FakeCMObject *obj = [[FakeCMObject alloc] initWithTable:(const struct Table *)t];
+  *d = (CFTypeRef)obj;
+  return 0;
+}
 void registerVideoEncoder(OSType codec, NSString *identifier) {}
 bool cameraEncoderStarting(void) { return false; }
 bool cameraEncoderActive(void) { return false; }
@@ -291,6 +326,190 @@ static void test_bgra_output(bool native) {
   stream_dispose(stream);
 }
 
+static void test_telephoto_and_stream_properties(void) {
+  @autoreleasepool {
+    NSDictionary *profile = @{
+      @"AVCaptureDevices" : @[
+        // Mode 9 is reserved for screen encoder (AirPlay) and must be ignored by camera ISP.
+        @{
+          @"uniqueName" : @"Ignored Mode 9",
+          @"iDroidStream" : @9,
+          @"MultiStream" : @{
+            @"FigCaptureStreamFormats" : @{
+              @"0" : @{@"SensorWidth" : @1920, @"SensorHeight" : @1080}
+            }
+          }
+        },
+        // Mode 12 rear telephoto with default port/SensorID and autofocus enabled.
+        @{
+          @"uniqueName" : @"Back Telephoto Camera",
+          @"iDroidStream" : @12,
+          @"hasAutoFocus" : @YES,
+          @"MultiStream" : @{
+            @"FigCaptureStreamFormats" : @{
+              @"0" : @{@"SensorWidth" : @4032, @"SensorHeight" : @3024, @"MaxFrameRate" : @60}
+            }
+          }
+        },
+        // Front stream with explicit SensorID and fixed focus.
+        @{
+          @"uniqueName" : @"Front Camera",
+          @"iDroidStream" : @7,
+          @"hasAutoFocus" : @NO,
+          @"MultiStream" : @{
+            @"FigCaptureStreamFormats" : @{
+              @"0" : @{@"SensorWidth" : @1920, @"SensorHeight" : @1080, @"SensorID" : @0x799}
+            }
+          }
+        }
+      ]
+    };
+
+    CFTypeRef dev = NULL;
+    assert(!create_device_from_profile(kCFAllocatorDefault, profile, &dev) && dev);
+    CFTypeRef streamsRef = NULL;
+    assert(!device_copy(dev, CFSTR("StreamArray"), NULL, &streamsRef) && streamsRef);
+    NSArray *streams = (NSArray *)streamsRef;
+    assert(streams.count == 2);
+
+    CFTypeRef tele = (CFTypeRef)streams[0];
+    struct StreamState *teleState = CMBaseObjectGetDerivedStorage(tele);
+    assert(!strcmp(teleState->device, "/dev/idroid-camera-telephoto-stream"));
+    assert(!teleState->front && teleState->hasAutoFocus);
+    assert(teleState->sensorID == 0x777);
+
+    CFTypeRef port = NULL;
+    assert(!stream_copy(tele, CFSTR("PortType"), NULL, &port));
+    assert([(NSString *)port isEqualToString:@"PortTypeBackTelephoto"]);
+    CFRelease(port);
+
+    CFTypeRef supported = NULL;
+    assert(!stream_copy(tele, CFSTR("SupportedPropertiesDictionary"), NULL, &supported));
+    NSDictionary *supportedDict = (NSDictionary *)supported;
+    for (NSString *key in @[
+           @"SensorDimensions", @"CameraViewMatrix",
+           @"OpticalCenterOffsetInPhysicalSensorDimensions", @"ModuleInfo",
+           @"WhiteBalanceGain", @"DepthEngineSupportedOutputConfigurations"
+         ]) {
+      assert(supportedDict[key] != nil);
+    }
+    CFRelease(supported);
+
+    CFTypeRef dims = NULL;
+    assert(!stream_copy(tele, CFSTR("SensorDimensions"), NULL, &dims));
+    assert([((NSDictionary *)dims)[@"width"] intValue] == 4032);
+    assert([((NSDictionary *)dims)[@"height"] intValue] == 3024);
+    CFRelease(dims);
+
+    CFTypeRef matrix = NULL;
+    assert(!stream_copy(tele, CFSTR("CameraViewMatrix"), NULL, &matrix));
+    NSData *matrixData = (NSData *)matrix;
+    assert(matrixData.length == 12 * sizeof(float));
+    const float *m = (const float *)matrixData.bytes;
+    assert(m[0] == 1.0f && m[5] == 1.0f && m[10] == 1.0f && m[3] == 0.0f && m[11] == 0.0f);
+    CFRelease(matrix);
+
+    CFTypeRef offset = NULL;
+    assert(!stream_copy(tele, CFSTR("OpticalCenterOffsetInPhysicalSensorDimensions"), NULL, &offset));
+    assert([((NSDictionary *)offset)[@"X"] doubleValue] == 0.0);
+    assert([((NSDictionary *)offset)[@"Y"] doubleValue] == 0.0);
+    CFRelease(offset);
+
+    CFTypeRef modInfo = NULL;
+    assert(!stream_copy(tele, CFSTR("ModuleInfo"), NULL, &modInfo));
+    NSDictionary *modDict = (NSDictionary *)modInfo;
+    assert([modDict[@"sensorID"] intValue] == 0x777);
+    assert([modDict[@"SensorID"] intValue] == 0x777);
+    assert([modDict[@"ModuleLensID"] intValue] == 0);
+    assert([modDict[@"ModuleFocusID"] intValue] == 1);
+    CFRelease(modInfo);
+
+    CFTypeRef wb = NULL;
+    assert(!stream_copy(tele, CFSTR("WhiteBalanceGain"), NULL, &wb));
+    NSDictionary *wbDict = (NSDictionary *)wb;
+    assert([wbDict[@"RedGain"] doubleValue] == 1.0);
+    assert([wbDict[@"GreenGain"] doubleValue] == 1.0);
+    assert([wbDict[@"BlueGain"] doubleValue] == 1.0);
+    CFRelease(wb);
+
+    CFTypeRef depth = NULL;
+    assert(!stream_copy(tele, CFSTR("DepthEngineSupportedOutputConfigurations"), NULL, &depth));
+    assert([((NSArray *)depth) count] == 0);
+    CFRelease(depth);
+
+    CFTypeRef formats = NULL;
+    assert(!stream_copy(tele, CFSTR("SupportedFormatsArray"), NULL, &formats));
+    NSDictionary *fmt0 = ((NSArray *)formats)[0];
+    assert([fmt0[@"SensorID"] intValue] == 0x777);
+    assert([fmt0[@"VideoMaxFrameRate"] intValue] == 60);
+    CFRelease(formats);
+
+    CFTypeRef front = (CFTypeRef)streams[1];
+    CFTypeRef frontMod = NULL;
+    assert(!stream_copy(front, CFSTR("ModuleInfo"), NULL, &frontMod));
+    NSDictionary *frontModDict = (NSDictionary *)frontMod;
+    assert([frontModDict[@"SensorID"] intValue] == 0x799);
+    assert([frontModDict[@"ModuleLensID"] intValue] == 1);
+    assert([frontModDict[@"ModuleFocusID"] intValue] == 0);
+    CFRelease(frontMod);
+
+    CFRelease(streamsRef);
+    CFRelease(dev);
+  }
+}
+
+static void test_pts_reanchor_and_monotonicity(void) {
+  init_stream();
+  CFTypeRef stream = CFSTR("pts-reanchor");
+  __block CMTime prevPts = kCMTimeInvalid;
+  __block int delivered = 0;
+  CMTime before = CMClockGetTime(CMClockGetHostTimeClock());
+  FrameHandler preview = ^(CVPixelBufferRef pixel, CMTime pts) {
+    (void)pixel;
+    assert(CMTIME_IS_VALID(pts));
+    if (CMTIME_IS_VALID(prevPts))
+      assert(CMTimeCompare(pts, prevPts) > 0);
+    prevPts = pts;
+    delivered++;
+  };
+  set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
+  set(stream, CFSTR("VideoOutputHandlers"),
+      (CFTypeRef)@{@"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]}});
+  set(stream, CFSTR("VideoOutputConfigurations"),
+      (CFTypeRef)@{@"PrimaryScaler": configuration(16, 16)});
+
+  FILE *input = tmpfile();
+  assert(input);
+  struct FrameSize sizes[] = {{16, 16}, {16, 16}};
+  assert(fwrite(sizes, sizeof sizes, 1, input) == 1);
+  uint8_t pixels[16 * 16 * 3 / 2];
+  memset(pixels, 42, sizeof pixels);
+  // 1) Normal start, 2) fast burst ahead of host clock, 3) >2s gap, 4) backward jump.
+  const int64_t timestamps[] = {
+    1000000000LL,
+    1500000000LL,
+    5000000000LL,
+    4000000000LL,
+  };
+  for (size_t i = 0; i < sizeof(timestamps) / sizeof(timestamps[0]); ++i) {
+    uint8_t tag = 0;
+    assert(fwrite(&tag, 1, 1, input) == 1);
+    assert(fwrite(&timestamps[i], sizeof timestamps[i], 1, input) == 1);
+    assert(fwrite(pixels, sizeof pixels, 1, input) == 1);
+  }
+  rewind(input);
+  state.control = dup(fileno(input)) + 1;
+  state.pumping = true;
+  pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeBack"));
+  fclose(input);
+  CMTime after = CMClockGetTime(CMClockGetHostTimeClock());
+  assert(delivered == 4);
+  // Re-anchoring must prevent synthetic future offsets (+0.5s/+4s) from leaking into PTS.
+  assert(CMTimeCompare(prevPts, before) >= 0 &&
+         CMTimeCompare(prevPts, CMTimeAdd(after, CMTimeMake(1, 100))) <= 0);
+  stream_dispose(stream);
+}
+
 int main(void) {
   @autoreleasepool {
     test_dynamic_outputs();
@@ -299,6 +518,8 @@ int main(void) {
     test_bgra_output(false);
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
-    puts("camera: NV12 and BGRA outputs, zero and nonzero source times, reopen: OK");
+    test_telephoto_and_stream_properties();
+    test_pts_reanchor_and_monotonicity();
+    puts("camera: NV12 and BGRA outputs, telephoto properties, PTS reanchor, reopen: OK");
   }
 }

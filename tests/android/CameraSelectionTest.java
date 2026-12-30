@@ -134,10 +134,28 @@ public final class CameraSelectionTest {
             throw new AssertionError("an 8 MP still must be more than twice the preview");
         if (CameraSelection.usablePixels(1920, 1440) >= CameraSelection.usablePixels(1440, 1080) * 2)
             throw new AssertionError("1920x1440 is not a real upgrade over a 1440x1080 preview");
+
+        // Logical telephoto display zoom mapping (Pixel 10 5x, 3x, 2x, custom, clamping, invalid).
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(4.27, 20.0f), 5.0, "Pixel 10 5x");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(2.8, 10.0f), 3.0, "3x tele");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(1.9, 5.0f), 2.0, "2x tele");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(1.4, 10.0f), 0.0, "1.4x cutoff");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(1.2, 10.0f), 0.0, "sub-1.4x");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(3.0, 1.4f), 0.0, "max zoom <= 1.4");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(Double.NaN, 10.0f), 0.0, "NaN optical");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(3.0, Float.NaN), 0.0, "NaN maxZoom");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(3.56, 10.0f), 3.6, "custom ratio");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(4.27, 4.0f), 4.0, "clamp to logicalMaxZoom");
+        assertCloseDouble(CameraSelection.logicalTelephotoDisplayZoom(3.5, 2.5f), 2.5, "custom clamp to logicalMaxZoom");
     }
 
     private static void assertClose(Float actual, float expected, String label) {
         if (actual == null || Math.abs(actual - expected) > 1e-4f)
+            throw new AssertionError(label + ": expected " + expected + ", got " + actual);
+    }
+
+    private static void assertCloseDouble(double actual, double expected, String label) {
+        if (Math.abs(actual - expected) > 1e-4)
             throw new AssertionError(label + ": expected " + expected + ", got " + actual);
     }
 }

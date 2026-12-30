@@ -82,11 +82,14 @@ struct StreamState {
   int requestedMinFps;
   int requestedMaxFps;
   bool front;
-  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
-     the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
+  bool hasAutoFocus;
+  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front,
+     12 telephoto), the Fig port type and the profile's uniqueName (fwprep's iDroidStream,
+     iDroidPortType). */
   const char *device;
   CFStringRef port;
   CFStringRef unique;
+  int sensorID;
   int control; /* fd + 1 while active, zero-initialized by Core Media */
   uint8_t bias, point, focusPoint, exposurePoint;
   uint16_t cropWidth, cropHeight;
@@ -377,6 +380,11 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   const int minFrameRate = 15;
   const int defaultMaxFrameRate = 30;
   const int supportedMaxFrameRate = state->maxFrameRate >= 60 ? 60 : 30;
+  static const float identityCameraView[12] = {
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+  };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -396,9 +404,34 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
     @"ExposureBias" : @256,
+    @"SensorDimensions" : @{@"width" : @(state->width), @"height" : @(state->height)},
+    @"CameraViewMatrix" : [NSData dataWithBytes:identityCameraView length:sizeof(identityCameraView)],
+    @"OpticalCenterOffsetInPhysicalSensorDimensions" : @{@"X" : @0.0, @"Y" : @0.0},
     @"PortType" : (NSString *)state->port,
     @"UniqueID" : (NSString *)state->unique
   };
+  if (CFEqual(k, CFSTR("ModuleInfo"))) {
+    *out = CFRetain((CFTypeRef) @{
+      @"sensorID" : @(state->sensorID),
+      @"SensorID" : @(state->sensorID),
+      @"ModuleLensID" : @(state->hasAutoFocus ? 0 : 1),
+      @"ModuleFocusID" : @(state->hasAutoFocus ? 1 : 0),
+      @"ModuleActuatorID" : @0,
+      @"ModuleIntegratorID" : @0,
+      @"ModuleIRFilterID" : @0
+    });
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("WhiteBalanceGain"))) {
+    *out = CFRetain((CFTypeRef) @{
+      @"RedGain" : @1.0, @"GreenGain" : @1.0, @"BlueGain" : @1.0
+    });
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("DepthEngineSupportedOutputConfigurations"))) {
+    *out = CFRetain((CFTypeRef) @[]);
+    return 0;
+  }
   if (CFEqual(k, CFSTR("TorchLevel"))) {
     if (!torch_host_has_flash(state)) return -12784;
     pthread_mutex_lock(&state->lock);
@@ -439,6 +472,9 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     for (NSString *name in @[@"AEWindowParams", @"AFWindowParams", @"AutoFocusNow"])
       props[name] = empty;
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
+    props[@"ModuleInfo"] = [NSDictionary dictionary];
+    props[@"WhiteBalanceGain"] = [NSDictionary dictionary];
+    props[@"DepthEngineSupportedOutputConfigurations"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
     return 0;
   }
@@ -466,6 +502,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
             @{@"PrimaryScaler" : video, @"StillImage" : output},
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
+        @"SensorID" : @(state->sensorID),
         @"FormatDescription" : (id)fmt,
         @"VideoMaxFrameRate" : @(supportedMaxFrameRate),
         @"VideoMinFrameRate" : @(minFrameRate),
@@ -726,8 +763,11 @@ static bool scale_nv12(vImage_Buffer planes[2], uint8_t *bytes, size_t width, si
     vImage_Buffer src = {start, cropHeight / subsample, cropWidth / subsample, width};
     vImage_Buffer dst = planes[p];
     if (src.width == dst.width && src.height == dst.height) {
-      for (size_t y = 0; y < src.height; ++y)
-        memcpy((uint8_t *)dst.data + y * dst.rowBytes, start + y * width, cropWidth);
+      if (dst.rowBytes == cropWidth && width == cropWidth)
+        memcpy(dst.data, start, src.height * cropWidth);
+      else
+        for (size_t y = 0; y < src.height; ++y)
+          memcpy((uint8_t *)dst.data + y * dst.rowBytes, start + y * width, cropWidth);
     } else {
       err = p ? vImageScale_CbCr8(&src, &dst, NULL, kvImageNoFlags)
               : vImageScale_Planar8(&src, &dst, NULL, kvImageNoFlags);
@@ -865,7 +905,9 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
                           (size_t)sizes[1].width * sizes[1].height);
     buf = malloc(8 + capacity * 3 / 2);
     int64_t first = 0;
+    int64_t prevTs = 0;
     CMTime base = kCMTimeInvalid;
+    CMTime lastPts = kCMTimeInvalid;
     // Keep viewfinder preview shallow to minimize display latency; expand during recording.
     NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @3};
     // The viewfinder and recorder both retain buffers from this continuous output.
@@ -909,11 +951,21 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         if (!active) break;
         int64_t ts;
         memcpy(&ts, buf, sizeof(ts));
-        if (!first) {
+        CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+        if (!first || ts < prevTs || (prevTs && ts - prevTs > 2000000000LL)) {
           first = ts;
-          base = CMClockGetTime(CMClockGetHostTimeClock());
+          base = now;
         }
         CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
+        if (CMTimeCompare(pts, now) > 0) {
+          first = ts;
+          base = now;
+          pts = now;
+        }
+        if (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0)
+          pts = CMTimeAdd(lastPts, CMTimeMake(1, 1000000));
+        prevTs = ts;
+        lastPts = pts;
         NSDictionary *limits = previewLimits;
         if (tag == 0) {
           NSDictionary *startupLimits = highFps ? startupLimits60 : startupLimits30;
@@ -1087,7 +1139,7 @@ static int start_stream(CFTypeRef stream) {
     send_target_fps_locked(state);
   CFRetain(stream);
   pthread_mutex_unlock(&state->lock);
-  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                  ^{
                    pump(stream, fd, session, port);
                  });
@@ -1154,11 +1206,8 @@ static const struct Base dev_base = {.version = 1,
                                      .invalidate = stop,
                                      .finalize = dispose};
 static const struct Table dev_table = {NULL, &dev_base, device_methods};
-int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
-                           CFTypeRef *out) {
-  (void)deviceID;
-  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
-      @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
+static int create_device_from_profile(CFAllocatorRef alloc, NSDictionary *profile,
+                                      CFTypeRef *out) {
   NSMutableArray *streams = [NSMutableArray array];
   NSArray *devices = profile[@"AVCaptureDevices"];
   for (NSDictionary *device in devices) {
@@ -1170,14 +1219,17 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
-                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
+                     : kind == 7 ? "/dev/idroid-camera-front-stream"
+                     : kind == 12 ? "/dev/idroid-camera-telephoto-stream" : NULL;
     if (!path) continue;
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
-      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
+      port = front ? @"PortTypeFront"
+           : kind == 6 ? @"PortTypeBackSuperWide"
+           : kind == 12 ? @"PortTypeBackTelephoto" : @"PortTypeBack";
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
-    // Prepared profiles have one physical stream format per wide-angle lens.
+    // Prepared profiles have one physical stream format per lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
     if (!format) continue;
     CFTypeRef stream = NULL;
@@ -1191,7 +1243,12 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->height = [format[@"SensorHeight"] intValue];
     int maxFps = [format[@"MaxFrameRate"] intValue];
     state->maxFrameRate = maxFps >= 60 ? 60 : 30;
+    int sensorID = [format[@"SensorID"] intValue];
+    if (!sensorID)
+      sensorID = kind == 5 ? 0x703 : kind == 6 ? 0x772 : kind == 7 ? 0x714 : kind == 12 ? 0x777 : 0;
+    state->sensorID = sensorID;
     state->front = front;
+    state->hasAutoFocus = [device[@"hasAutoFocus"] boolValue];
     state->device = path;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
@@ -1207,6 +1264,14 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
   fprintf(stderr, "camera-provider create %d\n", err);
   return err;
+}
+
+int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
+                           CFTypeRef *out) {
+  (void)deviceID;
+  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:
+      @"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"];
+  return create_device_from_profile(alloc, profile, out);
 }
 
 __attribute__((constructor)) static void registerCameraEncoder(void) {

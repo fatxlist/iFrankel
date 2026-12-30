@@ -144,6 +144,165 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_VideoFrames_reduce(JNIEnv* env,
   return JNI_TRUE;
 }
 
+static inline uint8x16_t reverse16(uint8x16_t vec) {
+  uint8x16_t r = vrev64q_u8(vec);
+  return vextq_u8(r, r, 8);
+}
+
+// Packs Camera2 YUV_420_888 planes into NV12 at dst[start..] for 0 or 180 degree rotation.
+// Supports luma pixel stride 1 and chroma pixel stride 1 (I420/YV12) or 2 (NV12/NV21/semi-planar).
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_pack(JNIEnv* env, jclass type,
+    jbyteArray dst, jint start, jint width, jint height, jint rotation,
+    jobject y, jint yPos, jint yRow, jint yPixel,
+    jobject u, jint uPos, jint uRow, jint uPixel,
+    jobject v, jint vPos, jint vRow, jint vPixel) {
+  (void)type;
+  if (!dst || !y || !u || !v) return JNI_FALSE;
+  if (rotation != 0 && rotation != 180) return JNI_FALSE;
+  if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || ((width | height) & 1))
+    return JNI_FALSE;
+  if (start < 0 || yPos < 0 || uPos < 0 || vPos < 0) return JNI_FALSE;
+  if (yPixel != 1 || uPixel != vPixel || (uPixel != 1 && uPixel != 2)) return JNI_FALSE;
+  const int halfW = width / 2, halfH = height / 2;
+  const jlong uvSpan = (jlong)(halfW - 1) * (jlong)uPixel + 1;
+  if (yRow < width || uRow < uvSpan || vRow < uvSpan) return JNI_FALSE;
+
+  const uint8_t* py = (*env)->GetDirectBufferAddress(env, y);
+  const uint8_t* pu = (*env)->GetDirectBufferAddress(env, u);
+  const uint8_t* pv = (*env)->GetDirectBufferAddress(env, v);
+  const jlong yCap = (*env)->GetDirectBufferCapacity(env, y);
+  const jlong uCap = (*env)->GetDirectBufferCapacity(env, u);
+  const jlong vCap = (*env)->GetDirectBufferCapacity(env, v);
+  if (!py || !pu || !pv || yCap < 0 || uCap < 0 || vCap < 0) return JNI_FALSE;
+
+  if ((jlong)yPos + (jlong)(height - 1) * (jlong)yRow + (jlong)width > yCap ||
+      (jlong)uPos + (jlong)(halfH - 1) * (jlong)uRow + uvSpan > uCap ||
+      (jlong)vPos + (jlong)(halfH - 1) * (jlong)vRow + uvSpan > vCap)
+    return JNI_FALSE;
+
+  const jlong luma = (jlong)width * (jlong)height;
+  const jlong frame = luma + luma / 2;
+  const jsize dstLen = (*env)->GetArrayLength(env, dst);
+  if ((jlong)start + frame > (jlong)dstLen) return JNI_FALSE;
+
+  uint8_t* out = (*env)->GetPrimitiveArrayCritical(env, dst, NULL);
+  if (!out) return JNI_FALSE;
+
+  const uint8_t* yb = py + yPos;
+  const uint8_t* ub = pu + uPos;
+  const uint8_t* vb = pv + vPos;
+  uint8_t* dy = out + start;
+  uint8_t* du = dy + luma;
+
+  if (rotation == 0) {
+    if (yRow == width) {
+      memcpy(dy, yb, (size_t)luma);
+    } else {
+      for (int row = 0; row < height; ++row)
+        memcpy(dy + (size_t)row * (size_t)width, yb + (size_t)row * (size_t)yRow, (size_t)width);
+    }
+    if (uPixel == 2) {
+      for (int row = 0; row < halfH; ++row) {
+        const uint8_t* su = ub + (size_t)row * (size_t)uRow;
+        const uint8_t* sv = vb + (size_t)row * (size_t)vRow;
+        uint8_t* d = du + (size_t)row * (size_t)width;
+        // On the last row, u/v may end at byte width - 2 with no trailing pad.
+        const int vecLimit = (row + 1 < halfH) ? width : (width - 1);
+        int i = 0;
+        for (; i + 32 <= vecLimit; i += 32) {
+          uint8x16x2_t a = vld2q_u8(su + i);
+          uint8x16x2_t b = vld2q_u8(sv + i);
+          uint8x16x2_t o = {{a.val[0], b.val[0]}};
+          vst2q_u8(d + i, o);
+        }
+        for (; i + 2 <= width; i += 2) {
+          d[i] = su[i];
+          d[i + 1] = sv[i];
+        }
+      }
+    } else {
+      for (int row = 0; row < halfH; ++row) {
+        const uint8_t* su = ub + (size_t)row * (size_t)uRow;
+        const uint8_t* sv = vb + (size_t)row * (size_t)vRow;
+        uint8_t* d = du + (size_t)row * (size_t)width;
+        int k = 0;
+        for (; k + 16 <= halfW; k += 16) {
+          uint8x16_t a = vld1q_u8(su + k);
+          uint8x16_t b = vld1q_u8(sv + k);
+          uint8x16x2_t o = {{a, b}};
+          vst2q_u8(d + (size_t)k * 2, o);
+        }
+        for (; k < halfW; ++k) {
+          d[k * 2] = su[k];
+          d[k * 2 + 1] = sv[k];
+        }
+      }
+    }
+  } else {
+    for (int row = 0; row < height; ++row) {
+      const uint8_t* sy = yb + (size_t)(height - 1 - row) * (size_t)yRow;
+      uint8_t* d = dy + (size_t)row * (size_t)width;
+      int x = 0;
+      for (; x + 16 <= width; x += 16) {
+        uint8x16_t px = vld1q_u8(sy + (width - x - 16));
+        vst1q_u8(d + x, reverse16(px));
+      }
+      for (; x < width; ++x) d[x] = sy[width - 1 - x];
+    }
+    if (uPixel == 2) {
+      for (int row = 0; row < halfH; ++row) {
+        const int srow = halfH - 1 - row;
+        const uint8_t* su = ub + (size_t)srow * (size_t)uRow;
+        const uint8_t* sv = vb + (size_t)srow * (size_t)vRow;
+        uint8_t* d = du + (size_t)row * (size_t)width;
+        int k = 0;
+        // On the final source row, byte width - 1 may lie past uCap/vCap; handle the
+        // first reversed pair scalarly so every vld2q_u8 stays within [0, width - 2].
+        if (srow + 1 == halfH && k < halfW) {
+          d[0] = su[width - 2];
+          d[1] = sv[width - 2];
+          k = 1;
+        }
+        for (; k + 16 <= halfW; k += 16) {
+          const size_t off = (size_t)(halfW - k - 16) * 2;
+          uint8x16x2_t a = vld2q_u8(su + off);
+          uint8x16x2_t b = vld2q_u8(sv + off);
+          uint8x16x2_t o = {{reverse16(a.val[0]), reverse16(b.val[0])}};
+          vst2q_u8(d + (size_t)k * 2, o);
+        }
+        for (; k < halfW; ++k) {
+          const size_t off = (size_t)(halfW - 1 - k) * 2;
+          d[k * 2] = su[off];
+          d[k * 2 + 1] = sv[off];
+        }
+      }
+    } else {
+      for (int row = 0; row < halfH; ++row) {
+        const int srow = halfH - 1 - row;
+        const uint8_t* su = ub + (size_t)srow * (size_t)uRow;
+        const uint8_t* sv = vb + (size_t)srow * (size_t)vRow;
+        uint8_t* d = du + (size_t)row * (size_t)width;
+        int k = 0;
+        for (; k + 16 <= halfW; k += 16) {
+          const size_t off = (size_t)(halfW - k - 16);
+          uint8x16_t a = reverse16(vld1q_u8(su + off));
+          uint8x16_t b = reverse16(vld1q_u8(sv + off));
+          uint8x16x2_t o = {{a, b}};
+          vst2q_u8(d + (size_t)k * 2, o);
+        }
+        for (; k < halfW; ++k) {
+          const size_t off = (size_t)(halfW - 1 - k);
+          d[k * 2] = su[off];
+          d[k * 2 + 1] = sv[off];
+        }
+      }
+    }
+  }
+
+  (*env)->ReleasePrimitiveArrayCritical(env, dst, out, 0);
+  return JNI_TRUE;
+}
+
 JNIEXPORT jobject JNICALL Java_dev_idroid_panel_VideoFrames_map(JNIEnv* e, jclass type, jint fd, jint bytes) {
   (void)type;
   if (fd < 0 || bytes <= 0) return NULL;

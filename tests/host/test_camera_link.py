@@ -172,7 +172,8 @@ STUBS = {
     "android.os.Build": """
         public static class VERSION { public static final int SDK_INT = 35; }
         public static class VERSION_CODES {
-            public static final int P = 28, Q = 29, R = 30, S = 31;
+            public static final int O = 26, P = 28, Q = 29, R = 30, S = 31,
+                    TIRAMISU = 33, UPSIDE_DOWN_CAKE = 34;
         }
     """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
@@ -192,6 +193,7 @@ STUBS = {
         private boolean quitting;
         private boolean started;
         public HandlerThread(String name) { super(name); }
+        public HandlerThread(String name, int priority) { super(name); }
         @Override public synchronized void start() {
             if (getName().equals(failStartName)) throw new RuntimeException("handler thread failed: " + getName());
             started = true;
@@ -215,7 +217,10 @@ STUBS = {
             return true;
         }
     """,
-    "android.os.Process": "public static int myUid() { return 1000; }",
+    "android.os.Process": """
+        public static final int THREAD_PRIORITY_DISPLAY = -4;
+        public static int myUid() { return 1000; }
+    """,
     "android.net.Credentials": """
         public int getUid() { return 1000; }
         public int getPid() { return 42; }
@@ -257,6 +262,7 @@ STUBS = {
         public java.io.FileDescriptor getFileDescriptor() { return fd; }
         public Credentials getPeerCredentials() throws java.io.IOException { return new Credentials(); }
         public void setSoTimeout(int ms) throws java.io.IOException {}
+        public void setSendBufferSize(int size) throws java.io.IOException {}
         public java.io.InputStream getInputStream() throws java.io.IOException {
             return new java.io.ByteArrayInputStream(new byte[0]);
         }
@@ -364,6 +370,10 @@ STUBS = {
         }
     """,
     "android.hardware.camera2.CameraAccessException": "extends Exception",
+    "android.hardware.camera2.CameraMetadata": """
+        public static final long SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW = 1L;
+        public static final long SCALER_AVAILABLE_STREAM_USE_CASES_STILL_CAPTURE = 2L;
+    """,
     "android.hardware.camera2.CameraCharacteristics": """
         public static final class Key<T> {}
         public static final int LENS_FACING_FRONT = 0, LENS_FACING_BACK = 1;
@@ -375,14 +385,17 @@ STUBS = {
         public static final Key<float[]> LENS_INFO_AVAILABLE_APERTURES = new Key<>();
         public static final Key<float[]> LENS_INFO_AVAILABLE_FOCAL_LENGTHS = new Key<>();
         public static final Key<int[]> LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION = new Key<>();
+        public static final Key<int[]> COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES = new Key<>();
         public static final Key<int[]> CONTROL_AE_AVAILABLE_MODES = new Key<>();
         public static final Key<int[]> CONTROL_AF_AVAILABLE_MODES = new Key<>();
+        public static final Key<int[]> CONTROL_AVAILABLE_SETTINGS_OVERRIDES = new Key<>();
         public static final Key<int[]> CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES = new Key<>();
         public static final Key<int[]> CONTROL_AWB_AVAILABLE_MODES = new Key<>();
         public static final Key<int[]> EDGE_AVAILABLE_EDGE_MODES = new Key<>();
         public static final Key<int[]> NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES = new Key<>();
         public static final Key<int[]> REQUEST_AVAILABLE_CAPABILITIES = new Key<>();
         public static final Key<int[]> SCALER_AVAILABLE_ROTATE_AND_CROP_MODES = new Key<>();
+        public static final Key<long[]> SCALER_AVAILABLE_STREAM_USE_CASES = new Key<>();
         public static final Key<Integer> CONTROL_MAX_REGIONS_AE = new Key<>();
         public static final Key<Integer> CONTROL_MAX_REGIONS_AF = new Key<>();
         public static final Key<android.util.Range<Integer>> CONTROL_AE_COMPENSATION_RANGE = new Key<>();
@@ -395,6 +408,19 @@ STUBS = {
                 SCALER_STREAM_CONFIGURATION_MAP = new Key<>();
         public <T> T get(Key<T> key) { return null; }
         public java.util.Set<String> getPhysicalCameraIds() { return java.util.Collections.emptySet(); }
+        public java.util.List<CaptureRequest.Key<?>> getAvailableCaptureRequestKeys() {
+            return java.util.Collections.emptyList();
+        }
+    """,
+    "android.hardware.camera2.params.OutputConfiguration": """
+        public OutputConfiguration(android.view.Surface surface) {}
+        public void setStreamUseCase(long streamUseCase) {}
+    """,
+    "android.hardware.camera2.params.SessionConfiguration": """
+        public static final int SESSION_REGULAR = 0;
+        public SessionConfiguration(int sessionType, java.util.List<OutputConfiguration> outputs,
+                java.util.concurrent.Executor executor,
+                android.hardware.camera2.CameraCaptureSession.StateCallback cb) {}
     """,
     "android.hardware.camera2.params.StreamConfigurationMap": """
         public android.util.Size[] getOutputSizes(int format) { return null; }
@@ -406,6 +432,7 @@ STUBS = {
     """,
     "android.hardware.camera2.CaptureRequest": """
         public static final class Key<T> {}
+        public static final int COLOR_CORRECTION_ABERRATION_MODE_FAST = 1;
         public static final int CONTROL_AE_MODE_ON = 1, CONTROL_AE_MODE_ON_AUTO_FLASH = 2,
                 CONTROL_AE_MODE_ON_ALWAYS_FLASH = 3;
         public static final int CONTROL_AE_PRECAPTURE_TRIGGER_IDLE = 0,
@@ -414,12 +441,14 @@ STUBS = {
                 CONTROL_AF_MODE_CONTINUOUS_PICTURE = 4;
         public static final int CONTROL_AF_TRIGGER_START = 1, CONTROL_AF_TRIGGER_CANCEL = 2;
         public static final int CONTROL_AWB_MODE_AUTO = 1;
+        public static final int CONTROL_SETTINGS_OVERRIDE_ZOOM = 1;
         public static final int CONTROL_VIDEO_STABILIZATION_MODE_OFF = 0;
-        public static final int EDGE_MODE_HIGH_QUALITY = 2;
-        public static final int NOISE_REDUCTION_MODE_HIGH_QUALITY = 2;
+        public static final int EDGE_MODE_FAST = 1, EDGE_MODE_HIGH_QUALITY = 2;
+        public static final int NOISE_REDUCTION_MODE_FAST = 1, NOISE_REDUCTION_MODE_HIGH_QUALITY = 2;
         public static final int LENS_OPTICAL_STABILIZATION_MODE_ON = 1;
         public static final int SCALER_ROTATE_AND_CROP_NONE = 0, SCALER_ROTATE_AND_CROP_90 = 1,
                 SCALER_ROTATE_AND_CROP_180 = 2, SCALER_ROTATE_AND_CROP_270 = 3;
+        public static final Key<Integer> COLOR_CORRECTION_ABERRATION_MODE = new Key<>();
         public static final Key<Integer> CONTROL_AE_MODE = new Key<>();
         public static final Key<Integer> CONTROL_AE_EXPOSURE_COMPENSATION = new Key<>();
         public static final Key<Integer> CONTROL_AE_PRECAPTURE_TRIGGER = new Key<>();
@@ -429,6 +458,8 @@ STUBS = {
         public static final Key<android.hardware.camera2.params.MeteringRectangle[]> CONTROL_AF_REGIONS = new Key<>();
         public static final Key<Integer> CONTROL_AF_TRIGGER = new Key<>();
         public static final Key<Integer> CONTROL_AWB_MODE = new Key<>();
+        public static final Key<Boolean> CONTROL_ENABLE_ZSL = new Key<>();
+        public static final Key<Integer> CONTROL_SETTINGS_OVERRIDE = new Key<>();
         public static final Key<Integer> CONTROL_VIDEO_STABILIZATION_MODE = new Key<>();
         public static final Key<Float> CONTROL_ZOOM_RATIO = new Key<>();
         public static final Key<Integer> EDGE_MODE = new Key<>();
@@ -475,6 +506,8 @@ STUBS = {
         }
         public void createCaptureSession(java.util.List<android.view.Surface> outputs,
                 CameraCaptureSession.StateCallback cb, android.os.Handler h) throws CameraAccessException {}
+        public void createCaptureSession(android.hardware.camera2.params.SessionConfiguration config)
+                throws CameraAccessException {}
         public void close() {}
     """,
     "android.hardware.camera2.CameraCaptureSession": """
