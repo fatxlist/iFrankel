@@ -66,8 +66,10 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
     _frameInterval = _frameInterval > 0.0 ? (_frameInterval * 0.75 + dt * 0.25) : dt;
   }
   _lastPts = pts;
-  double cadence = (_frameInterval > 0.010 && _frameInterval < 0.025) ? 0.017 : 0.033;
-  if (now - pts > 0.025 && now - _lastPreview < cadence) return YES;
+  bool highFps = (_frameInterval > 0.010 && _frameInterval < 0.025);
+  double maxLag = highFps ? 0.050 : 0.085;
+  double cadence = highFps ? 0.014 : 0.028;
+  if (now - pts > maxLag && now - _lastPreview < cadence) return YES;
   _lastPreview = now;
   return NO;
 }
@@ -90,7 +92,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   static CFDictionaryRef auxAttributes;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    auxAttributes = (CFDictionaryRef)[@{(id)kCVPixelBufferPoolAllocationThresholdKey: @2} retain];
+    auxAttributes = (CFDictionaryRef)[@{(id)kCVPixelBufferPoolAllocationThresholdKey: @4} retain];
   });
   CVPixelBufferRef image = NULL;
   if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, _pool, auxAttributes, &image))

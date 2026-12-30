@@ -916,6 +916,26 @@ static void deliver_output_pixel(struct StreamState *state, uint64_t session,
   emit(pixel, pts);
 }
 
+static CMTime next_frame_pts(int64_t ts, int64_t *first, int64_t *prevTs,
+                             CMTime *base, CMTime *lastPts) {
+  CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+  if (!*first || ts < *prevTs || (*prevTs && ts - *prevTs > 2000000000LL)) {
+    *first = ts;
+    *base = now;
+  }
+  CMTime pts = CMTimeAdd(*base, CMTimeMake(ts - *first, 1000000000));
+  if (CMTimeCompare(pts, now) > 0) {
+    *first = ts;
+    *base = now;
+    pts = now;
+  }
+  if (CMTIME_IS_VALID(*lastPts) && CMTimeCompare(pts, *lastPts) <= 0)
+    pts = CMTimeAdd(*lastPts, CMTimeMake(1, 1000000));
+  *prevTs = ts;
+  *lastPts = pts;
+  return pts;
+}
+
 static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   NSArray *outputs = nil;
   struct NV12Scratch scratch = {0};
@@ -950,7 +970,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     CMTime base = kCMTimeInvalid;
     CMTime lastPts = kCMTimeInvalid;
     // Keep viewfinder preview shallow to minimize display latency; expand during recording.
-    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @2};
+    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @4};
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Bound the backlog without limiting individual still requests.
     NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
@@ -992,21 +1012,6 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         pthread_mutex_unlock(&state->lock);
         [previous release];
         if (!active) break;
-        CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
-        if (!first || ts < prevTs || (prevTs && ts - prevTs > 2000000000LL)) {
-          first = ts;
-          base = now;
-        }
-        CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
-        if (CMTimeCompare(pts, now) > 0) {
-          first = ts;
-          base = now;
-          pts = now;
-        }
-        if (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0)
-          pts = CMTimeAdd(lastPts, CMTimeMake(1, 1000000));
-        prevTs = ts;
-        lastPts = pts;
         NSDictionary *limits = previewLimits;
         if (tag == 0) {
           NSDictionary *startupLimits = highFps ? startupLimits60 : startupLimits30;
@@ -1023,16 +1028,19 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         size_t lumaBytes = (size_t)frameWidth * frameHeight;
         size_t chromaBytes = lumaBytes / 2;
         size_t frameBytes = lumaBytes + chromaBytes;
-        if (tag == 0 && outputs.count == 1) {
-          NSDictionary *output = outputs.firstObject;
-          if ([output[@"StillImage"] boolValue]) {
-            if (!read_all(fd, buf + 8, frameBytes)) {
-              streamError = true;
+        NSDictionary *singlePreviewOutput = nil;
+        if (tag == 0) {
+          for (NSDictionary *o in outputs) {
+            if ([o[@"StillImage"] boolValue]) continue;
+            if (singlePreviewOutput) {
+              singlePreviewOutput = nil;
               break;
             }
-            continue;
+            singlePreviewOutput = o;
           }
-          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
+        }
+        if (singlePreviewOutput) {
+          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)singlePreviewOutput[@"BufferPool"];
           CVPixelBufferRef pixel = NULL;
           if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
                   NULL, pool, (CFDictionaryRef)limits, &pixel) != kCVReturnSuccess ||
@@ -1064,7 +1072,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
               streamError = true;
               break;
             }
-            deliver_output_pixel(state, session, output, pixel, true,
+            CMTime pts = next_frame_pts(ts, &first, &prevTs, &base, &lastPts);
+            deliver_output_pixel(state, session, singlePreviewOutput, pixel, true,
                                  frameWidth, frameHeight, pts, port, &sceneMeta);
             count++;
             CVPixelBufferRelease(pixel);
@@ -1074,13 +1083,14 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
               streamError = true;
               break;
             }
+            CMTime pts = next_frame_pts(ts, &first, &prevTs, &base, &lastPts);
             uint16_t cropW = frameWidth, cropH = frameHeight;
             bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, &cropW, &cropH)
                                : format == kCVPixelFormatType_32BGRA &&
                                      fill_bgra(pixel, buf + 8, frameWidth, frameHeight,
                                                &scratch, &cropW, &cropH);
             if (filled) {
-              deliver_output_pixel(state, session, output, pixel, nv12,
+              deliver_output_pixel(state, session, singlePreviewOutput, pixel, nv12,
                                    cropW, cropH, pts, port, &sceneMeta);
               count++;
             }
@@ -1091,6 +1101,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             streamError = true;
             break;
           }
+          CMTime pts = next_frame_pts(ts, &first, &prevTs, &base, &lastPts);
           for (NSDictionary *output in outputs) {
             BOOL still = [output[@"StillImage"] boolValue];
             if (still != (tag == 1))

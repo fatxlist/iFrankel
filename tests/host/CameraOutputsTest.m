@@ -526,7 +526,12 @@ static void test_single_output_zero_copy_and_preview_limit(void) {
     init_stream();
     CFTypeRef stream = CFSTR("zero-copy-preview");
     __block int delivered = 0;
-    __block CVPixelBufferRef retained[2] = {NULL, NULL};
+    __block CVPixelBufferRef retained[4] = {NULL, NULL, NULL, NULL};
+    FrameHandler still = ^(CVPixelBufferRef pixel, CMTime pts) {
+      (void)pixel;
+      (void)pts;
+      assert(!"StillImage handler must not run on tag 0");
+    };
     FrameHandler preview = ^(CVPixelBufferRef pixel, CMTime pts) {
       assert(CMTIME_IS_VALID(pts));
       assert(CVPixelBufferGetWidth(pixel) == 64 && CVPixelBufferGetHeight(pixel) == 16);
@@ -554,20 +559,27 @@ static void test_single_output_zero_copy_and_preview_limit(void) {
       }
       CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
 
-      assert(delivered < 2);
+      assert(delivered < 4);
       retained[delivered++] = CVPixelBufferRetain(pixel);
     };
-    set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
+    set(stream, CFSTR("VideoOutputsEnabled"),
+        (CFTypeRef)@{@"PrimaryScaler": @YES, @"StillImage": @YES});
     set(stream, CFSTR("VideoOutputHandlers"),
-        (CFTypeRef)@{@"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]}});
+        (CFTypeRef)@{
+          @"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]},
+          @"StillImage": @{@"PixelBufferHandler": [[still copy] autorelease]}
+        });
     set(stream, CFSTR("VideoOutputConfigurations"),
-        (CFTypeRef)@{@"PrimaryScaler": configuration(64, 16)});
+        (CFTypeRef)@{
+          @"PrimaryScaler": configuration(64, 16),
+          @"StillImage": configuration(16, 16)
+        });
 
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     struct FrameSize sizes[] = {{64, 16}, {16, 16}};
     write_all(pair[1], sizes, sizeof(sizes));
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 5; ++i) {
       uint8_t tag = 0;
       int64_t ts = 1000000000LL + i * 33333333LL;
       uint8_t yPlane[64 * 16];
@@ -579,7 +591,7 @@ static void test_single_output_zero_copy_and_preview_limit(void) {
       write_all(pair[1], yPlane, sizeof(yPlane));
       write_all(pair[1], uvPlane, sizeof(uvPlane));
     }
-    // Frame 2 hits previewLimits == @2 and must be drained cleanly without breaking framing.
+    // Frame 4 hits previewLimits == @4 and must be drained cleanly without breaking framing.
     uint8_t metaTag = CAMERA_FRAME_TAG_SCENE_META;
     struct SceneMeta meta = {SCENE_META_AE_STABLE, 777, 25.0f, 0.01f, 128};
     write_all(pair[1], &metaTag, 1);
@@ -591,9 +603,9 @@ static void test_single_output_zero_copy_and_preview_limit(void) {
     pump(CFRetain(stream), pair[0], state.session, CFSTR("PortTypeBack"));
     close(pair[1]);
 
-    assert(delivered == 2);
+    assert(delivered == 4);
     assert(state.sceneMeta.lux == 777);
-    for (int i = 0; i < 2; ++i) CVPixelBufferRelease(retained[i]);
+    for (int i = 0; i < 4; ++i) CVPixelBufferRelease(retained[i]);
     stream_dispose(stream);
   }
 }
