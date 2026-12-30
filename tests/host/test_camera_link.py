@@ -421,6 +421,7 @@ STUBS = {
         public SessionConfiguration(int sessionType, java.util.List<OutputConfiguration> outputs,
                 java.util.concurrent.Executor executor,
                 android.hardware.camera2.CameraCaptureSession.StateCallback cb) {}
+        public void setSessionParameters(android.hardware.camera2.CaptureRequest params) {}
     """,
     "android.hardware.camera2.params.StreamConfigurationMap": """
         public android.util.Size[] getOutputSizes(int format) { return null; }

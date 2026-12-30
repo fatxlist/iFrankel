@@ -166,7 +166,7 @@ final class CameraLink implements Closeable {
     private Float baseZoomRatio;
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
-    /** CONTROL_AE_TARGET_FPS_RANGE for high-FPS (> 30) preview/video requests, or null for default. */
+    /** CONTROL_AE_TARGET_FPS_RANGE for preview/video requests, or null for default. */
     private android.util.Range<Integer> targetFpsRange;
     private int lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
     private int lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
@@ -583,7 +583,9 @@ final class CameraLink implements Closeable {
                     pendingGuestZoom = null;
                     client.userGuestZoom = null;
                     zoomRatio = resolveZoom(info, baseZoomRatio, null);
-                    targetFpsRange = null;
+                    targetFpsRange = resolveFpsRange(cameraInfo, newPreview,
+                            stillReader != null ? new Size(stillReader.getWidth(), stillReader.getHeight()) : null,
+                            stillReaderIsJpeg, client.requestedFps);
                     lastSentSceneMeta = null;
                     framesSinceSceneMeta = 0;
                     activeClient = client;
@@ -1431,8 +1433,7 @@ final class CameraLink implements Closeable {
 
     private android.util.Range<Integer> resolveFpsRange(CameraCharacteristics info, Size preview,
                                                         Size still, boolean stillIsJpeg, FpsRequest req) {
-        if (info == null || preview == null || req == null || req.max != 60) return null;
-        if (advertisedMaxFrameRate(activity, info, preview, still, stillIsJpeg) < 60) return null;
+        if (info == null || preview == null) return null;
         android.util.Range<Integer>[] ranges =
                 info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         if (ranges == null || ranges.length == 0) return null;
@@ -1442,8 +1443,16 @@ final class CameraLink implements Closeable {
             lowers[i] = ranges[i].getLower();
             uppers[i] = ranges[i].getUpper();
         }
-        int idx = CameraSelection.selectFpsRangeIndex(lowers, uppers, req.min, req.max);
-        return idx >= 0 ? ranges[idx] : null;
+        if (req != null && req.max == 60) {
+            if (advertisedMaxFrameRate(activity, info, preview, still, stillIsJpeg) < 60) return null;
+            int idx = CameraSelection.selectFpsRangeIndex(lowers, uppers, req.min, req.max);
+            return idx >= 0 ? ranges[idx] : null;
+        }
+        if (req == null || req.max >= 30) {
+            int idx = CameraSelection.selectPreview30FpsRangeIndex(lowers, uppers);
+            return idx >= 0 ? ranges[idx] : null;
+        }
+        return null;
     }
 
     private void applyTargetFps(Client client) {
@@ -1497,11 +1506,11 @@ final class CameraLink implements Closeable {
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
-        boolean highFps = template == CameraDevice.TEMPLATE_PREVIEW
-                && targetFpsRange != null && targetFpsRange.getUpper() > 30;
-        if (highFps) {
+        if (template == CameraDevice.TEMPLATE_PREVIEW && targetFpsRange != null) {
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange);
         }
+        boolean highFps = template == CameraDevice.TEMPLATE_PREVIEW
+                && targetFpsRange != null && targetFpsRange.getUpper() > 30;
         if (highFps && supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
@@ -1698,6 +1707,17 @@ final class CameraLink implements Closeable {
             }
             SessionConfiguration sessionConfig = new SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR, configs, r -> handler.post(r), callback);
+            android.util.Range<Integer> initialFps = resolveFpsRange(
+                    cameraInfo,
+                    new Size(reader.getWidth(), reader.getHeight()),
+                    stillReader != null ? new Size(stillReader.getWidth(), stillReader.getHeight()) : null,
+                    stillReaderIsJpeg,
+                    client.requestedFps);
+            if (initialFps != null) {
+                CaptureRequest.Builder sessionParams = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                sessionParams.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, initialFps);
+                sessionConfig.setSessionParameters(sessionParams.build());
+            }
             camera.createCaptureSession(sessionConfig);
         } else {
             List<Surface> targets = new ArrayList<>();
@@ -2009,6 +2029,12 @@ final class CameraLink implements Closeable {
                             readyIsShot = false;
                             if (rc == activeClient && current == rc && source == reader && ro != null) {
                                 rc.previewShots.clearPending(shotGen);
+                                if (!shot && !rc.previewShots.awaitingFlash()) {
+                                    Image latest = source.acquireLatestImage();
+                                    if (latest != null) {
+                                        pack(nextSlot, latest, false);
+                                    }
+                                }
                                 dispatch(source, nextSlot, rc, ro, shot);
                                 if (shot && !rc.pendingStillShots.isEmpty()
                                         && !rc.previewShots.isBusyForNextFlash()) {

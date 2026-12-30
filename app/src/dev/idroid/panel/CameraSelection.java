@@ -184,4 +184,28 @@ final class CameraSelection<T> {
         }
         return best;
     }
+
+    /**
+     * Selects a 30 fps preview AE target FPS range index, preferring fixed [30, 30] and
+     * falling back to the highest lower bound >= 24 with upper == 30, or -1 if none exists.
+     */
+    static int selectPreview30FpsRangeIndex(int[] lowers, int[] uppers) {
+        if (lowers == null || uppers == null || lowers.length != uppers.length) return -1;
+        int exact30 = -1;
+        int best24 = -1;
+        int best24Lower = -1;
+        for (int i = 0; i < lowers.length; i++) {
+            int lo = lowers[i], hi = uppers[i];
+            if (lo <= 0 || hi < lo || hi != 30) continue;
+            if (lo == 30) {
+                exact30 = i;
+                break;
+            }
+            if (lo >= 24 && lo > best24Lower) {
+                best24 = i;
+                best24Lower = lo;
+            }
+        }
+        return exact30 >= 0 ? exact30 : best24;
+    }
 }

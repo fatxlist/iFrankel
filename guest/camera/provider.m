@@ -875,6 +875,47 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
   return outputs;
 }
 
+static void deliver_output_pixel(struct StreamState *state, uint64_t session,
+                                 NSDictionary *output, CVPixelBufferRef pixel, bool nv12,
+                                 uint16_t cropW, uint16_t cropH, CMTime pts, CFStringRef port,
+                                 const struct SceneMeta *sceneMeta) {
+  if ([output[@"Preview"] boolValue]) {
+    pthread_mutex_lock(&state->lock);
+    if (state->session == session) preview_crop(state, cropW, cropH);
+    pthread_mutex_unlock(&state->lock);
+  }
+  if (nv12)
+    CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
+                          kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                          kCVAttachmentMode_ShouldPropagate);
+  bool aeStable = (sceneMeta->flags & SCENE_META_AE_STABLE) != 0;
+  bool aeLimits = (sceneMeta->flags & SCENE_META_AE_LIMITS_REACHED) != 0;
+  bool darkScene = (sceneMeta->flags & SCENE_META_DARK_SCENE) != 0;
+  CFDictionaryRef ptsDict = CMTimeCopyAsDictionary(pts, kCFAllocatorDefault);
+  NSMutableDictionary *metadata = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"PortType" : (NSString *)port,
+    @"LuxLevel" : @(sceneMeta->lux),
+    @"NormalizedSNR" : @(sceneMeta->normalizedSnr),
+    @"NormalizedSNRQsum" : @(sceneMeta->normalizedSnr),
+    @"SNR" : @(sceneMeta->normalizedSnr),
+    @"ExposureTime" : @((double)sceneMeta->exposureTimeSec),
+    @"AGC" : @(sceneMeta->agc),
+    @"AEStable" : @(aeStable),
+    @"AELimitsReached" : @(aeLimits),
+    @"AEAverage" : @(darkScene ? 40 : 128),
+    @"AETarget" : @128
+  }];
+  if (ptsDict) {
+    metadata[@"OriginalPresentationTimeStamp"] = (id)ptsDict;
+    CFRelease(ptsDict);
+  }
+  CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
+                        (CFTypeRef)metadata,
+                        kCVAttachmentMode_ShouldPropagate);
+  FrameHandler emit = output[@"PixelBufferHandler"];
+  emit(pixel, pts);
+}
+
 static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   NSArray *outputs = nil;
   struct NV12Scratch scratch = {0};
@@ -909,7 +950,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     CMTime base = kCMTimeInvalid;
     CMTime lastPts = kCMTimeInvalid;
     // Keep viewfinder preview shallow to minimize display latency; expand during recording.
-    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @3};
+    NSDictionary *previewLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @2};
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Bound the backlog without limiting individual still requests.
     NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
@@ -918,7 +959,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     NSDictionary *startupLimits30 = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
     NSDictionary *startupLimits60 = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @32};
     int drainFrames = 0;
-    while (buf && active) {
+    bool streamError = false;
+    while (buf && active && !streamError) {
       uint8_t tag = 0;
       if (!read_all(fd, &tag, 1)) break;
       if (tag == CAMERA_FRAME_TAG_SCENE_META) {
@@ -934,7 +976,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       }
       if (tag > 1) break;
       int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
-      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
+      int64_t ts = 0;
+      if (!read_all(fd, &ts, sizeof(ts))) break;
       @autoreleasepool {
         NSArray *previous = nil;
         bool highFps = false;
@@ -949,8 +992,6 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         pthread_mutex_unlock(&state->lock);
         [previous release];
         if (!active) break;
-        int64_t ts;
-        memcpy(&ts, buf, sizeof(ts));
         CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
         if (!first || ts < prevTs || (prevTs && ts - prevTs > 2000000000LL)) {
           first = ts;
@@ -979,70 +1020,113 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             limits = captureLimits;
           }
         }
-        for (NSDictionary *output in outputs) {
-          BOOL still = [output[@"StillImage"] boolValue];
-          if (still != (tag == 1))
+        size_t lumaBytes = (size_t)frameWidth * frameHeight;
+        size_t chromaBytes = lumaBytes / 2;
+        size_t frameBytes = lumaBytes + chromaBytes;
+        if (tag == 0 && outputs.count == 1) {
+          NSDictionary *output = outputs.firstObject;
+          if ([output[@"StillImage"] boolValue]) {
+            if (!read_all(fd, buf + 8, frameBytes)) {
+              streamError = true;
+              break;
+            }
             continue;
+          }
           CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
-          FrameHandler emit = output[@"PixelBufferHandler"];
           CVPixelBufferRef pixel = NULL;
           if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))
-            continue;  // a busy pool must not starve the other consumers
-          OSType format = CVPixelBufferGetPixelFormatType(pixel);
-          uint16_t cropW = frameWidth, cropH = frameHeight;
-          bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-                      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-          bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, &cropW, &cropH)
-                             : !still && format == kCVPixelFormatType_32BGRA &&
-                                   fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch, &cropW, &cropH);
-          if (!filled) {
-            CVPixelBufferRelease(pixel);
+                  NULL, pool, (CFDictionaryRef)limits, &pixel) != kCVReturnSuccess ||
+              !pixel) {
+            if (pixel) CVPixelBufferRelease(pixel);
+            if (!read_all(fd, buf + 8, frameBytes)) {
+              streamError = true;
+              break;
+            }
             continue;
           }
-          if ([output[@"Preview"] boolValue]) {
-            pthread_mutex_lock(&state->lock);
-            if (state->session == session) preview_crop(state, cropW, cropH);
-            pthread_mutex_unlock(&state->lock);
-          }
-          if (nv12)
-            CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                                  kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-                                  kCVAttachmentMode_ShouldPropagate);
-          bool aeStable = (sceneMeta.flags & SCENE_META_AE_STABLE) != 0;
-          bool aeLimits = (sceneMeta.flags & SCENE_META_AE_LIMITS_REACHED) != 0;
-          bool darkScene = (sceneMeta.flags & SCENE_META_DARK_SCENE) != 0;
-          CFDictionaryRef ptsDict = CMTimeCopyAsDictionary(pts, kCFAllocatorDefault);
-          NSMutableDictionary *metadata = [NSMutableDictionary dictionaryWithDictionary:@{
-            @"PortType" : (NSString *)port,
-            @"LuxLevel" : @(sceneMeta.lux),
-            @"NormalizedSNR" : @(sceneMeta.normalizedSnr),
-            @"NormalizedSNRQsum" : @(sceneMeta.normalizedSnr),
-            @"SNR" : @(sceneMeta.normalizedSnr),
-            @"ExposureTime" : @((double)sceneMeta.exposureTimeSec),
-            @"AGC" : @(sceneMeta.agc),
-            @"AEStable" : @(aeStable),
-            @"AELimitsReached" : @(aeLimits),
-            @"AEAverage" : @(darkScene ? 40 : 128),
-            @"AETarget" : @128
-          }];
-          if (ptsDict) {
-            metadata[@"OriginalPresentationTimeStamp"] = (id)ptsDict;
-            CFRelease(ptsDict);
-          }
-          CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
-                                (CFTypeRef)metadata,
-                                kCVAttachmentMode_ShouldPropagate);
-          emit(pixel, pts);
-          if (output == outputs.firstObject)
+          OSType format = CVPixelBufferGetPixelFormatType(pixel);
+          bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+          if (nv12 && CVPixelBufferGetPlaneCount(pixel) == 2 &&
+              CVPixelBufferGetWidth(pixel) == (size_t)frameWidth &&
+              CVPixelBufferGetHeight(pixel) == (size_t)frameHeight &&
+              CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) == (size_t)frameWidth &&
+              CVPixelBufferGetBytesPerRowOfPlane(pixel, 1) == (size_t)frameWidth &&
+              CVPixelBufferLockBaseAddress(pixel, 0) == kCVReturnSuccess) {
+            uint8_t *baseY = CVPixelBufferGetBaseAddressOfPlane(pixel, 0);
+            uint8_t *baseUV = CVPixelBufferGetBaseAddressOfPlane(pixel, 1);
+            bool ok = baseY && baseUV &&
+                      read_all(fd, baseY, lumaBytes) &&
+                      read_all(fd, baseUV, chromaBytes);
+            CVPixelBufferUnlockBaseAddress(pixel, 0);
+            if (!ok) {
+              CVPixelBufferRelease(pixel);
+              streamError = true;
+              break;
+            }
+            deliver_output_pixel(state, session, output, pixel, true,
+                                 frameWidth, frameHeight, pts, port, &sceneMeta);
             count++;
-          CVPixelBufferRelease(pixel);
-          // A handler can stop its own stream without waiting for the pump.
-          if (output != outputs.lastObject) {
-            pthread_mutex_lock(&state->lock);
-            active = state->session == session && state->control != 0;
-            pthread_mutex_unlock(&state->lock);
-            if (!active) break;
+            CVPixelBufferRelease(pixel);
+          } else {
+            if (!read_all(fd, buf + 8, frameBytes)) {
+              CVPixelBufferRelease(pixel);
+              streamError = true;
+              break;
+            }
+            uint16_t cropW = frameWidth, cropH = frameHeight;
+            bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, &cropW, &cropH)
+                               : format == kCVPixelFormatType_32BGRA &&
+                                     fill_bgra(pixel, buf + 8, frameWidth, frameHeight,
+                                               &scratch, &cropW, &cropH);
+            if (filled) {
+              deliver_output_pixel(state, session, output, pixel, nv12,
+                                   cropW, cropH, pts, port, &sceneMeta);
+              count++;
+            }
+            CVPixelBufferRelease(pixel);
+          }
+        } else {
+          if (!read_all(fd, buf + 8, frameBytes)) {
+            streamError = true;
+            break;
+          }
+          for (NSDictionary *output in outputs) {
+            BOOL still = [output[@"StillImage"] boolValue];
+            if (still != (tag == 1))
+              continue;
+            CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
+            CVPixelBufferRef pixel = NULL;
+            if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                    NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel) != kCVReturnSuccess ||
+                !pixel) {
+              if (pixel) CVPixelBufferRelease(pixel);
+              continue;  // a busy pool must not starve the other consumers
+            }
+            OSType format = CVPixelBufferGetPixelFormatType(pixel);
+            uint16_t cropW = frameWidth, cropH = frameHeight;
+            bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                        format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, &cropW, &cropH)
+                               : !still && format == kCVPixelFormatType_32BGRA &&
+                                     fill_bgra(pixel, buf + 8, frameWidth, frameHeight,
+                                               &scratch, &cropW, &cropH);
+            if (!filled) {
+              CVPixelBufferRelease(pixel);
+              continue;
+            }
+            deliver_output_pixel(state, session, output, pixel, nv12,
+                                 cropW, cropH, pts, port, &sceneMeta);
+            if (output == outputs.firstObject)
+              count++;
+            CVPixelBufferRelease(pixel);
+            // A handler can stop its own stream without waiting for the pump.
+            if (output != outputs.lastObject) {
+              pthread_mutex_lock(&state->lock);
+              active = state->session == session && state->control != 0;
+              pthread_mutex_unlock(&state->lock);
+              if (!active) break;
+            }
           }
         }
       }

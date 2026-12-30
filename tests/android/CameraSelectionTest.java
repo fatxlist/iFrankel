@@ -100,6 +100,24 @@ public final class CameraSelectionTest {
         if (CameraSelection.selectFpsRangeIndex(lo120, hi120, 60, 60) != -1)
             throw new AssertionError("120 fps only range must not be selected for 60 fps");
 
+        // 30 fps preview AE FPS range lock: prefer fixed [30, 30], else highest lower >= 24 with upper == 30.
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{15, 24, 30}, new int[]{30, 30, 30}) != 2)
+            throw new AssertionError("preview 30 fps should pick fixed [30, 30]");
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{15, 24}, new int[]{30, 30}) != 1)
+            throw new AssertionError("preview 30 fps without [30, 30] should pick [24, 30]");
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{15}, new int[]{30}) != -1)
+            throw new AssertionError("preview 30 fps should reject [15, 30] only");
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{30, 15}, new int[]{60, 60}) != -1)
+            throw new AssertionError("preview 30 fps should reject 60 fps ranges");
+        if (CameraSelection.selectPreview30FpsRangeIndex(null, new int[]{30}) != -1)
+            throw new AssertionError("null lowers must return -1");
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{30}, null) != -1)
+            throw new AssertionError("null uppers must return -1");
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{}, new int[]{}) != -1)
+            throw new AssertionError("empty ranges must return -1");
+        if (CameraSelection.selectPreview30FpsRangeIndex(new int[]{30, 24}, new int[]{30}) != -1)
+            throw new AssertionError("mismatched lengths must return -1");
+
         // Distinct rear camera IDs with different FPS capabilities under Prefer Ultra Wide.
         if (!"wide-30".equals(CameraSelection.rearCapabilitySource(true, "back-60", "wide-30")))
             throw new AssertionError("Prefer Ultra Wide must use wide source for Back Camera FPS capability");

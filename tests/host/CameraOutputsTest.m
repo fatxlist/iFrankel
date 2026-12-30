@@ -510,6 +510,94 @@ static void test_pts_reanchor_and_monotonicity(void) {
   stream_dispose(stream);
 }
 
+static void write_all(int fd, const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  while (len) {
+    ssize_t n = write(fd, p, len);
+    if (n < 0 && errno == EINTR) continue;
+    assert(n > 0);
+    p += n;
+    len -= (size_t)n;
+  }
+}
+
+static void test_single_output_zero_copy_and_preview_limit(void) {
+  @autoreleasepool {
+    init_stream();
+    CFTypeRef stream = CFSTR("zero-copy-preview");
+    __block int delivered = 0;
+    __block CVPixelBufferRef retained[2] = {NULL, NULL};
+    FrameHandler preview = ^(CVPixelBufferRef pixel, CMTime pts) {
+      assert(CMTIME_IS_VALID(pts));
+      assert(CVPixelBufferGetWidth(pixel) == 64 && CVPixelBufferGetHeight(pixel) == 16);
+      CFTypeRef matrix = CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, NULL);
+      assert(matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4));
+      CFRelease(matrix);
+      NSDictionary *meta =
+          (NSDictionary *)CVBufferCopyAttachment(pixel, CFSTR("MetadataDictionary"), NULL);
+      assert([meta[@"PortType"] isEqualToString:@"PortTypeBack"]);
+      assert(meta[@"OriginalPresentationTimeStamp"] != nil);
+      [meta release];
+
+      uint8_t expectedY = (uint8_t)(10 + delivered);
+      uint8_t expectedUV = (uint8_t)(100 + delivered);
+      assert(!CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly));
+      for (size_t y = 0; y < 16; ++y) {
+        const uint8_t *row = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 0) +
+                             y * CVPixelBufferGetBytesPerRowOfPlane(pixel, 0);
+        for (size_t x = 0; x < 64; ++x) assert(row[x] == expectedY);
+      }
+      for (size_t y = 0; y < 8; ++y) {
+        const uint8_t *row = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixel, 1) +
+                             y * CVPixelBufferGetBytesPerRowOfPlane(pixel, 1);
+        for (size_t x = 0; x < 64; ++x) assert(row[x] == expectedUV);
+      }
+      CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+
+      assert(delivered < 2);
+      retained[delivered++] = CVPixelBufferRetain(pixel);
+    };
+    set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
+    set(stream, CFSTR("VideoOutputHandlers"),
+        (CFTypeRef)@{@"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]}});
+    set(stream, CFSTR("VideoOutputConfigurations"),
+        (CFTypeRef)@{@"PrimaryScaler": configuration(64, 16)});
+
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    struct FrameSize sizes[] = {{64, 16}, {16, 16}};
+    write_all(pair[1], sizes, sizeof(sizes));
+    for (int i = 0; i < 3; ++i) {
+      uint8_t tag = 0;
+      int64_t ts = 1000000000LL + i * 33333333LL;
+      uint8_t yPlane[64 * 16];
+      uint8_t uvPlane[64 * 8];
+      memset(yPlane, 10 + i, sizeof(yPlane));
+      memset(uvPlane, 100 + i, sizeof(uvPlane));
+      write_all(pair[1], &tag, 1);
+      write_all(pair[1], &ts, sizeof(ts));
+      write_all(pair[1], yPlane, sizeof(yPlane));
+      write_all(pair[1], uvPlane, sizeof(uvPlane));
+    }
+    // Frame 2 hits previewLimits == @2 and must be drained cleanly without breaking framing.
+    uint8_t metaTag = CAMERA_FRAME_TAG_SCENE_META;
+    struct SceneMeta meta = {SCENE_META_AE_STABLE, 777, 25.0f, 0.01f, 128};
+    write_all(pair[1], &metaTag, 1);
+    write_all(pair[1], &meta, sizeof(meta));
+    assert(!shutdown(pair[1], SHUT_WR));
+
+    state.control = dup(pair[0]) + 1;
+    state.pumping = true;
+    pump(CFRetain(stream), pair[0], state.session, CFSTR("PortTypeBack"));
+    close(pair[1]);
+
+    assert(delivered == 2);
+    assert(state.sceneMeta.lux == 777);
+    for (int i = 0; i < 2; ++i) CVPixelBufferRelease(retained[i]);
+    stream_dispose(stream);
+  }
+}
+
 int main(void) {
   @autoreleasepool {
     test_dynamic_outputs();
@@ -520,6 +608,7 @@ int main(void) {
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
     test_telephoto_and_stream_properties();
     test_pts_reanchor_and_monotonicity();
+    test_single_output_zero_copy_and_preview_limit();
     puts("camera: NV12 and BGRA outputs, telephoto properties, PTS reanchor, reopen: OK");
   }
 }
