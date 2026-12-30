@@ -508,6 +508,11 @@ public class MainActivity extends Activity {
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else {
+            // Android's turn is cut, not animated: the picture is turned back inside the window
+            // at once (PanelView), so iOS's own rotation is the one animation, as on an iPhone.
+            android.view.WindowManager.LayoutParams attrs = getWindow().getAttributes();
+            attrs.rotationAnimation = android.view.WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT;
+            getWindow().setAttributes(attrs);
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
                     () -> panel != null && panel.orientationSettled(),
                     () -> { if (panel != null) panel.resyncOrientation(); });
@@ -1763,7 +1768,7 @@ public class MainActivity extends Activity {
             // Not before the answer to whose volume is newer: until then the phone's step is
             // not the one iOS is to get.
             if (linkDecided && volumeAtHide < 0 && !landing
-                    && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
+                    && VolumeSync.hasChanged(v, sentVolume, maxVolume)) {
                 sentVolume = v;
                 saveSentVolume(v);
                 // What the Mac's volume now is: a route change reapplying the level from before
@@ -1878,8 +1883,9 @@ public class MainActivity extends Activity {
         }
         guestVolume = v;
         guestAt = android.os.SystemClock.uptimeMillis();
-        sentVolume = v;  // what the phone has now came from iOS
-        saveSentVolume(v);
+        float applied = VolumeSync.quantize(v, maxVolume);
+        sentVolume = applied;  // what the phone actually holds after step quantization
+        saveSentVolume(applied);
         applyGuestVolume();
     }
 
@@ -1888,9 +1894,7 @@ public class MainActivity extends Activity {
         if (!linkDecided) return;  // nothing is to be applied before this link's answer
         float v = guestVolume;
         if (v < 0) return;
-        int step = Math.round(v * maxVolume);
-        if (step < 0) step = 0;
-        if (step > maxVolume) step = maxVolume;
+        int step = VolumeSync.toStep(v, maxVolume);
         if (audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) != step)
             audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, step, 0);
     }

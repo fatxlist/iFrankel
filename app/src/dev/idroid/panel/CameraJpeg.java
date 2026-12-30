@@ -41,9 +41,10 @@ final class CameraJpeg {
         int exifDeg = CameraYuv.exifRotationDegrees(exifOrientation);
         boolean flipH = CameraYuv.exifFlipHorizontal(exifOrientation);
         int rot = ((copyRotation % 360) + 360) % 360;
-        if (!flipH && exifDeg == 0 && rot == 0 && decoded.getWidth() == wireW && decoded.getHeight() == wireH) {
+        if (!flipH && exifDeg == 0 && (rot == 0 || rot == 180)
+                && decoded.getWidth() == wireW && decoded.getHeight() == wireH) {
             try {
-                return bitmapToNv12Frame(decoded, timestampNs);
+                return bitmapToNv12Frame(decoded, timestampNs, rot == 180);
             } finally {
                 decoded.recycle();
             }
@@ -53,7 +54,7 @@ final class CameraJpeg {
             target = transform(decoded, wireW, wireH, exifDeg, flipH, rot);
             decoded.recycle();
             decoded = null;
-            return bitmapToNv12Frame(target, timestampNs);
+            return bitmapToNv12Frame(target, timestampNs, false);
         } finally {
             if (target != null) target.recycle();
             if (decoded != null) decoded.recycle();
@@ -84,7 +85,7 @@ final class CameraJpeg {
         return dst;
     }
 
-    private static byte[] bitmapToNv12Frame(Bitmap bitmap, long timestampNs) {
+    private static byte[] bitmapToNv12Frame(Bitmap bitmap, long timestampNs, boolean rotate180) {
         int w = bitmap.getWidth(), h = bitmap.getHeight();
         byte[] frame = new byte[HEADER_BYTES + w * h * 3 / 2];
         frame[0] = 1;
@@ -93,8 +94,13 @@ final class CameraJpeg {
         int yBase = HEADER_BYTES;
         int uvBase = HEADER_BYTES + w * h;
         for (int y = 0; y < h; y += 2) {
-            bitmap.getPixels(twoRows, 0, w, 0, y, w, 2);
-            CameraYuv.argbRowPairToNv12(twoRows, w, frame, yBase + y * w, uvBase + (y / 2) * w);
+            if (rotate180) {
+                bitmap.getPixels(twoRows, 0, w, 0, h - 2 - y, w, 2);
+                CameraYuv.argbRowPairToNv12Rotated180(twoRows, w, frame, yBase + y * w, uvBase + (y / 2) * w);
+            } else {
+                bitmap.getPixels(twoRows, 0, w, 0, y, w, 2);
+                CameraYuv.argbRowPairToNv12(twoRows, w, frame, yBase + y * w, uvBase + (y / 2) * w);
+            }
         }
         return frame;
     }

@@ -20,6 +20,7 @@ public class PanelFrames {
  final Object lock=new Object(), drawLock=new Object();
  final CountDownLatch observed=new CountDownLatch(1);
  volatile boolean gpu, painting;
+ int layerEpoch;
  final AtomicInteger copies=new AtomicInteger();
  Bitmap frame=new Bitmap(); long linkFrames; int externalWidth,externalHeight;
  Object externalHolder;
