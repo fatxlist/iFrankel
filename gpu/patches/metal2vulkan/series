@@ -139,3 +139,6 @@ Runtime-persist-pre-seed-and-small-seeded-pipeline-c.patch
 Avoid-empty-clear-render-pass-in-feedback_moves-and-.patch
 render_encoder-allow-pre-pass-vertex-order-and-row-t.patch
 render_encoder-stop-emitting-global-vertex-barrier-a.patch
+Emit-multi-unit-joined-PSB-loads-as-flat-NonWritable.patch
+Decode-air.mad.v2f16-from-iOS-OpenGL-ES-shaders.patch
+Ignore-stencil-state-when-the-render-pass-has-no-ste.patch

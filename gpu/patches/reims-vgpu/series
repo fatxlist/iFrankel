@@ -77,3 +77,6 @@ graphics-pause-precompile-and-throttle-background-co.patch
 Arm-inline-memoryless-discard-via-render_pass_hints.patch
 decode-rt-unblock-inline-discard-for-sample-heap-met.patch
 rt_platform-count-vertex-order-inline-discard-reject.patch
+graphics-pass-matrix-only-display-colour-via-flat-ve.patch
+guest-hand-a-signal-s-listeners-out-without-copying-.patch
+bundle-shrink-a-region-slab-after-a-host-heap-refusa.patch

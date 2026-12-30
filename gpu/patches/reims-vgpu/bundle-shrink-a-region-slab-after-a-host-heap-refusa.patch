@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:05:32 +0400
+Subject: [PATCH] bundle: shrink a region slab after a host heap refusal
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxSlabs.cpp | 34 ++++++++++++++++++++--------------
+ guest/bundle/src/RgfxSlabs.hpp |  5 ++++-
+ 2 files changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxSlabs.cpp b/guest/bundle/src/RgfxSlabs.cpp
+index 18e0de72526c7a01a3f9c7dcf122100ab3b4dc64..1f8c2e6772a7b650d96f1f45afa4523cf9a0d27b 100644
+--- a/guest/bundle/src/RgfxSlabs.cpp
++++ b/guest/bundle/src/RgfxSlabs.cpp
+@@ -125,6 +125,10 @@ bool RgfxRegionSlabSource::makeHeap(const Memory &memory, uint32_t options, Heap
+ 	// and hazard tracking.
+ 	RgfxCreated created = m_serializer.createHeapOverHostMemory(
+ 	    memory.size, options & ~kStorageMask, kHeapTypePlacement, memory.regionOffset);
++	if (created.status == RGFX_STATUS_REFUSED) {
++		out->hostRefused = true;
++		return false;
++	}
+ 	if (created.obj_id == 0 || m_serializer.refused(created))
+ 		return false; // no address left, or the device never got it
+ 	out->objId = created.obj_id;
+@@ -539,16 +543,18 @@ RgfxSlabs::Class &RgfxSlabs::classOf(uint32_t options)
+ }
+ 
+ RgfxSlabs::Slab *RgfxSlabs::makeSlab(RgfxSlabSource &source, uint64_t size, uint32_t options,
+-                                     bool dedicated, bool *refused)
++                                     bool dedicated, Retry *retry)
+ {
+ 	RgfxSlabSource::Memory memory;
+ 	const bool heaped = source.heapedSlab(size, options, dedicated);
+-	if (!source.take(size, heaped, &memory))
++	if (!source.take(size, heaped, &memory)) {
++		*retry = Retry::Reclaim;
+ 		return nullptr;
++	}
+ 	RgfxSlabSource::Heap heap;
+ 	if (heaped && !source.makeHeap(memory, options, &heap)) {
+ 		source.give(memory);
+-		*refused = true; // the device never got the heap: no smaller slab gets one either
++		*retry = heap.hostRefused ? Retry::Minimum : Retry::None;
+ 		return nullptr;
+ 	}
+ 	Slab *slab = new Slab;
+@@ -677,20 +683,20 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
+ 		// The own source's slab of a class is its slabMax() at most (the region's kSlabMax),
+ 		// however large the first source's.
+ 		uint64_t ask = dedicated ? least : std::max(std::min(want, m_source.slabMax()), least);
+-		bool refused = false;
++		Retry retry = Retry::None;
+ 		auto fromOwn = [&]() -> Slab * {
+ 			if (!m_source.serves(options, ask, dedicated)) {
+-				refused = true; // no smaller slab is served either
++				retry = Retry::None; // no smaller slab is served either
+ 				return nullptr;
+ 			}
+-			return makeSlab(m_source, ask, options, dedicated, &refused);
++			return makeSlab(m_source, ask, options, dedicated, &retry);
+ 		};
+ 		auto fromEither = [&]() -> Slab * {
+ 			const uint64_t firstSize =
+ 			    first != nullptr ? roundUp(dedicated ? size : want, first->unit()) : 0;
+ 			if (first != nullptr && first->serves(options, firstSize, dedicated)) {
+-				bool firstRefused = false; // the region's slab is asked all the same
+-				Slab *slab = makeSlab(*first, firstSize, options, dedicated, &firstRefused);
++				Retry firstRetry = Retry::None; // the region's slab is asked all the same
++				Slab *slab = makeSlab(*first, firstSize, options, dedicated, &firstRetry);
+ 				if (slab != nullptr)
+ 					return slab;
+ 			}
+@@ -701,15 +707,15 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
+ 		// later round that gave some back: a round waits only for the slabs on their way back as
+ 		// it began, and those let go while it waited, which a background thread behind on its
+ 		// drops leaves doomed with their memory out of the sources, go in the next.
+-		for (bool again = false; made == nullptr && !refused; again = true) {
++		for (bool again = false; made == nullptr && retry == Retry::Reclaim; again = true) {
+ 			if (!reclaim() && again)
+ 				break;
+ 			made = fromEither();
+ 		}
+-		bool halved = false;
+-		while (made == nullptr && !refused && !dedicated && ask > least) {
+-			ask = std::max(roundUp(ask / 2, unit), least);
+-			halved = true;
++		// A region block can fit even when its GPU heap does not. On an explicit host
++		// refusal, give up all growth headroom in one step. Never retry a lost submit.
++		while (made == nullptr && retry != Retry::None && ask > least) {
++			ask = retry == Retry::Minimum ? least : std::max(roundUp(ask / 2, unit), least);
+ 			made = fromOwn();
+ 		}
+ 		if (made == nullptr)
+@@ -734,7 +740,7 @@ bool RgfxSlabs::take(uint64_t length, uint32_t options, uint64_t keep, Range *ou
+ 			cls.slabs.push_back(made);
+ 			if (made->free.bytes != 0)
+ 				cls.open.insert(made);
+-			if (!halved)
++			if (ask == want)
+ 				cls.nextSize = std::min(want * 2, slabMax);
+ 		}
+ 		in = made;
+diff --git a/guest/bundle/src/RgfxSlabs.hpp b/guest/bundle/src/RgfxSlabs.hpp
+index a4d04f3fc95bff7277ab752b2f82f90c0bc7acd5..14d7d61299fa44f3f2a2663b476cea44cc21377a 100644
+--- a/guest/bundle/src/RgfxSlabs.hpp
++++ b/guest/bundle/src/RgfxSlabs.hpp
+@@ -158,6 +158,7 @@ public:
+ 		uint64_t objId = 0;
+ 		uint64_t gpuAddress = 0;
+ 		bool ownsAddress = true; // the process picked its address, which goes back at its drop
++		bool hostRefused = false; // on failure only: a reply explicitly refused this heap
+ 	};
+ 
+ 	/// A buffer made in a slab: its object id, GPU address, and whether its create picked that
+@@ -648,8 +649,10 @@ private:
+ 	/// A new slab of `size` bytes for buffers of `options`, through `source`; null where it gave
+ 	/// none, with `*refused` set where it gave the memory but the device never got its heap.
+ 	/// Called without the lock.
++	/// On failure, reclaim source memory, try just the rounded buffer size, or stop.
++	enum class Retry { Reclaim, Minimum, None };
+ 	Slab *makeSlab(RgfxSlabSource &source, uint64_t size, uint32_t options, bool dedicated,
+-	               bool *refused);
++	               Retry *retry);
+ 	/// The bytes of the cached slabs of `source`. Caller holds the lock.
+ 	uint64_t cachedBytesOf(const RgfxSlabSource *source) const;
+ 	/// Takes `size` bytes of `slab` at its first fit, zeroing past `keep` what was dirty: the

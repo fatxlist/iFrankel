@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:05:32 +0400
+Subject: [PATCH] guest: hand a signal's listeners out without copying them
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxReplyReader.cpp | 26 +++++++++++++-------------
+ guest/bundle/src/RgfxReplyReader.hpp |  8 +++++---
+ guest/bundle/src/RgfxSharedEvent.mm  |  4 +++-
+ 3 files changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxReplyReader.cpp b/guest/bundle/src/RgfxReplyReader.cpp
+index 01764a2726da1c5ee075e03224382dd2d08760d5..673355f9fa7470e45207c4b983678f95b48a91d8 100644
+--- a/guest/bundle/src/RgfxReplyReader.cpp
++++ b/guest/bundle/src/RgfxReplyReader.cpp
+@@ -148,21 +148,20 @@ void RgfxReplyReader::deliver(const void *message, uint32_t size)
+ 
+ uint64_t RgfxReplyReader::addEventListener(uint64_t obj_id, EventHandler handler)
+ {
++	auto shared = std::make_shared<const EventHandler>(std::move(handler));
+ 	RgfxEventSignalled unheard = {};
+ 	uint64_t token = 0;
+ 	{
+ 		std::lock_guard<std::mutex> guard(m_lock);
+ 		token = m_nextToken++;
++		m_eventListeners[token] = EventListener{ obj_id, shared };
+ 		auto it = m_unheardSignals.find(obj_id);
+-		if (it == m_unheardSignals.end()) {
+-			m_eventListeners[token] = EventListener{ obj_id, std::move(handler) };
++		if (it == m_unheardSignals.end())
+ 			return token;
+-		}
+-		m_eventListeners[token] = EventListener{ obj_id, handler };
+ 		unheard = it->second;
+ 		m_unheardSignals.erase(it);
+ 	}
+-	handler(unheard);
++	(*shared)(unheard);
+ 	return token;
+ }
+ 
+@@ -197,17 +196,18 @@ void RgfxReplyReader::setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room)
+ 	m_room = std::move(room);
+ }
+ 
+-std::vector<RgfxReplyReader::EventHandler> RgfxReplyReader::listenersOf(uint64_t obj_id)
++std::vector<std::shared_ptr<const RgfxReplyReader::EventHandler>>
++RgfxReplyReader::listenersOf(uint64_t obj_id)
+ {
+ 	// In registration order: the tokens rise with each registration.
+-	std::vector<std::pair<uint64_t, EventHandler>> found;
++	std::vector<std::pair<uint64_t, std::shared_ptr<const EventHandler>>> found;
+ 	for (const auto &entry : m_eventListeners) {
+ 		if (entry.second.obj_id == obj_id)
+ 			found.emplace_back(entry.first, entry.second.handler);
+ 	}
+ 	std::sort(found.begin(), found.end(),
+ 	          [](const auto &a, const auto &b) { return a.first < b.first; });
+-	std::vector<EventHandler> handlers;
++	std::vector<std::shared_ptr<const EventHandler>> handlers;
+ 	for (auto &f : found)
+ 		handlers.push_back(std::move(f.second));
+ 	return handlers;
+@@ -215,7 +215,7 @@ std::vector<RgfxReplyReader::EventHandler> RgfxReplyReader::listenersOf(uint64_t
+ 
+ void RgfxReplyReader::signalled(const RgfxEventSignalled &msg)
+ {
+-	std::vector<EventHandler> handlers;
++	std::vector<std::shared_ptr<const EventHandler>> handlers;
+ 	{
+ 		std::lock_guard<std::mutex> guard(m_lock);
+ 		handlers = listenersOf(msg.obj_id);
+@@ -225,8 +225,8 @@ void RgfxReplyReader::signalled(const RgfxEventSignalled &msg)
+ 				kept.first->second = msg;
+ 		}
+ 	}
+-	for (EventHandler &handler : handlers)
+-		handler(msg);
++	for (const auto &handler : handlers)
++		(*handler)(msg);
+ }
+ 
+ bool RgfxReplyReader::armAndCheck()
+@@ -505,8 +505,8 @@ uint32_t RgfxReplyReader::pump()
+ 						RgfxReplyReader *to = m_eventsTo;
+ 						calls.emplace_back([to, msg]() { to->signalled(msg); });
+ 					} else {
+-						for (EventHandler &handler : listenersOf(msg.obj_id))
+-							calls.emplace_back([handler = std::move(handler), msg]() { handler(msg); });
++						for (auto &handler : listenersOf(msg.obj_id))
++							calls.emplace_back([handler = std::move(handler), msg]() { (*handler)(msg); });
+ 					}
+ 				}
+ 				break;
+diff --git a/guest/bundle/src/RgfxReplyReader.hpp b/guest/bundle/src/RgfxReplyReader.hpp
+index a1819d7110894c91b23af8a6daf0551327a5f76a..3a78165e5952a3ce47502838370aa7ed82cf4000 100644
+--- a/guest/bundle/src/RgfxReplyReader.hpp
++++ b/guest/bundle/src/RgfxReplyReader.hpp
+@@ -279,14 +279,16 @@ private:
+ 	/// holds's read of the ring, with the lock held.
+ 	bool holdsLocked(uint64_t seqno, bool submitted);
+ 
+-	/// One event listener: its obj_id and its handler, kept by token.
++	/// One event listener: its obj_id and its handler, kept by token. The handler is shared, never
++	/// copied: a copy of a shared event's weak reference holds the event for a moment, and may be
++	/// its last hold, whose end takes the lock (removeEventListener).
+ 	struct EventListener {
+ 		uint64_t obj_id;
+-		EventHandler handler;
++		std::shared_ptr<const EventHandler> handler;
+ 	};
+ 
+ 	/// The handlers listening for `obj_id`, in registration order. Called with the lock held.
+-	std::vector<EventHandler> listenersOf(uint64_t obj_id);
++	std::vector<std::shared_ptr<const EventHandler>> listenersOf(uint64_t obj_id);
+ 
+ 	/// Once stopped: adds to `calls` each expected completion's failure (stop), in seqno order,
+ 	/// and lets the scheduled and submitted handlers go; true. False where not stopped.
+diff --git a/guest/bundle/src/RgfxSharedEvent.mm b/guest/bundle/src/RgfxSharedEvent.mm
+index 202c64ee83f1e4ff702e5838f261241bca4ab49a..f8af1ad01f33210b66873119df50388dcfde36da 100644
+--- a/guest/bundle/src/RgfxSharedEvent.mm
++++ b/guest/bundle/src/RgfxSharedEvent.mm
+@@ -75,8 +75,10 @@ RgfxSharedEvent *rgfxEventOfPort(mach_port_t port)
+ 
+ void rgfxForgetPort(mach_port_t port, RgfxSharedEvent *event)
+ {
++	// Let go of outside the lock, which the end of an event takes: it may be another one's last hold.
++	__attribute__((objc_precise_lifetime)) RgfxSharedEvent *named = nil;
+ 	std::lock_guard<std::mutex> hold(gPortsLock);
+-	RgfxSharedEvent *named = [gPorts objectForKey:@(port)];
++	named = [gPorts objectForKey:@(port)];
+ 	if (named == nil || named == event)
+ 		[gPorts removeObjectForKey:@(port)];
+ }
