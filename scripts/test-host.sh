@@ -26,14 +26,9 @@ PREBUILT_TESTS="
   fdownertest
   displaygeometrytest
   displayreleasetest
-<<<<<<< ours
   displaystalltest
   glassperftest
-=======
-  displayrelaytest
-  statusmemtest
   fsynctest
->>>>>>> theirs
   gpuperftest
   iokittest
   isacompattest

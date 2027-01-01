@@ -3159,11 +3159,7 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-<<<<<<< ours
-  if (fd == g_epoll || fd == g_inotify) return true;
-=======
-  if (fd == g_epoll || fd == g_epoll_sync) return true;
->>>>>>> theirs
+  if (fd == g_epoll || fd == g_inotify || fd == g_epoll_sync) return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
