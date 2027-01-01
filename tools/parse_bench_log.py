@@ -14,6 +14,11 @@ import re
 import statistics
 import sys
 
+PRESENT_DIR = Path(__file__).resolve().parents[1] / "gpu" / "perf"
+if str(PRESENT_DIR) not in sys.path:
+    sys.path.insert(0, str(PRESENT_DIR))
+import present as sf_present  # noqa: E402
+
 DISPLAY_RE = re.compile(
     r"the display: (\d+) frames to the app in ([0-9.]+) s "
     r"\((\d+) presents asked, (\d+) released, (\d+) dropped, "
@@ -69,6 +74,12 @@ FRAME_PACE_SUMMARY_RE = re.compile(
     r"frame pace summary: swaps=(\d+) later=\[(\d+),(\d+),(\d+),(\d+)\] "
     r"max_later=(\d+) budget_us=(\d+)"
 )
+CAMERA_PREVIEW_RE = re.compile(
+    r"preview (\d+x\d+): ([0-9.]+) fps, overwrites=(\d+), write=([0-9.]+) ms"
+)
+ENCODER_SUMMARY_RE = re.compile(
+    r"encoded (\d+) frames \(([0-9]+)s avgFps=([0-9.]+) avgKbps=(\d+) idr=(\d+)\)"
+)
 
 CORE_DEGRAD_KEYS = (
     "rt-translations",
@@ -81,6 +92,15 @@ CORE_DEGRAD_KEYS = (
     "rt-textures-most",
     "rt-texture-block-sparse-blocks-most",
     "rt-texture-block-sparse-bytes-most",
+    "rt-cache-lookup-ns",
+    "rt-render-content-make-ns",
+    "rt-surface-pages-answer-ns",
+    "rt-fills-cache-view-cpu-ns",
+    "rt-downloads-cache-view-cpu-ns",
+    "rt-commit-to-scheduled-ns",
+    "rt-inline-discards",
+    "rt-inline-discard-rej-vertex",
+    "rt-inline-discard-rej-pass",
 )
 MEM_KEY_RE = re.compile(r"(live|held|pool-bytes|memory|bytes-most)")
 
@@ -122,6 +142,7 @@ def parse_gpu_log(path, min_frames=10):
         "error": err,
         "empty": False,
         "fps_values": [],
+        "fps_active_values": [],
         "dropped": 0,
         "waits_for_release": 0,
         "max_held": 0,
@@ -185,7 +206,10 @@ def parse_gpu_log(path, min_frames=10):
             if held > result["max_held"]:
                 result["max_held"] = held
             if frames >= min_frames and secs > 0:
-                result["fps_values"].append(frames / secs)
+                fps_val = frames / secs
+                result["fps_values"].append(fps_val)
+                if frames >= 30:
+                    result["fps_active_values"].append(fps_val)
             elif frames > 0:
                 result["low_frame_windows"] += 1
         elif m := PRESENTATION_BACKEND_RE.search(line):
@@ -263,6 +287,7 @@ def parse_gpu_log(path, min_frames=10):
             result["precompile_seen"] = True
 
     result["fps"] = summarize(result["fps_values"])
+    result["fps_active"] = summarize(result["fps_active_values"])
     result["stp"] = summarize(result["stp_values"])
     result["pipeline_cache_hit_rate"] = pipeline_cache_hit_rate(result["degradation"])
     result["cache_mode"] = classify_cache_mode(
@@ -349,6 +374,102 @@ def parse_ikernel_log(path):
         result["frame_pace_later"] = per_swap_later
         result["frame_pace_max_later"] = per_swap_max_later
 
+    return result
+
+
+def parse_logcat_log(path):
+    text, err = _read_text(path)
+    result = {
+        "path": str(path),
+        "error": err,
+        "empty": False,
+        "display_link": {
+            "windows": 0,
+            "skipped": 0,
+            "late": 0,
+            "superseded": 0,
+            "unlatched": 0,
+            "secs": 0.0,
+        },
+        "camera_preview": [],
+        "encoder_sessions": [],
+    }
+    if err is not None:
+        return result
+    if not text.strip():
+        result["empty"] = True
+        return result
+
+    for line in text.splitlines():
+        if m := DISPLAY_LINK_SKIP_RE.search(line):
+            dl = result["display_link"]
+            dl["windows"] += 1
+            dl["skipped"] += int(m[1])
+            dl["late"] += int(m[2])
+            dl["superseded"] += int(m[3])
+            dl["unlatched"] += int(m[4])
+            dl["secs"] += float(m[5])
+        elif m := CAMERA_PREVIEW_RE.search(line):
+            result["camera_preview"].append(
+                {
+                    "size": m[1],
+                    "fps": float(m[2]),
+                    "overwrites": int(m[3]),
+                    "write_ms": float(m[4]),
+                }
+            )
+        elif m := ENCODER_SUMMARY_RE.search(line):
+            result["encoder_sessions"].append(
+                {
+                    "frames": int(m[1]),
+                    "secs": int(m[2]),
+                    "avg_fps": float(m[3]),
+                    "avg_kbps": int(m[4]),
+                    "idr": int(m[5]),
+                }
+            )
+    return result
+
+
+def parse_sf_latency(path):
+    text, err = _read_text(path)
+    result = {
+        "path": str(path),
+        "error": err,
+        "empty": False,
+        "period_ns": None,
+        "frames": 0,
+        "span_s": 0.0,
+        "fps": None,
+        "gap_med_ms": None,
+        "gap_p95_ms": None,
+        "gap_p99_ms": None,
+        "gap_max_ms": None,
+        "over_2x": 0,
+        "over_33ms": 0,
+    }
+    if err is not None:
+        return result
+    if not text.strip():
+        result["empty"] = True
+        return result
+    try:
+        period, times = sf_present.frames(text.splitlines())
+    except ValueError as exc:
+        result["error"] = f"invalid latency data: {exc}"
+        return result
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    span_s = (times[-1] - times[0]) / 1e9 if len(times) >= 2 else 0.0
+    result["period_ns"] = period
+    result["frames"] = len(times)
+    result["span_s"] = span_s
+    result["fps"] = (len(gaps) / span_s) if span_s > 0 else None
+    result["gap_med_ms"] = statistics.median(gaps) / 1e6
+    result["gap_p95_ms"] = percentile(gaps, 95) / 1e6
+    result["gap_p99_ms"] = percentile(gaps, 99) / 1e6
+    result["gap_max_ms"] = max(gaps) / 1e6
+    result["over_2x"] = sum(1 for g in gaps if g > 2 * period)
+    result["over_33ms"] = sum(1 for g in gaps if g > 33_000_000)
     return result
 
 
@@ -478,7 +599,7 @@ def _fmt_pct_delta(base_val, cand_val):
     return f"{pct:+.1f}%"
 
 
-def format_single_report(gpu, ikernel=None):
+def format_single_report(gpu, ikernel=None, logcat=None, sf=None):
     lines = [f"gpu-host: {gpu['path']}"]
     if gpu["error"]:
         lines.append(f"  {gpu['error']}")
@@ -499,6 +620,12 @@ def format_single_report(gpu, ikernel=None):
         else:
             lines.append(
                 f"  FPS (N>=10): no qualifying windows (total display lines: {gpu['display_windows_all']}){low_note}"
+            )
+        fps_act = gpu.get("fps_active")
+        if fps_act:
+            lines.append(
+                f"  FPS active (N>=30): count={fps_act['count']} med={fps_act['median']:.1f} "
+                f"p5={fps_act['p5']:.1f} p95={fps_act['p95']:.1f} max={fps_act['max']:.1f}"
             )
         lines.append(
             f"  Display totals: dropped={gpu['dropped']} "
@@ -639,6 +766,58 @@ def format_single_report(gpu, ikernel=None):
             else:
                 lines.append("  FramePace lines: none")
 
+    if logcat is not None:
+        lines.append(f"logcat: {logcat['path']}")
+        if logcat["error"]:
+            lines.append(f"  {logcat['error']}")
+        elif logcat["empty"]:
+            lines.append("  empty log (no data)")
+        else:
+            dl = logcat["display_link"]
+            if dl["windows"] and not gpu["display_link"]["windows"]:
+                lines.append(
+                    f"  Display link: skipped={dl['skipped']} "
+                    f"(late={dl['late']}, superseded={dl['superseded']}) "
+                    f"unlatched={dl['unlatched']} in {dl['secs']:.2f} s"
+                )
+            elif dl["windows"]:
+                lines.append(
+                    f"  Display link (logcat): skipped={dl['skipped']} "
+                    f"(late={dl['late']}, superseded={dl['superseded']}) "
+                    f"unlatched={dl['unlatched']} in {dl['secs']:.2f} s"
+                )
+            if logcat["camera_preview"]:
+                cp = logcat["camera_preview"]
+                med_fps = statistics.median(x["fps"] for x in cp)
+                tot_ov = sum(x["overwrites"] for x in cp)
+                med_wr = statistics.median(x["write_ms"] for x in cp)
+                lines.append(
+                    f"  Camera preview ({cp[-1]['size']}, n={len(cp)}): "
+                    f"med={med_fps:.1f} fps, overwrites={tot_ov}, med_write={med_wr:.1f} ms"
+                )
+            for enc in logcat["encoder_sessions"]:
+                lines.append(
+                    f"  Camera encoder: frames={enc['frames']} ({enc['secs']}s "
+                    f"avgFps={enc['avg_fps']:.1f} avgKbps={enc['avg_kbps']} idr={enc['idr']})"
+                )
+
+    if sf is not None:
+        lines.append(f"SurfaceFlinger glass: {sf['path']}")
+        if sf["error"]:
+            lines.append(f"  {sf['error']}")
+        elif sf["empty"]:
+            lines.append("  empty log (no data)")
+        else:
+            lines.append(
+                f"  frames={sf['frames']} span={sf['span_s']:.2f} s "
+                f"fps={_fmt_num(sf['fps'], 2)} period={sf['period_ns'] / 1e6:.3f} ms"
+            )
+            lines.append(
+                f"  gaps ms: med={sf['gap_med_ms']:.2f} p95={sf['gap_p95_ms']:.2f} "
+                f"p99={sf['gap_p99_ms']:.2f} max={sf['gap_max_ms']:.2f} "
+                f"over_2x={sf['over_2x']} over_33ms={sf['over_33ms']}"
+            )
+
     return "\n".join(lines)
 
 
@@ -747,6 +926,19 @@ def format_compare_report(base, cand):
             False,
         ),
     ]
+    for key in (
+        "rt-cache-lookup-ns",
+        "rt-render-content-make-ns",
+        "rt-surface-pages-answer-ns",
+        "rt-fills-cache-view-cpu-ns",
+        "rt-downloads-cache-view-cpu-ns",
+        "rt-commit-to-scheduled-ns",
+        "rt-inline-discards",
+        "rt-inline-discard-rej-vertex",
+        "rt-inline-discard-rej-pass",
+    ):
+        if key in base["degradation"] or key in cand["degradation"]:
+            rows.append((key, base["degradation"].get(key), cand["degradation"].get(key), 0, False))
     if base.get("ahb_peak") is not None or cand.get("ahb_peak") is not None:
         rows.append(("ahb_peak", base.get("ahb_peak"), cand.get("ahb_peak"), 0, False))
     if base["m2v_pipe"]["count"] or cand["m2v_pipe"]["count"]:
@@ -788,6 +980,8 @@ def main(argv=None):
     )
     parser.add_argument("log", nargs="?", help="Path to gpu-host.log")
     parser.add_argument("--ikernel", help="Optional path to ikernel.log")
+    parser.add_argument("--logcat", help="Optional path to logcat.log")
+    parser.add_argument("--sf", help="Optional path to SurfaceFlinger --latency capture")
     parser.add_argument(
         "--compare",
         nargs=2,
@@ -797,8 +991,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.compare:
-        if args.log or args.ikernel:
-            parser.error("--compare cannot be combined with positional log or --ikernel")
+        if args.log or args.ikernel or args.logcat or args.sf:
+            parser.error("--compare cannot be combined with positional log, --ikernel, --logcat, or --sf")
         base = parse_gpu_log(args.compare[0])
         cand = parse_gpu_log(args.compare[1])
         print(format_compare_report(base, cand))
@@ -809,7 +1003,9 @@ def main(argv=None):
 
     gpu = parse_gpu_log(args.log)
     ikernel = parse_ikernel_log(args.ikernel) if args.ikernel else None
-    print(format_single_report(gpu, ikernel))
+    logcat = parse_logcat_log(args.logcat) if args.logcat else None
+    sf = parse_sf_latency(args.sf) if args.sf else None
+    print(format_single_report(gpu, ikernel, logcat=logcat, sf=sf))
     return 0
 
 

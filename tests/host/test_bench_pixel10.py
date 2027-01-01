@@ -151,6 +151,40 @@ class BenchPixel10Test(unittest.TestCase):
         self.assertEqual(rc_skip, 0)
         self.assertEqual(calls, ["pull_logs", "force_stop", "pull_logs"])
 
+    def test_profiles_and_logcat_meta(self):
+        layout = bench.load_layout()
+        active_steps = bench.build_steps(layout, profile="active")
+        camera_steps = bench.build_steps(layout, profile="camera")
+        self.assertNotIn("camera", [s["scene"] for s in active_steps])
+        self.assertTrue(all(s["settle"] <= 0.5 for s in active_steps))
+        self.assertEqual([s["name"] for s in camera_steps], ["00_home_reset", "01_camera_open", "02_camera_home"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_log = Path(tmp) / "gpu-host.log"
+            ik_log = Path(tmp) / "ikernel.log"
+            lc_log = Path(tmp) / "logcat.log"
+            gpu_log.write_text("", encoding="utf-8")
+            ik_log.write_text("", encoding="utf-8")
+            lc_log.write_text("", encoding="utf-8")
+            fake_proc = MagicMock(returncode=0, stdout="ok\n", stderr="")
+            with patch.object(bench, "capture_shot"), patch.object(
+                bench, "collect_device_meta", return_value={"battery_pct": 85, "battery_temp_c": 31.2}
+            ), patch.object(
+                bench, "pull_logs", return_value={"gpu-host.log": gpu_log, "ikernel.log": ik_log, "logcat.log": lc_log}
+            ), patch.object(bench, "force_stop_app", return_value=True), patch.object(
+                bench.subprocess, "run", return_value=fake_proc
+            ) as run_mock, contextlib.redirect_stdout(io.StringIO()):
+                rc = bench.run_benchmark(
+                    active_steps, tmp, MagicMock(), duration_s=0.01, profile="active"
+                )
+            self.assertEqual(rc, 0)
+            cmd = run_mock.call_args.args[0]
+            self.assertIn("--logcat", cmd)
+            self.assertIn(str(lc_log), cmd)
+            meta = json.loads((Path(tmp) / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["profile"], "active")
+            self.assertEqual(meta["start"]["battery_pct"], 85)
+
 
 if __name__ == "__main__":
     unittest.main()

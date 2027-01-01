@@ -327,6 +327,44 @@ reims-vgpu: degradation counts: rt-translations 1200, rt-translations-loaded 0, 
             "TRUE_WARM",
         )
 
+    def test_fps_active_logcat_and_sf_latency(self):
+        gpu_log = """\
+the display: 15 frames to the app in 1.00 s (15 presents asked, 15 released, 0 dropped, 0 waits for release, 2 held)
+the display: 60 frames to the app in 1.00 s (60 presents asked, 60 released, 0 dropped, 0 waits for release, 3 held)
+the display: 90 frames to the app in 1.00 s (90 presents asked, 90 released, 0 dropped, 0 waits for release, 4 held)
+reims-vgpu: degradation counts: rt-cache-lookup-ns 208600000, rt-render-content-make-ns 430900000, rt-surface-pages-answer-ns 51100000, rt-inline-discards 120, rt-inline-discard-rej-vertex 50, rt-inline-discard-rej-pass 5
+"""
+        logcat = """\
+01-01 00:00:01.000  100  100 I iDroid  : display link: skipped 2 (late 1, superseded 1), unlatched 3 in 2.00 s
+01-01 00:00:02.000  100  100 I iDroidCamera: preview 1920x1080: 59.4 fps, overwrites=2, write=1.8 ms
+01-01 00:00:03.000  100  100 I iDroidCamera: preview 1920x1080: 60.0 fps, overwrites=0, write=1.5 ms
+01-01 00:00:04.000  100  100 I iDroidEncoder: c2.exynos.h264.encoder encoded 600 frames (10s avgFps=59.9 avgKbps=14200 idr=10)
+"""
+        p = 8333333
+        base_t = 1_000_000_000
+        # Gaps: 1x, 1x, 3x (~25 ms), 5x (~41.7 ms) -> over_2x=2, over_33ms=1
+        stamps = [base_t, base_t + p, base_t + 2 * p, base_t + 5 * p, base_t + 10 * p]
+        sf_text = f"{p}\n" + "\n".join(f"{t} {t} {t - 2_000_000}" for t in stamps) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = self._write(tmp, "gpu.log", gpu_log)
+            lc = self._write(tmp, "logcat.log", logcat)
+            sf = self._write(tmp, "sf.txt", sf_text)
+
+            parsed_gpu = parse_bench_log.parse_gpu_log(gp)
+            self.assertAlmostEqual(parsed_gpu["fps"]["median"], 60.0)
+            self.assertAlmostEqual(parsed_gpu["fps_active"]["median"], 75.0)
+
+            res = self._run(str(gp), "--logcat", str(lc), "--sf", str(sf))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("FPS active (N>=30): count=2 med=75.0", res.stdout)
+            self.assertIn("rt-cache-lookup-ns: 208600000", res.stdout)
+            self.assertIn("rt-surface-pages-answer-ns: 51100000", res.stdout)
+            self.assertIn("Display link: skipped=2 (late=1, superseded=1) unlatched=3 in 2.00 s", res.stdout)
+            self.assertIn("Camera preview (1920x1080, n=2): med=59.7 fps, overwrites=2", res.stdout)
+            self.assertIn("Camera encoder: frames=600 (10s avgFps=59.9 avgKbps=14200 idr=10)", res.stdout)
+            self.assertIn("SurfaceFlinger glass:", res.stdout)
+            self.assertIn("over_2x=2 over_33ms=1", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

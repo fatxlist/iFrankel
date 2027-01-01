@@ -25,6 +25,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -38,9 +39,11 @@ APP_PACKAGE = "dev.idroid.panel"
 DEFAULT_DOWNLOAD_DIR = Path("/storage/emulated/0/Download")
 DEFAULT_SWIPE_HZ = 120.0
 DEFAULT_DURATION_S = 75.0
+CAMERA_DURATION_S = 25.0
 PASSES_DURATION_S = 130.0
 DEFAULT_MIN_DIFF_PCT = 1.5
 TMP_SHOT_PATH = "/data/local/tmp/idroid-bench-shot.png"
+PROFILES = ("full", "active", "camera")
 
 # Normalized (0..1) gesture layout calibrated for Pixel 10 iOS 27.2.1 Home Screen (1080x2424).
 # Override any field via --layout path/to/layout.json.
@@ -97,13 +100,39 @@ def _swipe_op(spec, repeat=1):
     }
 
 
-def build_steps(layout):
-    """Build the ordered 17-step benchmark cycle covering all 6 scenes."""
+def build_steps(layout, profile="full"):
+    """Build benchmark steps for profile: 'full' (17 steps), 'active', or 'camera'."""
+    if profile not in PROFILES:
+        raise ValueError(f"unknown profile {profile!r}; expected one of {PROFILES}")
     pages = max(1, int(layout["home_pages"]))
     sx, sy = layout["settings_icon"]
     cx, cy = layout["camera_icon"]
     home_s = float(layout["home_settle"])
-    return [
+    if profile == "camera":
+        return [
+            {
+                "name": "00_home_reset",
+                "scene": "home",
+                "actions": [{"op": "key", "key": "home", "repeat": 2, "pause": 0.3}],
+                "settle": 0.4,
+                "expect_change": False,
+            },
+            {
+                "name": "01_camera_open",
+                "scene": "camera",
+                "actions": [{"op": "tap", "at": [float(cx), float(cy)]}],
+                "settle": max(2.2, float(layout["camera_settle"])),
+                "expect_change": True,
+            },
+            {
+                "name": "02_camera_home",
+                "scene": "camera",
+                "actions": [{"op": "key", "key": "home", "repeat": 1, "pause": 0.0}],
+                "settle": 0.4,
+                "expect_change": True,
+            },
+        ]
+    steps = [
         {
             "name": "00_home_reset",
             "scene": "home",
@@ -210,6 +239,12 @@ def build_steps(layout):
             "settle": home_s,
             "expect_change": True,
         },
+    ]
+    if profile == "active":
+        for step in steps:
+            step["settle"] = 0.2 if step["name"] != "11_settings_open" else 0.5
+        return steps
+    steps.extend([
         {
             "name": "15_camera_open",
             "scene": "camera",
@@ -224,7 +259,8 @@ def build_steps(layout):
             "settle": float(layout["camera_home_settle"]),
             "expect_change": True,
         },
-    ]
+    ])
+    return steps
 
 
 def _paeth(a, b, c):
@@ -496,14 +532,14 @@ def capture_shot(dst_path, shot_mode="screencap", frames=None, transport="auto")
 
 
 def pull_logs(out_dir, transport="auto"):
-    """Copy gpu-host.log, ikernel.log, and logcat -s iDroid:I via /data/local/tmp -> out_dir."""
+    """Copy gpu-host.log, ikernel.log, and logcat via /data/local/tmp -> out_dir."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     shared_out = out if str(out).startswith("/storage/emulated/0/") else DEFAULT_DOWNLOAD_DIR / f"idroid-bench-logs-{int(time.time())}"
     files = [
         ("gpu-host.log", f"run-as {APP_PACKAGE} sh -c 'cat files/gpu-host.log' > /data/local/tmp/idroid-gpu-host.log"),
         ("ikernel.log", f"run-as {APP_PACKAGE} sh -c 'cat files/ikernel.log' > /data/local/tmp/idroid-ikernel.log"),
-        ("logcat.log", "logcat -d -s iDroid:I > /data/local/tmp/idroid-logcat.log"),
+        ("logcat.log", "logcat -d -s iDroid:I iDroidCamera:I iDroidEncoder:I > /data/local/tmp/idroid-logcat.log"),
     ]
     tmp_names = {
         "gpu-host.log": "/data/local/tmp/idroid-gpu-host.log",
@@ -586,6 +622,91 @@ def verify_steps(
     return summary
 
 
+def collect_device_meta(transport="auto"):
+    """Best-effort snapshot of battery %, temperature, and MemAvailable."""
+    meta = {"timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    try:
+        res = shell_cmd(
+            "dumpsys battery | grep -E 'level:|temperature:'; "
+            "grep -m1 MemAvailable /proc/meminfo",
+            transport=transport,
+            timeout=10,
+            check=False,
+        )
+        for line in (res.stdout or "").splitlines():
+            s = line.strip()
+            if s.startswith("level:"):
+                meta["battery_pct"] = int(s.split(":", 1)[1].strip())
+            elif s.startswith("temperature:"):
+                meta["battery_temp_c"] = round(int(s.split(":", 1)[1].strip()) / 10.0, 1)
+            elif s.startswith("MemAvailable:"):
+                parts = s.split()
+                if len(parts) >= 2:
+                    meta["mem_available_kib"] = int(parts[1])
+    except Exception:
+        pass
+    return meta
+
+
+def _find_sf_layer(transport="auto"):
+    res = shell_cmd("dumpsys SurfaceFlinger --list", transport=transport, timeout=10, check=False)
+    candidates = [ln.strip() for ln in (res.stdout or "").splitlines() if APP_PACKAGE in ln]
+    for pref in ("iDroid panel", "SurfaceView", APP_PACKAGE):
+        for ln in candidates:
+            if pref in ln:
+                return ln
+    return candidates[0] if candidates else None
+
+
+class SfLatencySampler:
+    """Polls overlapping `dumpsys SurfaceFlinger --latency` snapshots on a background thread."""
+
+    def __init__(self, out_path, transport="auto", interval_s=0.5):
+        self.out_path = Path(out_path)
+        self.transport = transport
+        self.interval_s = interval_s
+        self.stop_event = threading.Event()
+        self.layer = None
+        self.thread = None
+        self._chunks = []
+
+    def start(self):
+        try:
+            self.layer = _find_sf_layer(self.transport)
+        except Exception:
+            self.layer = None
+        if not self.layer:
+            return False
+        self.thread = threading.Thread(target=self._run, name="sf-latency", daemon=True)
+        self.thread.start()
+        return True
+
+    def _run(self):
+        q_layer = shlex.quote(self.layer)
+        while not self.stop_event.is_set():
+            try:
+                res = shell_cmd(
+                    f"dumpsys SurfaceFlinger --latency {q_layer}",
+                    transport=self.transport,
+                    timeout=10,
+                    check=False,
+                )
+                if res.returncode == 0 and (res.stdout or "").strip():
+                    self._chunks.append(res.stdout.strip() + "\n")
+            except Exception:
+                pass
+            self.stop_event.wait(self.interval_s)
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+        if self._chunks:
+            self.out_path.write_text("".join(self._chunks), encoding="utf-8")
+            return self.out_path
+        return None
+
+
 def run_benchmark(
     steps,
     out_dir,
@@ -598,24 +719,70 @@ def run_benchmark(
     no_logs=False,
     compare_path=None,
     force_stop=True,
+    profile="full",
+    sf_latency=False,
 ):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    meta_start = collect_device_meta(transport=transport)
     capture_shot(out / "start.png", shot_mode=shot_mode, frames=frames, transport=transport)
+    sf_sampler = SfLatencySampler(out / "sf_latency.txt", transport=transport) if sf_latency else None
+    sf_path = None
+    if sf_sampler is not None:
+        if sf_sampler.start():
+            print(f"Sampling SurfaceFlinger latency for layer: {sf_sampler.layer}")
+        else:
+            print("WARNING: could not find SurfaceFlinger layer for --sf-latency", file=sys.stderr)
+            sf_sampler = None
     t0 = time.monotonic()
     deadline = t0 + max(1.0, float(duration_s))
     cycles = 0
-    while time.monotonic() < deadline:
-        for step in steps:
-            if time.monotonic() >= deadline:
-                break
-            run_step_actions(sock, step, swipe_hz=swipe_hz)
-            if step["settle"] > 0:
-                time.sleep(step["settle"])
-        cycles += 1
+    try:
+        if profile == "camera" and len(steps) == 3:
+            run_step_actions(sock, steps[0], swipe_hz=swipe_hz)
+            if steps[0]["settle"] > 0:
+                time.sleep(steps[0]["settle"])
+            run_step_actions(sock, steps[1], swipe_hz=swipe_hz)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            run_step_actions(sock, steps[2], swipe_hz=swipe_hz)
+            if steps[2]["settle"] > 0:
+                time.sleep(steps[2]["settle"])
+            cycles = 1
+        else:
+            while time.monotonic() < deadline:
+                for step in steps:
+                    if time.monotonic() >= deadline:
+                        break
+                    run_step_actions(sock, step, swipe_hz=swipe_hz)
+                    if step["settle"] > 0:
+                        time.sleep(step["settle"])
+                cycles += 1
+    finally:
+        if sf_sampler is not None:
+            sf_path = sf_sampler.stop()
     elapsed = time.monotonic() - t0
+    meta_end = collect_device_meta(transport=transport)
     capture_shot(out / "end.png", shot_mode=shot_mode, frames=frames, transport=transport)
-    print(f"Completed {cycles} cycle(s) in {elapsed:.1f} s (target {duration_s:.1f} s)")
+    (out / "meta.json").write_text(
+        json.dumps(
+            {
+                "profile": profile,
+                "duration_s": duration_s,
+                "elapsed_s": round(elapsed, 2),
+                "cycles": cycles,
+                "swipe_hz": swipe_hz,
+                "sf_layer": sf_sampler.layer if sf_sampler is not None else None,
+                "start": meta_start,
+                "end": meta_end,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"Completed {cycles} cycle(s) [{profile}] in {elapsed:.1f} s (target {duration_s:.1f} s)")
 
     logs = None if no_logs else pull_logs(out, transport=transport)
     if force_stop:
@@ -634,6 +801,10 @@ def run_benchmark(
         cmd.append(str(gpu_log))
         if "ikernel.log" in logs:
             cmd.extend(["--ikernel", str(logs["ikernel.log"])])
+        if "logcat.log" in logs:
+            cmd.extend(["--logcat", str(logs["logcat.log"])])
+        if sf_path is not None and sf_path.is_file():
+            cmd.extend(["--sf", str(sf_path)])
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     report = (res.stdout or "") + (res.stderr or "")
     (out / "report.txt").write_text(report, encoding="utf-8")
@@ -667,6 +838,8 @@ def parse_args(argv):
     mode.add_argument("--dry-run", action="store_true", help="Print steps without connecting to the device.")
     ap.add_argument("--out", help="Output directory for screenshots, logs, and reports.")
     ap.add_argument("--layout", help="Optional JSON file overriding DEFAULT_LAYOUT coordinates/timings.")
+    ap.add_argument("--profile", choices=PROFILES, default="full", help="Benchmark profile: full (default), active, or camera.")
+    ap.add_argument("--sf-latency", action="store_true", help="Sample overlapping dumpsys SurfaceFlinger --latency during --run.")
     ap.add_argument("--swipe-hz", type=float, default=DEFAULT_SWIPE_HZ, help="Swipe touch-move rate (default 120).")
     ap.add_argument("--duration", type=float, default=None, help="Run duration in seconds (default 75, or 130 with --passes).")
     ap.add_argument("--passes", action="store_true", help="Default duration to 130 s for 2nd reims-vgpu passes tick.")
@@ -684,7 +857,7 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     layout = load_layout(args.layout)
-    steps = build_steps(layout)
+    steps = build_steps(layout, profile=args.profile)
     if args.dry_run:
         print_dry_run(steps)
         return 0
@@ -721,7 +894,8 @@ def main(argv=None):
             if not args.no_force_stop:
                 force_stop_app(transport=args.transport)
             return 1 if summary["misses"] else 0
-        duration = args.duration if args.duration is not None else (PASSES_DURATION_S if args.passes else DEFAULT_DURATION_S)
+        default_dur = PASSES_DURATION_S if args.passes else (CAMERA_DURATION_S if args.profile == "camera" else DEFAULT_DURATION_S)
+        duration = args.duration if args.duration is not None else default_dur
         return run_benchmark(
             steps,
             out_dir,
@@ -734,6 +908,8 @@ def main(argv=None):
             no_logs=args.no_logs,
             compare_path=args.compare,
             force_stop=not args.no_force_stop,
+            profile=args.profile,
+            sf_latency=args.sf_latency,
         )
     finally:
         panel._close_socket(sock)
