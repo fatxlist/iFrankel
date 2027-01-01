@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 05:43:36 +0400
+Subject: [PATCH] Runtime: preload each render record's shaders before later
+ records
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs | 56 ++++++++++++++++++++++--
+ 1 file changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 6b3a987607c139349689e74f19f9e00808b2573d..b2a2dceab70944f900539d2eaaa43bb4fd314cc4 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -2464,10 +2464,13 @@ impl Caches {
+         }
+         let work = {
+             let mut preload = lock(&self.preload);
+-            if let Some((content, extended)) = preload.records.pop_front() {
+-                Work::Record(content, extended)
+-            } else if let Some(key) = preload.translations.pop_front() {
++            // The manifest is in first-use order. A record alone cannot serve a draw:
++            // load the stages it names before reading a later record. Still yield to
++            // writes and active pipeline creation between individual files.
++            if let Some(key) = preload.translations.pop_front() {
+                 Work::Translation(key)
++            } else if let Some((content, extended)) = preload.records.pop_front() {
++                Work::Record(content, extended)
+             } else {
+                 self.preload_pending.store(false, Relaxed);
+                 Work::Done
+@@ -3615,6 +3618,53 @@ fn preload_populates_hot_record_and_queues_referenced_translations() {
+     let _ = fs::remove_dir_all(&dir);
+ }
+ 
++#[test]
++fn preload_decodes_a_shared_shader_before_reading_the_next_record() {
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-preload-order-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let _ = fs::remove_dir_all(&dir);
++    let counters = Counters::new();
++    let caches = Caches::new(Some(&dir), DEFAULT_CAP, &counters);
++    let store = caches.store.as_ref().expect("store");
++    let vertex = [1u8; 32];
++    let lowerings = Lowerings {
++        vertex: Some(vertex),
++        fragment: None,
++        bare: None,
++    };
++    assert!(store.put(&Caches::translation_file(&vertex), b"first vertex"));
++    for byte in 0..=220u8 {
++        let content = [byte; 32];
++        assert!(store.put(
++            &Caches::record_file(&content, false),
++            &record_bytes(&content, &lowerings),
++        ));
++        caches.note_hot_record((content, false));
++    }
++    caches.flush_hot_manifest();
++    caches.join_removal();
++
++    let next = Caches::new(Some(&dir), DEFAULT_CAP, &counters);
++    next.prepare_preload();
++    let mut steps = 0;
++    let mut decoded = Vec::new();
++    while next.has_preload() {
++        steps += 1;
++        next.preload_one_with(|bytes, _| {
++            assert_eq!(bytes, b"first vertex");
++            decoded.push(steps);
++            None
++        });
++    }
++    // One read per turn. A shared vertex is decoded just once, on the second turn.
++    assert_eq!(decoded, [2]);
++    next.join_removal();
++    let _ = fs::remove_dir_all(&dir);
++}
++
+ #[test]
+ fn pipe_log_cap_and_retired_merge_flags() {
+     let c = Caches::new(None, 1000, &Counters::new());
