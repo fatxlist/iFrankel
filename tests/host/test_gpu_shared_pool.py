@@ -142,9 +142,8 @@ int g_region_fd = -1;
 uint64_t g_client = 0, g_key = 0;
 uint32_t g_generation = 0;
 std::map<uint64_t, uint64_t> g_blocks;
-struct PoolBlock { uint64_t va; uint64_t size; bool watched = false; };
+struct PoolBlock { uint64_t va; uint64_t size; };
 std::map<uint64_t, PoolBlock> g_pool_blocks;
-std::map<uint64_t, PoolBlock> g_region_watched_blocks;
 std::vector<int> g_pending_pool_fds;
 uint64_t g_window = 0;
 int g_opens = 0;
@@ -400,7 +399,6 @@ int main() {
                 "void pool_watch_reset_locked(",
                 "void pool_watch_destroy_object_locked(",
                 "void pool_watch_note_texture_locked(",
-                "void pool_watch_note_region_range_locked(",
                 "void pool_watch_note_message_locked(",
                 "bool handle_pool_write_fault(",
                 "bool prepare_write(",
@@ -490,17 +488,12 @@ inline void shm_rpc_pause() {
 
 namespace gpu {
 constexpr uint32_t kRgfxCmdObjectDestroy = 513;
-constexpr uint32_t kRgfxCmdHeapOverHostMemory = 515;
-constexpr uint32_t kRgfxCmdBufferOverHostMemory = 517;
 constexpr uint32_t kRgfxCmdBufferAtOffset = 518;
 constexpr uint32_t kRgfxCmdTextureFromBuffer = 520;
 constexpr uint32_t kRgfxCmdLinearTextureFromBuffer = 539;
 constexpr uint32_t kRgfxCmdHeapOverPool = 572;
 constexpr uint32_t kRgfxMsgHeaderSize = 16;
 constexpr uint32_t kRgfxObjectDestroySize = 24;
-constexpr uint32_t kRgfxHeapOverHostMemorySize = 56;
-constexpr uint32_t kRgfxBufferOverHostMemorySize = 56;
-constexpr uint64_t kRgfxHeapPageSize = 16384;
 constexpr uint32_t kRgfxBufferAtOffsetSize = 56;
 constexpr uint32_t kRgfxHeapOverPoolSize = 56;
 constexpr uint32_t kRgfxTextureFromBufferMinSize = 104;
@@ -508,7 +501,6 @@ constexpr uint32_t kRgfxLinearTextureFromBufferMinSize = 112;
 
 struct PoolBlock { uint64_t va; uint64_t size; bool watched = false; };
 std::map<uint64_t, PoolBlock> g_pool_blocks;
-std::map<uint64_t, PoolBlock> g_region_watched_blocks;
 
 constexpr size_t kMaxWatchBlocks = 256;
 constexpr uint8_t kPoolWatchMaxFaults = 4;
@@ -957,67 +949,6 @@ int main() {
   }
 
   pool_watch_reset_locked(false);
-
-  // Region dma-buf heap/buffer watch (pool disabled): protect -> SIGSEGV -> hysteresis -> destroy.
-  {
-    const uint64_t roff = 0x20000;
-    assert(pool_watch_add_block_locked(roff, va, blk_size));
-    g_region_watched_blocks[roff] = {va, blk_size, true};
-    pool_watch_set_rpc_locked(rpc);
-    uint8_t msg[kRgfxBufferOverHostMemorySize] = {};
-    uint32_t ty = kRgfxCmdBufferOverHostMemory; memcpy(msg, &ty, 4);
-    uint64_t bid = 301, r_off = roff, blen = hp;
-    uint32_t opts = 0;  // MTLStorageModeShared
-    memcpy(msg + 16, &bid, 8);
-    memcpy(msg + 32, &r_off, 8);
-    memcpy(msg + 40, &blen, 8);
-    memcpy(msg + 48, &opts, 4);
-    pool_watch_note_message_locked(msg, sizeof msg);
-
-    // Managed buffer (storageMode == 1) must be ignored.
-    uint64_t mbid = 302, moff = roff + hp;
-    uint32_t mopts = 1u << 4;
-    memcpy(msg + 16, &mbid, 8);
-    memcpy(msg + 32, &moff, 8);
-    memcpy(msg + 48, &mopts, 4);
-    pool_watch_note_message_locked(msg, sizeof msg);
-    assert(g_pool_textures.find(mbid) == g_pool_textures.end());
-
-    pool_watch_flush_pending_locked();
-    const uint32_t pr = static_cast<uint32_t>(roff >> 12);
-    assert(((rpc->pool_prot[pr >> 6].load() >> (pr & 63)) & 1) == 1);
-    *reinterpret_cast<volatile uint32_t*>(va) = 0x12345678u;
-    assert(((rpc->pool_prot[pr >> 6].load() >> (pr & 63)) & 1) == 0);
-    assert(((rpc->pool_dirty[pr >> 6].load() >> (pr & 63)) & 1) == 1);
-
-    // After kPoolWatchMaxFaults (4) faults, page stays unprotected.
-    for (int f = 1; f < kPoolWatchMaxFaults; ++f) {
-      pool_watch_flush_pending_locked();
-      *reinterpret_cast<volatile uint32_t*>(va) = static_cast<uint32_t>(0x100 + f);
-    }
-    pool_watch_flush_pending_locked();
-    assert(((rpc->pool_prot[pr >> 6].load() >> (pr & 63)) & 1) == 0);
-
-    // HEAP_OVER_HOST_MEMORY on page 2 is protected and released on destroy.
-    uint8_t hmsg[kRgfxHeapOverHostMemorySize] = {};
-    ty = kRgfxCmdHeapOverHostMemory; memcpy(hmsg, &ty, 4);
-    uint64_t hid = 303, hoff = roff + hp * 2, hsz = hp;
-    memcpy(hmsg + 16, &hid, 8);
-    memcpy(hmsg + 32, &hoff, 8);
-    memcpy(hmsg + 40, &hsz, 8);
-    memcpy(hmsg + 48, &opts, 4);
-    pool_watch_note_message_locked(hmsg, sizeof hmsg);
-    pool_watch_flush_pending_locked();
-    const uint32_t ph = static_cast<uint32_t>(hoff >> 12);
-    assert(((rpc->pool_prot[ph >> 6].load() >> (ph & 63)) & 1) == 1);
-    destroy_obj(bid);
-    destroy_obj(hid);
-    assert(((rpc->pool_prot[ph >> 6].load() >> (ph & 63)) & 1) == 0);
-    pool_watch_remove_block_locked(roff, true);
-    g_region_watched_blocks.clear();
-  }
-
-  pool_watch_reset_locked(false);
   munmap(rpc, sizeof(idroid::gpulink::ShmRpcWatch));
   munmap(mem, blk_size);
   printf("pool watch ok\n");
@@ -1071,7 +1002,6 @@ struct Client {
 
 struct Host {
   uint64_t pool_base_ = 0x100000000ull;
-  uint64_t pool_len_ = 0x40000000ull;
   static constexpr uint64_t kPoolWatchSliceBytes = 64ull << 10;
   static constexpr uint32_t kPoolWatchSlices =
       static_cast<uint32_t>(gpulink::kPoolWatchMaxBytes / kPoolWatchSliceBytes);
@@ -1121,23 +1051,6 @@ int main() {
   host.clear_pool_watch_range(64ull << 10, 64ull << 10);
   uint32_t n3 = Host::on_pool_watch_sync(&host, host.pool_base_, mask_ab, 1, runs, 8);
   assert(n3 == 1);
-  assert(runs[0] == (16ull << 12) && runs[1] == (32ull << 12));
-
-  // Region watch mode (pool_len_ == 0): bit 0 == 1 marks cleared protected dirty pages,
-  // bit 0 == 0 marks unprotected or unowned pages.
-  host.pool_len_ = 0;
-  host.pool_base_ = 0;
-  rpc_a.pool_prot[0].store(0xFFFFull);
-  rpc_a.pool_dirty[0].store(1ull << 2);  // page 2 dirty & protected -> cleared, bit 0 == 1
-  host.set_pool_watch_range(cb, 64ull << 10, 64ull << 10);
-  rpc_b.pool_prot[0].store(0);  // slice 1 unprotected -> bit 0 == 0
-  uint32_t nr = Host::on_pool_watch_sync(&host, 0, mask_ab, 1, runs, 8);
-  assert(nr == 2);
-  assert(runs[0] == ((2ull << 12) | 1ull) && runs[1] == (3ull << 12));
-  assert(runs[2] == (16ull << 12) && runs[3] == (32ull << 12));
-  assert(rpc_a.pool_dirty[0].load() == 0);
-  uint32_t nr2 = Host::on_pool_watch_sync(&host, 0, mask_ab, 1, runs, 8);
-  assert(nr2 == 1);
   assert(runs[0] == (16ull << 12) && runs[1] == (32ull << 12));
   printf("host 64k slice sync ok\n");
   return 0;

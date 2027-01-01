@@ -2250,7 +2250,6 @@ class Host {
       }
     }
     if (dmabuf_fd >= 0) {
-      if (pool_len_ == 0) clear_pool_watch_range(offset, blk_bytes);
       rvg_unregister_dmabuf(const_cast<uint8_t*>(region_) + offset, blk_bytes);
       mmap(const_cast<uint8_t*>(region_) + offset, blk_bytes, PROT_READ | PROT_WRITE,
            MAP_SHARED | MAP_FIXED, region_fd_, static_cast<off_t>(offset));
@@ -2568,7 +2567,6 @@ class Host {
               }
               const int dup_fd = fcntl(static_cast<int>(a.fd), F_DUPFD_CLOEXEC, 0);
               if (dup_fd >= 0) {
-                if (pool_len_ == 0) set_pool_watch_range(c, offset, bytes);
                 *pass_fd = dup_fd;
                 if (close_pass_fd) *close_pass_fd = true;
               } else {
@@ -5751,13 +5749,7 @@ class Host {
     std::vector<std::pair<uint64_t, uint64_t>> owned;
     {
       std::lock_guard<std::mutex> hold(lock_);
-      if (pool_len_ > 0) {
-        owned.assign(c.pool_blocks.begin(), c.pool_blocks.end());
-      } else {
-        for (const auto& [off, len] : c.blocks) {
-          if (dmabuf_blocks_.count(off) != 0) owned.emplace_back(off, len);
-        }
-      }
+      owned.assign(c.pool_blocks.begin(), c.pool_blocks.end());
     }
     std::lock_guard<std::mutex> whold(pool_watch_lock_);
     c.watch_rpc = rpc;
@@ -5806,85 +5798,36 @@ class Host {
                                      uint32_t max_runs) {
     if (!ctx || !page_mask || !word_count || !out_dirty_runs || !max_runs) return 0;
     Host* h = static_cast<Host*>(ctx);
-    const bool in_pool = (h->pool_len_ > 0 && gpa >= h->pool_base_);
-    const bool region_watch = (h->pool_len_ == 0 && gpa < gpulink::kPoolWatchMaxBytes);
-    const uint64_t block_pool_off =
-        in_pool ? (gpa - h->pool_base_) : (region_watch ? gpa : gpulink::kPoolWatchMaxBytes);
+    const bool in_pool = gpa >= h->pool_base_;
+    const uint64_t block_pool_off = in_pool ? (gpa - h->pool_base_) : gpulink::kPoolWatchMaxBytes;
     uint32_t out_n = 0;
     bool in_run = false;
-    uint64_t run_start = 0, run_end = 0, run_tag = 0;
+    uint64_t run_start = 0, run_end = 0;
     auto flush_run = [&]() {
       if (!in_run) return;
       if (out_n < max_runs) {
-        out_dirty_runs[out_n * 2] = run_start | run_tag;
+        out_dirty_runs[out_n * 2] = run_start;
         out_dirty_runs[out_n * 2 + 1] = run_end;
         out_n++;
       } else {
-        out_dirty_runs[(max_runs - 1) * 2] |= run_tag;
         out_dirty_runs[(max_runs - 1) * 2 + 1] = run_end;
       }
       in_run = false;
     };
-    auto emit_range = [&](uint64_t s, uint64_t e, uint64_t tag) {
-      if (in_run && s <= run_end && run_tag == tag) {
+    auto emit_range = [&](uint64_t s, uint64_t e) {
+      if (in_run && s <= run_end) {
         if (e > run_end) run_end = e;
       } else {
         flush_run();
         in_run = true;
         run_start = s;
         run_end = e;
-        run_tag = tag;
       }
     };
     std::lock_guard<std::mutex> whold(h->pool_watch_lock_);
     for (uint32_t w = 0; w < word_count; ++w) {
       const uint64_t mask = page_mask[w];
       if (!mask) continue;
-      if (region_watch) {
-        uint64_t cleared_word = 0, unprot_word = 0;
-        const uint64_t word_off = block_pool_off + (static_cast<uint64_t>(w) << 18);
-        const uint64_t global_word = word_off >> 18;
-        for (uint32_t q = 0; q < 4; ++q) {
-          const uint32_t shift = q * 16u;
-          const uint64_t qmask = mask & (uint64_t{0xFFFF} << shift);
-          if (!qmask) continue;
-          const uint64_t slice = (word_off >> 16) + q;
-          gpulink::ShmRpcWatch* rpc =
-              (global_word < gpulink::kPoolWatchWords && slice < kPoolWatchSlices)
-                  ? h->pool_watch_owner_[slice]
-                  : nullptr;
-          if (rpc) {
-            const uint64_t prot = rpc->pool_prot[global_word].load(std::memory_order_seq_cst);
-            const uint64_t dirty = rpc->pool_dirty[global_word].load(std::memory_order_seq_cst);
-            const uint64_t qcleared = qmask & dirty & prot;
-            const uint64_t qunprot = qmask & ~prot;
-            if (qcleared) {
-              rpc->pool_dirty[global_word].fetch_and(~qcleared, std::memory_order_seq_cst);
-              const uint64_t prot_after =
-                  rpc->pool_prot[global_word].load(std::memory_order_seq_cst);
-              const uint64_t raced = qcleared & ~prot_after;
-              if (raced) rpc->pool_dirty[global_word].fetch_or(raced, std::memory_order_seq_cst);
-            }
-            cleared_word |= qcleared;
-            unprot_word |= qunprot;
-          } else {
-            unprot_word |= qmask;
-          }
-        }
-        uint64_t rem = cleared_word | unprot_word;
-        while (rem) {
-          const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
-          const uint64_t tag = (cleared_word >> b0) & 1ull;
-          const uint64_t same = (tag ? cleared_word : unprot_word) >> b0;
-          const uint32_t len =
-              (~same == 0) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~same));
-          const uint64_t run_bits = (len == 64u) ? ~uint64_t{0} : (((uint64_t{1} << len) - 1u) << b0);
-          rem &= ~run_bits;
-          const uint64_t p0 = static_cast<uint64_t>(w) * 64u + b0;
-          emit_range(p0 << 12, (p0 + len) << 12, tag);
-        }
-        continue;
-      }
       uint64_t need = 0;
       if (in_pool) {
         const uint64_t word_off = block_pool_off + (static_cast<uint64_t>(w) << 18);
@@ -5919,7 +5862,7 @@ class Host {
         const uint64_t run_bits = (len == 64u) ? ~uint64_t{0} : (((uint64_t{1} << len) - 1u) << b0);
         need &= ~run_bits;
         const uint64_t p0 = static_cast<uint64_t>(w) * 64u + b0;
-        emit_range(p0 << 12, (p0 + len) << 12, 0);
+        emit_range(p0 << 12, (p0 + len) << 12);
       }
     }
     flush_run();
