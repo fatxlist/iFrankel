@@ -130,7 +130,7 @@ The Android app supplies touch input, audio and motion sensor data.
 ## Build from source
 
 For a local build with hardware rendering, use macOS with Xcode and the iOS SDK.
-Set `ANDROID_HOME` and `ANDROID_NDK` for Android SDK Platform 37 and NDK 29.
+Set `ANDROID_HOME` and `ANDROID_NDK` for Android SDK Platform 37 and NDK 30.
 Install the [build tools](docs/building.md) and [GPU prerequisites](gpu/README.md),
 including Go 1.26 or later and the Rust toolchain for `aarch64-linux-android`.
 

@@ -56,7 +56,7 @@ permissions:
 # paths and times differ from runner to runner (gpu/README.md).
 env:
   RVG_COMMITTED_METALLIBS: 1
-  NDK_VERSION: 29.0.14206865
+  NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "macos-15"
 
 jobs:

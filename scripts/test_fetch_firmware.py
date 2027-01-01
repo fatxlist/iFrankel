@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tests for docker/fetch-firmware.py's retry handling."""
+"""Tests for docker/fetch-firmware.py's ZIP planning, cache and retry handling."""
 
 import importlib.util
 import io
@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +30,43 @@ class ShortBodyResponse:
 
     def read(self, size):
         return b""
+
+
+class ZipPlanTest(unittest.TestCase):
+    def plan(self, *entries, reported_size=None):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            for name, data in entries:
+                archive.writestr(name, data)
+        raw = buf.getvalue()
+        requests = []
+
+        def respond(request, timeout):
+            header = request.get_header("Range")
+            if not requests:
+                self.assertEqual(header, f"bytes={max(0, len(raw) - 65536)}-{len(raw) - 1}")
+            requests.append(header)
+            start, end = map(int, header.removeprefix("bytes=").split("-"))
+            response = io.BytesIO(raw[start:end + 1])
+            response.status = 206
+            total = len(raw) if reported_size is None else reported_size
+            response.headers = {"Content-Range": f"bytes {start}-{end}/{total}"}
+            return response
+
+        with patch.object(fetch_firmware.urllib.request, "urlopen", respond):
+            return fetch_firmware.parse_zip_plan(
+                "https://example.invalid/archive.ipsw", {"one": 2, "two": 1}, len(raw)
+            )
+
+    def test_bounded_tail_range(self):
+        for padding in (b"x", b"x" * 65536):
+            with self.subTest(size=len(padding)):
+                plan = self.plan(("other", padding), ("one", b"ab"), ("two", b"x"), reported_size="*")
+                self.assertEqual([m["name"] for m in plan], ["two", "one"])
+
+    def test_tail_must_end_at_reported_size(self):
+        with self.assertRaisesRegex(RuntimeError, "Content-Range"):
+            self.plan(("one", b"ab"), ("two", b"x"), reported_size=1000)
 
 
 class FetchFirmwareTest(unittest.TestCase):
