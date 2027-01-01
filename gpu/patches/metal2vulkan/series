@@ -147,3 +147,4 @@ Runtime-preload-each-render-record-s-shaders-before-.patch
 Runtime-probe-linear-RT-plane-layout-and-honor-verif.patch
 Runtime-raise-private_texture_soft_trim-min_idle-to-.patch
 Runtime-raise-shader-cache-LRU-manifest-caps-to-1024.patch
+Runtime-give-memoryless-scratch-with-ShaderRead-usag.patch
