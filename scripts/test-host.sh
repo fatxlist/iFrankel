@@ -26,8 +26,14 @@ PREBUILT_TESTS="
   fdownertest
   displaygeometrytest
   displayreleasetest
+<<<<<<< ours
   displaystalltest
   glassperftest
+=======
+  displayrelaytest
+  statusmemtest
+  fsynctest
+>>>>>>> theirs
   gpuperftest
   iokittest
   isacompattest
@@ -52,6 +58,7 @@ PREBUILT_TESTS="
   scalertest
   scalertransfertest
   semtest
+  startorderexectest
   sysvsemtest
   sysvshmtest
   stattest
@@ -144,6 +151,8 @@ HOST_TESTS="
   memwarmtest
   readaheadtest
   cputopotest
+  startordertest
+  startorderexectest
   iosurfacetest
   surfaceexittest
   avcseektest
@@ -174,6 +183,7 @@ HOST_TESTS="
   fchmodexttest
   clonecuttest
   semopentest
+  fsynctest
   displayrefreshtest
   displaygatetest
   displayeventstest
@@ -261,7 +271,7 @@ if [ -x "$CXX" ]; then
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net bsd_proc cellular commpage counter cred darwin device_id diskimage fileport fsevents hostlink \
-           identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals \
+           identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals start_order \
            sysv_sem sysv_shm torch vm wifi \
            avc battery bluetooth bluetooth_audio bsd bsd_if bsd_misc bsd_sysctl codesign gpu isa_compat loader mach \
            pacga threads trap; do
@@ -323,7 +333,7 @@ if [ -x "$CXX" ]; then
   link_test loaderheadertest tests/host/loaderheadertest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test memobjtest     -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test memobjtest     -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate,--wrap=process_vm_readv,--wrap=_ZN6idroid2vm10write_heldEm tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjsparsetest tests/host/memobjsparsetest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjsnapshotpintest tests/host/memobjsnapshotpintest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjsharedsnapshottest tests/host/memobjsharedsnapshottest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
@@ -365,6 +375,9 @@ if [ -x "$CXX" ]; then
   link_test memwarmtest    tests/host/memwarmtest.cpp
   link_test readaheadtest  tests/host/readaheadtest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
+  link_test startordertest tests/host/startordertest.cpp
+  link_syscall_test startorderexectest -Wl,--wrap=_ZN6idroid9diskimage9plan_execEPKcPKS2_RNS0_11ExecRequestE \
+    -Wl,--wrap=sched_getaffinity,--wrap=sched_setaffinity,--wrap=nanosleep
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test surfaceexittest -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/surfaceexittest.cpp "$OBJ/iosurface.o" "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o" "$OBJ/sysv_shm.o"
   link_test avcseektest     tests/host/avcseektest.cpp
@@ -396,6 +409,7 @@ if [ -x "$CXX" ]; then
   link_test clonecuttest   -Wl,--wrap=lseek,--wrap=ioctl tests/host/clonecuttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test statusmemtest  tests/host/statusmemtest.cpp
   link_test semopentest    tests/host/semopentest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_syscall_test fsynctest -Wl,--wrap=fsync,--wrap=fdatasync
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaystalltest tests/host/displaystalltest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
@@ -542,7 +556,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate tests/host/memobjtest.cpp kernel/memobj.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjtest
+    -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate,--wrap=process_vm_readv,--wrap=_ZN6idroid2vm10write_heldEm tests/host/memobjtest.cpp kernel/memobj.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/identitytest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -645,6 +659,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/cputopotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -pthread -fno-exceptions -fno-rtti \
     tests/host/cputopotest.cpp -o build/host/cputopotest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/startordertest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/startordertest.cpp -o build/host/startordertest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \

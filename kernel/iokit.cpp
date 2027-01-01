@@ -3159,6 +3159,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
              hostlink::kMaxFps, (unsigned long long)fb);
     }
   }
+  if (on_host && hidden) *hidden = false;
   if (on_host) {
     g_host_layer_up.store(true);
   } else if (g_host_layer_up.exchange(false)) {

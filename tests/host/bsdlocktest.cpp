@@ -56,6 +56,8 @@ static void test_leave(bool active) {
 }
 }  // namespace threads
 
+void logf(const char*, ...) {}
+
 namespace proc {
 int32_t guest_pid_of(pid_t host_pid) {
   return host_pid > 0 ? static_cast<int32_t>(host_pid + 1000) : host_pid;
@@ -63,6 +65,7 @@ int32_t guest_pid_of(pid_t host_pid) {
 }  // namespace proc
 
 namespace trap {
+void note_description_lock(int) {}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (g_fail_copy_in || src == 0 || src > UINT64_MAX - n || src >= 0x0000ffffffffffffull) return false;
   memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src)), n);

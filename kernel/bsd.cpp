@@ -85,6 +85,7 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
+#include "waiting_call.h"
 #include "gen/trap_names.inc"
 
 namespace idroid {
@@ -1176,7 +1177,9 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   if (!opening) return Sys::fail(d::EBUSY_);
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
                 : checked_write_open(open_name, lflags, create_mode, creating);
+  if (fd >= 0 && lock) note_description_lock(fd);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
+    note_description_lock(fd);
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
       return Sys::fail(d::err(error));
@@ -1309,6 +1312,46 @@ MappingLock mapped_flock(int fd) {
   return found;
 }
 
+// The files a lock of an open file description was ever taken of, by any process: a bit for each, by
+// inode. Two may share one, which only costs what a lock would.
+constexpr uint32_t kLockedBits = 1u << 15;
+std::atomic<uint32_t>* g_locked_files;
+// As many again behind them: those whose first lock has waited for the processes that had left.
+constexpr uint32_t kLockedWords = kLockedBits / 32;
+
+// Those this process has mapped, by the same bit. More than fit, or one unknown: any.
+constexpr uint32_t kMappedFiles = 64;
+std::atomic<uint16_t> g_mapped_files[kMappedFiles];
+std::atomic<uint32_t> g_mapped_count{0};
+
+int locked_bit(int fd) {
+  struct stat st;
+  if (fstat(fd, &st)) return -1;
+  return static_cast<int>(((st.st_ino ^ st.st_dev * 0x9e3779b97f4a7c15ull) * 0x9e3779b97f4a7c15ull) >> 49);
+}
+
+bool ever_locked(uint32_t bit) {
+  return !g_locked_files || (g_locked_files[bit / 32].load() >> (bit % 32) & 1);
+}
+
+// Whether the file may have a lock that a mapping of this descriptor would keep.
+bool note_mapped_file(int fd) {
+  const int bit = locked_bit(fd);
+  if (bit < 0) {
+    g_mapped_count.store(kMappedFiles + 1);
+    return true;
+  }
+  const uint32_t n = std::min(g_mapped_count.load(), kMappedFiles);
+  bool known = false;
+  for (uint32_t i = 0; i < n && !known; ++i) known = g_mapped_files[i].load(std::memory_order_relaxed) == bit;
+  if (!known) {
+    const uint32_t at = g_mapped_count.fetch_add(1);
+    if (at < kMappedFiles) g_mapped_files[at].store(static_cast<uint16_t>(bit));
+    else g_mapped_count.store(kMappedFiles + 1);
+  }
+  return ever_locked(static_cast<uint32_t>(bit));
+}
+
 struct MapRequest {
   void* addr;
   size_t len;
@@ -1358,8 +1401,8 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
       meta->size = static_cast<int64_t>(st.st_size);
     }
   };
-  MappingLock ownership;
-  {
+  MappingLock ownership = MappingLock::None;
+  if (note_mapped_file(fd)) {
     // Protect the probe slot from guest close/dup2 and fork from allocation
     // through release. Never keep this guard across mmap or clone.
     Hold guard(g_open_lock);
@@ -1708,6 +1751,91 @@ struct WatchedFd : FdWatch {
   WatchedFd& operator=(const WatchedFd&) = delete;
 };
 
+// The calls that wait on a guest's descriptor (waiting_call.h). Their lock is held for moments
+// only, not over a close as fd_slot's is, which can take as long as a socket lingers: a call on
+// a new socket that has the number by then is not to wait for that.
+struct Waits {
+  Lock lock;
+  Wait* list = nullptr;
+  // The close or dup2 under way, one at a time as fd_slot goes by the same stripes: the number
+  // and what it takes from there.
+  struct Change { int fd; dev_t dev; ino_t ino; };
+  const Change* change = nullptr;
+};
+Waits g_waits[std::size(fd_slots)];
+Waits& waits_at(int fd) { return g_waits[static_cast<unsigned>(fd) % std::size(g_waits)]; }
+
+// Holds the slot of a number that is about to be closed or replaced, with no call left that
+// waits on a socket there. A signal can arrive just before the thread enters the host's call,
+// and is then lost, so it is sent until the thread is out of it.
+class EndedCalls {
+ public:
+  explicit EndedCalls(int fd) : EndedCalls(fd, false, -1) {}
+  EndedCalls(int to, int from) : EndedCalls(to, true, from) {}
+  ~EndedCalls() {
+    if (!open_) return;
+    Hold hold(waits_.lock);
+    waits_.change = nullptr;
+    for (Wait* w = waits_.list; w; w = w->next) {
+      if (w->fd != change_.fd || w->gone) continue;
+      if (w->ended) w->spared = true;
+      w->ended = w->out = w->before = false;
+    }
+  }
+  EndedCalls(const EndedCalls&) = delete;
+  EndedCalls& operator=(const EndedCalls&) = delete;
+  // dup2 is to fail with EBADF, whatever has the source's number by now: calls may be left.
+  bool no_source() const { return no_source_; }
+  // The number no longer is what it was, or is about to be closed.
+  void replaced() {
+    if (!open_) return;
+    Hold hold(waits_.lock);
+    for (Wait* w = waits_.list; w; w = w->next)
+      if (w->fd == change_.fd && w->before) w->gone = true;
+  }
+
+ private:
+  EndedCalls(int fd, bool replacing, int from) : slot_(fd_slot(fd)), waits_(waits_at(fd)) {
+    struct stat st;
+    if ((replacing && from == fd) || fstat(fd, &st) != 0) return;
+    open_ = true;
+    change_ = {fd, st.st_dev, st.st_ino};
+    for (int tries = 0;; ++tries) {
+      {
+        Hold hold(waits_.lock);
+        bool any = false;
+        // Only a socket's: a close does not end a read of a file, and a pipe's is left waiting.
+        for (Wait* w = S_ISSOCK(st.st_mode) ? waits_.list : nullptr; w; w = w->next) {
+          // A signal's handler may close what its own thread waits on: that call is not running.
+          if (w->fd != fd || w->out || w->gone || w->tid == shm::tid()) continue;
+          if (!any && replacing && fcntl(from, F_GETFD) < 0) {
+            no_source_ = true;
+            return;
+          }
+          any = true;
+          if (tries == 1000) break;
+          w->ended = true;
+          syscall(SYS_tgkill, getpid(), w->tid, kCancelSignal);
+        }
+        if (!any || tries == 1000) {
+          if (any) logf("ikernel: close: a call on descriptor %d did not end in a second", fd);
+          for (Wait* w = waits_.list; w; w = w->next)
+            if (w->fd == fd) w->before = true;
+          waits_.change = &change_;
+          return;
+        }
+      }
+      const timespec nap{0, tries < 10 ? 50'000 : 1'000'000};
+      nanosleep(&nap, nullptr);
+    }
+  }
+  Hold slot_;
+  Waits& waits_;
+  Waits::Change change_{};
+  bool open_ = false;
+  bool no_source_ = false;
+};
+
 // What XNU has as a vnode behind a descriptor (DTYPE_VNODE): a file, a directory, a device,
 // a FIFO that has a name. Not a pipe, a socket, or what ikernel keeps a host descriptor for.
 bool fd_of_a_file(int fd, const struct stat& st) {
@@ -1865,14 +1993,15 @@ Sys do_fcntl(const uint64_t* a) {
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC
     case 101: { // F_SPECULATIVE_READ
-      // Hints about a file's own reading and writing: of a file only. XNU answers EBADF
-      // for a descriptor that is not open and for one that is no file's (a pipe, a socket).
-      // Regular-file read/cache hints translate to posix_fadvise; sync barriers are no-ops.
+      // Hints about a file's own reading and writing, and the two that write it out: of a
+      // file only. XNU answers EBADF for a descriptor that is not open and for one that is
+      // no file's (a pipe, a socket). Regular-file read/cache hints translate to posix_fadvise.
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd))) return Sys::fail(d::EBADF_);
       // The two that name a range to read ahead are EINVAL of a directory, which has none.
       if ((cmd == 44 || cmd == 101) && S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
+      if (cmd == 51 || cmd == 85) return file_sync(fd, cmd == 85);
       if (S_ISREG(st.st_mode)) {
         auto fadvise_willneed = [fd](uint64_t off, uint64_t n) {
           (void)posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n),
@@ -3019,6 +3148,7 @@ void open_after_fork(bool child) {
     g_fork_had_in_flight_cloexec = g_in_flight_cloexec_opens.exchange(0, std::memory_order_relaxed) > 0;
     for (int fd : g_pending_opens) close(fd);
     g_pending_opens.clear();
+    g_record_locked = false;  // a child has none of its parent's
     if (g_collector_fd >= 0) {
       close(g_collector_fd);
       g_collector_fd = -1;
@@ -3180,17 +3310,67 @@ void reset_sync_after_fork() {
 void reset_fd_slots_after_fork() {
   for (auto& slot : fd_slots) new (&slot) Lock();
   for (auto& list : fd_watches) list = nullptr;  // other threads' stacks: gone
+  for (auto& waits : g_waits) new (&waits) Waits();
+}
+
+void enter_wait(Wait& w) {
+  Waits& waits = waits_at(w.fd);
+  for (;;) {
+    {
+      Hold hold(waits.lock);
+      // What is being closed or replaced right now is not waited on any more. The host gives the
+      // number away before it lets a socket linger, so this is over as soon.
+      const Waits::Change* change = waits.change;
+      struct stat st;
+      if (!change || change->fd != w.fd || fstat(w.fd, &st) != 0 || st.st_dev != change->dev ||
+          st.st_ino != change->ino) {
+        w.next = waits.list;
+        waits.list = &w;
+        return;
+      }
+    }
+    const timespec nap{0, 50'000};
+    nanosleep(&nap, nullptr);
+  }
+}
+
+void leave_wait(Wait& w) {
+  Waits& waits = waits_at(w.fd);
+  Hold hold(waits.lock);
+  Wait** at = &waits.list;
+  while (*at != &w) at = &(*at)->next;
+  *at = w.next;
+}
+
+Interrupted interrupted(Wait& w) {
+  for (;;) {
+    {
+      Hold hold(waits_at(w.fd).lock);
+      if (!w.ended) {
+        // A signal of the guest's own is handled once the call has returned.
+        ThreadHost* th = current_thread();
+        if (!w.spared || thread_ending() || (th && guest_signal_has_pending(th))) return Interrupted::ByOther;
+        w.spared = false;
+        return Interrupted::GoOn;
+      }
+      if (w.gone) return Interrupted::Gone;
+      w.out = true;
+    }
+    const timespec nap{0, 50'000};
+    nanosleep(&nap, nullptr);
+  }
 }
 
 Lock& guest_slot(int fd) { return fd_slot(fd); }
 
 int close_guest_slot(int fd) {
   if (gpu::is_host_pidfd(fd)) { errno = EBADF; return -1; }
-  Hold guard(fd_slot(fd));
+  EndedCalls guard(fd);
   // A route subscription follows the socket, so its identity is taken while the descriptor
   // still names it.
   const int64_t route_id = net_route_socket_id ? net_route_socket_id(fd) : 0;
   fd_replaced(fd);
+  guard.replaced();
   const uint64_t gen = exec_fd_gen(fd);
   const int result = change_fd(fd, [&] { return close(fd); });
   if (result == 0 && gen) forget_exec_fd(fd, gen);
@@ -3200,7 +3380,8 @@ int close_guest_slot(int fd) {
 
 int replace_guest_slot(int from, int to, int flags) {
   if (gpu::is_host_pidfd(from) || gpu::is_host_pidfd(to)) { errno = EBADF; return -1; }
-  Hold guard(fd_slot(to));
+  EndedCalls guard(to, from);
+  if (guard.no_source()) { errno = EBADF; return -1; }
   const int64_t route_id = net_route_socket_id ? net_route_socket_id(to) : 0;
   if (!flags) {
     const uint64_t gen = from != to ? exec_fd_gen(to) : 0;
@@ -3208,6 +3389,7 @@ int replace_guest_slot(int from, int to, int flags) {
     if (route_id && route_socket_closed) route_socket_closed(route_id);
     if (result >= 0 && from != to) {
       fd_replaced(to);
+      guard.replaced();
       if (gen) forget_exec_fd(to, gen);
     }
     return result;
@@ -3220,7 +3402,10 @@ int replace_guest_slot(int from, int to, int flags) {
   }
   int result = change_fd(to, [&] { return dup3(from, to, flags); });
   if (route_id && route_socket_closed) route_socket_closed(route_id);
-  if (result >= 0) fd_replaced(to);
+  if (result >= 0) {
+    fd_replaced(to);
+    guard.replaced();
+  }
   {
     Hold hold(g_pipe_exec_lock);
     std::erase(g_pending_pipe_dups, to);
@@ -3345,6 +3530,64 @@ void reconcile_exec_fds_after_fork() {
   }
   close(dir);
   if (failed) reconcile_exec_fds_fallback();
+}
+
+int open_file_list() {
+  int dir;
+  do dir = open("/proc/self/fd", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  while (dir < 0 && errno == EINTR);
+  if (dir < 0) return -1;
+  const int spare = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+  close(spare < 0 ? dir : spare);
+  return spare < 0 ? -1 : dir;
+}
+
+bool close_all_files(int dir) {
+  alignas(dirent) char entries[4096];
+  long len;
+  while ((len = syscall(SYS_getdents64, dir, entries, sizeof entries)) > 0 || (len < 0 && errno == EINTR)) {
+    for (long pos = 0; pos < len;) {
+      auto* e = reinterpret_cast<dirent*>(entries + pos);
+      pos += e->d_reclen;
+      const int fd = atoi(e->d_name);
+      if (e->d_name[0] == '.' || fd == dir) continue;
+      // The host does not wait for a socket that lingers at a process's end, as it does in close.
+      struct linger l{};
+      socklen_t size = sizeof l;
+      if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &l, &size) && l.l_onoff && l.l_linger > 0) {
+        close(dir);
+        return false;
+      }
+      close(fd);
+    }
+  }
+  close(dir);
+  return len == 0;
+}
+
+void init_locked_files() { g_locked_files = shm::make<std::atomic<uint32_t>>(2 * kLockedWords); }
+
+void note_description_lock(int fd) {
+  const int bit = locked_bit(fd);
+  if (bit < 0 || !g_locked_files) return;
+  const uint32_t mask = 1u << (bit % 32);
+  std::atomic<uint32_t>& waited = g_locked_files[kLockedWords + bit / 32];
+  if (waited.load() & mask) return;
+  // The first of this file: a process that left before may still have it mapped in the host. Another
+  // caller meanwhile waits as well.
+  g_locked_files[bit / 32].fetch_or(mask);
+  proc::wait_for_leaving();
+  waited.fetch_or(mask);
+}
+
+void forget_mapped_files() { g_mapped_count.store(0); }
+
+bool may_hold_mapped_lock() {
+  const uint32_t n = g_mapped_count.load();
+  if (n > kMappedFiles) return true;
+  for (uint32_t i = 0; i < n; ++i)
+    if (ever_locked(g_mapped_files[i].load())) return true;
+  return false;
 }
 
 void close_exec_pipes() {
@@ -3618,7 +3861,9 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
 
 [[noreturn]] void do_exit(int status) {
   ILOG(kTrap, "exit(%d)", status);
+  const int32_t pid = proc::self_pid();
   proc::on_exit(status << 8);
+  proc::leave(pid);
   _exit(status);
 }
 
@@ -3677,6 +3922,58 @@ static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
     return memcmp(p + 8, kV6Lo, 16) == 0 || (memcmp(p + 8, kV4Map, 12) == 0 && p[20] == 127);
   }
   return false;
+}
+
+// Darwin backpatches a file even when opened for append. Linux pwrite and
+// pwritev append instead. Never clear O_APPEND on a shared description, even
+// briefly: a concurrent write through a dup must still go to EOF.
+static ssize_t positioned_writev(int fd, const iovec* vec, int count, off_t offset) {
+  // pwritev2 assigns a special meaning to -1 (use and advance the cursor).
+  if (offset < 0) return pwritev(fd, vec, count, offset);
+  constexpr int no_append = 0x20;  // RWF_NOAPPEND, Linux uapi linux/fs.h
+  ssize_t n = syscall(SYS_pwritev2, fd, vec, count, offset, 0, no_append);
+  if (n >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS)) return n;
+
+  // Older Android kernels lack RWF_NOAPPEND. Only reopen writable regular
+  // files, in a private fd table so closing the temporary descriptor cannot
+  // release the guest's POSIX locks. Like map_reopened, keep the source stable.
+  Hold slot(fd_slot(fd));
+  int flags = fcntl(fd, F_GETFL);
+  struct stat st;
+  if (flags < 0 || !(flags & O_APPEND) || (flags & O_ACCMODE) == O_RDONLY ||
+      (flags & O_PATH) || fstat(fd, &st) || !S_ISREG(st.st_mode))
+    return pwritev(fd, vec, count, offset);
+
+  struct Request {
+    int source, mode;
+    const iovec* vec;
+    int count;
+    off_t offset;
+    ssize_t result;
+    char path[64];
+  } request{fd, O_WRONLY | (flags & (O_SYNC | O_DIRECT)), vec, count, offset, -1, {}};
+  path::format_proc_self_fd(request.path, sizeof request.path, fd);
+  auto run = [](void* arg) -> int {
+    auto& r = *static_cast<Request*>(arg);
+    close(r.source == 0 ? 1 : 0);
+    int tmp = open(r.path, r.mode | O_CLOEXEC);
+    if (tmp < 0) return errno;
+    r.result = pwritev(tmp, r.vec, r.count, r.offset);
+    return r.result < 0 ? errno : 0;
+  };
+  alignas(16) char stack[16384];
+  int pid = proc::clone_helper(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+  if (pid < 0) return -1;
+  int status, waited;
+  do waited = proc::wait_helper(pid, &status); while (waited < 0 && errno == EINTR);
+  if (waited < 0) return -1;
+  if (request.result < 0) errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
+  return request.result;
+}
+
+static ssize_t positioned_write(int fd, void* buf, size_t len, off_t offset) {
+  const iovec vec{buf, len};
+  return positioned_writev(fd, &vec, 1, offset);
 }
 
 // Count successful guest file I/O (virtual disk) and IPv4/IPv6 socket transfers,
@@ -3793,6 +4090,20 @@ static int sendfile_push(SendFile& f, iovec* iov, int count) {
   }
 }
 
+// XNU's read and write do not look at the buffer when the length is 0: a zero-length
+// iovec is skipped before the address is checked, and copyio returns before the copy.
+// Linux read(2) and write(2) still return EFAULT when that pointer is outside the
+// address space. A zero-length call therefore uses this byte, which the host can name,
+// and the descriptor checks still run.
+static void* unexamined_io_buf() {
+  static char byte;
+  return &byte;
+}
+
+static void* io_buf(uint64_t addr, size_t len) {
+  return len ? gp<void>(addr) : unexamined_io_buf();
+}
+
 // Copy and validate a guest iovec array into host storage before passing it to host I/O.
 // Returns 0 on success, or a Darwin errno (EINVAL_ / EFAULT_).
 static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count) {
@@ -3801,6 +4112,7 @@ static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count
   for (int i = 0; i < count; ++i) {
     uint64_t base = reinterpret_cast<uint64_t>(out[i].iov_base);
     if (out[i].iov_len && !vm::range_in_guest(base, out[i].iov_len)) return d::EFAULT_;
+    if (!out[i].iov_len) out[i].iov_base = unexamined_io_buf();
   }
   return 0;
 }
@@ -4004,14 +4316,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       if (const uint64_t watcher = fsevents::watcher(fd)) return read_watcher(watcher, fd, a[1], a[2], copy_out);
       memobj::prepare_write(a[1], a[2]);
+      void* buf = io_buf(a[1], a[2]);
       auto do_read = [&] {
         return pthread_cancel::use_cancel_syscall()
                    ? static_cast<ssize_t>(pthread_cancel::raw_or_cancel(
-                         SYS_read, fd, static_cast<long>(a[1]), static_cast<long>(a[2])))
-                   : read(fd, gp<void>(a[1]), a[2]);
+                         SYS_read, fd, reinterpret_cast<long>(buf), static_cast<long>(a[2])))
+                   : read(fd, buf, a[2]);
       };
-      ssize_t r = do_read();
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = do_read();
+      WaitingCall call(fd);
+      ssize_t r;
+      do {
+        r = do_read();
+        if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2])) r = do_read();
+      } while (call.again(r));
       return transfer(a[0], false, host(r));
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
@@ -4020,8 +4337,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (g_carplay && stale_carplay_socket(fd)) return Sys::fail(d::err(ENETUNREACH));
       bool guarded = n == B_guarded_write_np;
       const uint64_t* args = a + (guarded ? 2 : 1);  // skip guard*
-      void* buf = gp<void>(args[0]);
       size_t len = args[1];
+      void* buf = io_buf(args[0], len);
       bool dgram = local_dgram(fd);
       if (dgram && net_route_fd(fd)) return net_route_write(fd, args[0], len);
       if (dgram && net_ctl_fd(fd)) {
@@ -4073,14 +4390,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_pread: case B_pread_nocancel: {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       memobj::prepare_write(a[1], a[2]);
-      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+      void* buf = io_buf(a[1], a[2]);
+      ssize_t r = pread(static_cast<int>(a[0]), buf, a[2], static_cast<off_t>(a[3]));
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
+        r = pread(static_cast<int>(a[0]), buf, a[2], static_cast<off_t>(a[3]));
       return transfer(a[0], false, host(r));
     }
     case B_pwrite: case B_pwrite_nocancel:
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
-      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]))));
+      return transfer(a[0], true, host(positioned_write(static_cast<int>(a[0]), io_buf(a[1], a[2]), a[2], static_cast<off_t>(a[3]))));
     case B_preadv: case B_preadv_nocancel: {
       int cnt = static_cast<int>(a[2]);
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
@@ -4102,12 +4420,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
-      return transfer(a[0], true, host(pwritev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]))));
+      return transfer(a[0], true, host(positioned_writev(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]))));
     }
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_pwrite_np:
       if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
-      return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
+      return transfer(a[0], true, host(positioned_write(static_cast<int>(a[0]), io_buf(a[2], a[3]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
       const int fd = static_cast<int>(a[0]);
       int cnt = static_cast<int>(a[2]);
@@ -4124,13 +4442,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                          SYS_readv, fd, reinterpret_cast<long>(iovs), cnt))
                    : readv(fd, iovs, cnt);
       };
-      ssize_t r = do_readv();
-      if (r < 0 && errno == EFAULT) {
-        bool hit = false;
-        for (int i = 0; i < cnt; ++i)
-          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
-        if (hit) r = do_readv();
-      }
+      WaitingCall call(fd);
+      ssize_t r;
+      do {
+        r = do_readv();
+        if (r < 0 && errno == EFAULT) {
+          bool hit = false;
+          for (int i = 0; i < cnt; ++i)
+            hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
+          if (hit) r = do_readv();
+        }
+      } while (call.again(r));
       return transfer(a[0], false, host(r));
     }
     case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
@@ -4774,6 +5096,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint64_t addr = a[0], len = 0;
       if (!vm::mprotect_range(addr, a[1], &len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
+      if (vm::cache_data_protect(addr, len, prot)) return Sys::ok();
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);
       Sys r = host(mprotect(reinterpret_cast<void*>(addr), len, prot));

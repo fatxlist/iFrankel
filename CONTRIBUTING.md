@@ -36,6 +36,7 @@ projects' work, under those projects' licenses:
 | `gpu/patches/`, `gpu/bundle/compat/` | changes to reims-vgpu and metal2vulkan, and what their build uses: `GPL-2.0-or-later OR LGPL-3.0-or-later`, as theirs |
 | `tools/fwprep/aea/` | MIT, its authors' ([its LICENSE](tools/fwprep/aea/LICENSE)) |
 | `tools/fwprep/lzraven/` | a Go port of [liblzraven-rs](https://github.com/GravityLinux/liblzraven-rs)'s decoder, under its license: `GPL-2.0-or-later` |
+| `kernel/gen/unicode_names.inc` | data of the Unicode Character Database: `Unicode-3.0`, Unicode, Inc.'s ([its text](kernel/gen/UNICODE-LICENSE.txt)) |
 
 ## Sign-off (Developer Certificate of Origin)
 
