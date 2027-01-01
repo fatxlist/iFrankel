@@ -42,12 +42,12 @@ PASSES_DURATION_S = 130.0
 DEFAULT_MIN_DIFF_PCT = 1.5
 TMP_SHOT_PATH = "/data/local/tmp/idroid-bench-shot.png"
 
-# Normalized (0..1) gesture layout calibrated for Pixel 10 iOS 27.2.1 Home Screen.
+# Normalized (0..1) gesture layout calibrated for Pixel 10 iOS 27.2.1 Home Screen (1080x2424).
 # Override any field via --layout path/to/layout.json.
 DEFAULT_LAYOUT = {
-    "home_pages": 2,
-    "settings_icon": [0.615, 0.69],
-    "camera_icon": [0.84, 0.22],
+    "home_pages": 1,
+    "settings_icon": [0.857, 0.225],
+    "camera_icon": [0.619, 0.119],
     "widgets_open": {"from": [0.15, 0.50], "to": [0.88, 0.50], "dur": 0.25, "settle": 0.8},
     "widgets_close": {"from": [0.85, 0.50], "to": [0.15, 0.50], "dur": 0.25, "settle": 0.7},
     "home_next": {"from": [0.85, 0.50], "to": [0.15, 0.50], "dur": 0.28, "settle": 0.7},
@@ -56,7 +56,7 @@ DEFAULT_LAYOUT = {
     "app_library_scroll_down": {"from": [0.50, 0.78], "to": [0.50, 0.25], "dur": 0.35, "settle": 0.6},
     "app_library_scroll_up": {"from": [0.50, 0.25], "to": [0.50, 0.78], "dur": 0.35, "settle": 0.6},
     "cc_open": {"from": [0.88, 0.02], "to": [0.88, 0.45], "dur": 0.22, "settle": 0.8},
-    "cc_close": {"from": [0.50, 0.94], "to": [0.50, 0.35], "dur": 0.20, "settle": 0.7},
+    "cc_close_settle": 0.7,
     "settings_scroll_down": {"from": [0.50, 0.78], "to": [0.50, 0.22], "dur": 0.35, "settle": 0.5},
     "settings_scroll_up": {"from": [0.50, 0.22], "to": [0.50, 0.78], "dur": 0.35, "settle": 0.5},
     "settings_settle": 1.4,
@@ -177,8 +177,9 @@ def build_steps(layout):
         {
             "name": "10_cc_close",
             "scene": "cc",
-            "actions": [_swipe_op(layout["cc_close"])],
-            "settle": float(layout["cc_close"]["settle"]),
+            # Swipe-up in the middle switches CC to Media/Now Playing on iOS 27; key home dismisses cleanly.
+            "actions": [{"op": "key", "key": "home", "repeat": 1, "pause": 0.0}],
+            "settle": float(layout["cc_close_settle"]),
             "expect_change": True,
         },
         {
@@ -372,7 +373,7 @@ def enable_panel_port(port=27042, transport="auto"):
     return 0
 
 
-def check_foreground(transport="auto"):
+def ensure_foreground(transport="auto", bring_to_front=True):
     res = shell_cmd(
         "dumpsys activity activities | grep -a topResumedActivity",
         transport=transport,
@@ -380,10 +381,29 @@ def check_foreground(transport="auto"):
         check=False,
     )
     out = (res.stdout or "").strip()
-    if f"{APP_PACKAGE}/" not in out:
-        print(f"WARNING: {APP_PACKAGE} does not appear foreground ({out or 'empty'})", file=sys.stderr)
-        return False
-    return True
+    if f"{APP_PACKAGE}/" in out:
+        return True
+    if bring_to_front:
+        shell_cmd(
+            f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+            f"-n {APP_PACKAGE}/.MainActivity --activity-reorder-to-front",
+            transport=transport,
+            timeout=15,
+            check=False,
+        )
+        time.sleep(1.2)
+        res2 = shell_cmd(
+            "dumpsys activity activities | grep -a topResumedActivity",
+            transport=transport,
+            timeout=15,
+            check=False,
+        )
+        out2 = (res2.stdout or "").strip()
+        if f"{APP_PACKAGE}/" in out2:
+            return True
+        out = out2 or out
+    print(f"WARNING: {APP_PACKAGE} does not appear foreground ({out or 'empty'})", file=sys.stderr)
+    return False
 
 
 def _send_key(sock, name, hold_s=0.08):
@@ -642,6 +662,7 @@ def parse_args(argv):
     ap.add_argument("--transport", choices=("auto", "rish", "adb"), default="auto")
     ap.add_argument("--compare", help="Baseline gpu-host.log for parse_bench_log.py --compare.")
     ap.add_argument("--no-logs", action="store_true", help="Skip pulling logs after --run.")
+    ap.add_argument("--no-bring-to-front", action="store_true", help="Do not launch iDroid to foreground before running.")
     ap.add_argument("--port", type=int, default=None, help="Override IDROID_PANEL_PORT (default 27042).")
     return ap.parse_args(argv)
 
@@ -663,7 +684,7 @@ def main(argv=None):
     else:
         out_dir = Path(args.out)
 
-    check_foreground(transport=args.transport)
+    ensure_foreground(transport=args.transport, bring_to_front=not args.no_bring_to_front)
     sock = socket.create_connection(("127.0.0.1", port), timeout=10)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     frames = None
