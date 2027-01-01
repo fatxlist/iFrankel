@@ -99,7 +99,7 @@ class PanelArgumentsTest(unittest.TestCase):
         self.assertEqual(panel.swipe_steps(0.001, 120), 2)
 
     def test_swipe_120hz_uses_monotonic_deadlines(self):
-        clock = iter([10.0, 10.0, 10.012, 10.030])
+        clock = iter([10.0, 10.0, 10.012, 10.030, 10.031])
         with patch.object(panel, "touch") as touch, patch.object(
             panel.socket, "create_connection"
         ), patch.object(panel, "Frames") as frames, patch.object(
