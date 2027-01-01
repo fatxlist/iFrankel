@@ -171,6 +171,7 @@ final class CameraLink implements Closeable {
     private Size configuredRequestPreview;
     private int reconfigureAttempts;
     private ImageReader reader;
+    private Runnable closeReadyPreview;
     private ImageReader stillReader;
     private CameraCaptureSession session;
     private Integer cameraRotation;
@@ -179,7 +180,7 @@ final class CameraLink implements Closeable {
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
     /** CONTROL_AE_TARGET_FPS_RANGE for preview/video requests, or null for default. */
-    private android.util.Range<Integer> targetFpsRange;
+    private volatile android.util.Range<Integer> targetFpsRange;
     private int lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
     private int lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
     private CameraFlash.SceneMeta lastSceneMeta;
@@ -347,9 +348,13 @@ final class CameraLink implements Closeable {
                     // apply the camera's 60 fps rate only to encoder connections from the same
                     // process that owns a live 60 fps-capable camera stream.
                     if (mode == VideoEncoderLink.MODE_CAMERA_AVC && !paused && current != null
-                            && current.peerPid == peerPid && current.supportsHighFps) {
+                            && current.peerPid == peerPid) {
                         FpsRequest req = current.requestedFps;
-                        if (req != null && req.max == 60) cameraRate = 60;
+                        android.util.Range<Integer> liveRange = targetFpsRange;
+                        cameraRate = CameraSelection.cameraEncoderRate(
+                                current.supportsHighFps,
+                                req != null ? req.max : 0,
+                                liveRange != null ? liveRange.getUpper() : 0);
                     }
                 }
                 try { VideoEncoderLink.serve(socket, mode, cameraRate); }
@@ -1712,10 +1717,17 @@ final class CameraLink implements Closeable {
         return requestChanged || reconfigureAttempts < 3;
     }
 
+    private void closePendingPreview() {
+        Runnable close = closeReadyPreview;
+        closeReadyPreview = null;
+        if (close != null) close.run();
+    }
+
     private void reconfigureSession(Client client) {
         reconfigureAttempts++;
         sessionGeneration++;
         if (session != null) { session.close(); session = null; }
+        closePendingPreview();
         if (reader != null) { reader.close(); reader = null; }
         if (stillReader != null) { stillReader.close(); stillReader = null; }
         activeOutput = null;
@@ -1893,6 +1905,7 @@ final class CameraLink implements Closeable {
             Size fallbackPreview = displayPreviewSize(activity, activeSource.sizes);
             if (fallbackPreview != null && (fallbackPreview.getWidth() != reader.getWidth()
                     || fallbackPreview.getHeight() != reader.getHeight())) {
+                closePendingPreview();
                 reader.close();
                 reader = makeReader(fallbackPreview, 0);
                 steppedDown = true;
@@ -2048,13 +2061,14 @@ final class CameraLink implements Closeable {
         CameraYuv yuv = new CameraYuv(width, height, rotation);
         final int readerGeneration = generation;
         final int readerSessionGen = sessionGeneration;
-        // acquireLatestImage needs two free slots in addition to the waiting preview.
-        int maxImages = tag == 1 ? 2 : 3;
+        // acquireLatestImage needs free slots alongside the waiting preview and deferred readyImage.
+        int maxImages = tag == 1 ? 2 : 4;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
-        images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+        ImageReader.OnImageAvailableListener listener = new ImageReader.OnImageAvailableListener() {
             private final Runnable drain = () -> onImageAvailable(images);
             private int inFlightSlot = -1;
             private int readySlot = -1;
+            private Image readyImage;
             private Client readyClient;
             private OutputStream readyOut;
             private boolean readyIsShot;
@@ -2063,6 +2077,17 @@ final class CameraLink implements Closeable {
             private int statOverwrites;
             private long statWindowStartNs;
             private long statWriteNs;
+
+            void clearReady() {
+                if (readyImage != null) {
+                    readyImage.close();
+                    readyImage = null;
+                }
+                readySlot = -1;
+                readyClient = null;
+                readyOut = null;
+                readyIsShot = false;
+            }
 
             @Override public void onImageAvailable(ImageReader source) {
                 if (readerGeneration != generation || readerSessionGen != sessionGeneration
@@ -2104,8 +2129,19 @@ final class CameraLink implements Closeable {
                             || action == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL) {
                         int slot = 1 - inFlightSlot;
                         boolean isShot = action == CameraFlash.PreviewShotTracker.ACTION_STORE_STILL;
-                        if (readySlot != -1 && !isShot) statOverwrites++;
-                        pack(slot, next, isShot);
+                        if (isShot) {
+                            if (readyImage != null) {
+                                readyImage.close();
+                                readyImage = null;
+                            }
+                            pack(slot, next, true);
+                        } else {
+                            if (readySlot != -1 || readyImage != null) {
+                                if (readyImage != null) readyImage.close();
+                                statOverwrites++;
+                            }
+                            readyImage = next;
+                        }
                         readySlot = slot;
                         readyClient = targetClient;
                         readyOut = targetOut;
@@ -2177,10 +2213,7 @@ final class CameraLink implements Closeable {
                     handler.post(() -> {
                         inFlightSlot = -1;
                         if (readerGeneration != generation || readerSessionGen != sessionGeneration) {
-                            readySlot = -1;
-                            readyClient = null;
-                            readyOut = null;
-                            readyIsShot = false;
+                            clearReady();
                             return;
                         }
                         if (tag == 0) {
@@ -2210,27 +2243,42 @@ final class CameraLink implements Closeable {
                         }
                         if (readySlot != -1) {
                             int nextSlot = readySlot;
+                            Image pendingImg = readyImage;
                             Client rc = readyClient;
                             OutputStream ro = readyOut;
                             boolean shot = readyIsShot;
                             int shotGen = readyShotGen;
+                            readyImage = null;
                             readySlot = -1;
                             readyClient = null;
                             readyOut = null;
                             readyIsShot = false;
                             if (rc == activeClient && current == rc && source == reader && ro != null) {
                                 rc.previewShots.clearPending(shotGen);
-                                if (!shot && !rc.previewShots.awaitingFlash()) {
-                                    Image latest = source.acquireLatestImage();
+                                if (!shot) {
+                                    Image latest = !rc.previewShots.awaitingFlash()
+                                            ? source.acquireLatestImage() : null;
                                     if (latest != null) {
+                                        if (pendingImg != null) {
+                                            pendingImg.close();
+                                            statOverwrites++;
+                                        }
                                         pack(nextSlot, latest, false);
+                                    } else if (pendingImg != null) {
+                                        pack(nextSlot, pendingImg, false);
+                                    } else {
+                                        return;
                                     }
+                                } else if (pendingImg != null) {
+                                    pendingImg.close();
                                 }
                                 dispatch(source, nextSlot, rc, ro, shot);
                                 if (shot && !rc.pendingStillShots.isEmpty()
                                         && !rc.previewShots.isBusyForNextFlash()) {
                                     drainDeferredStillShots(rc);
                                 }
+                            } else if (pendingImg != null) {
+                                pendingImg.close();
                             }
                             return;
                         }
@@ -2242,7 +2290,17 @@ final class CameraLink implements Closeable {
                     });
                 });
             }
-        }, handler);
+        };
+        if (tag == 0) {
+            closeReadyPreview = () -> {
+                try {
+                    java.lang.reflect.Method clear = listener.getClass().getDeclaredMethod("clearReady");
+                    clear.setAccessible(true);
+                    clear.invoke(listener);
+                } catch (ReflectiveOperationException ignored) {}
+            };
+        }
+        images.setOnImageAvailableListener(listener, handler);
         return images;
     }
 
@@ -2635,6 +2693,7 @@ final class CameraLink implements Closeable {
         configuredRequestHighFps = false;
         configuredRequestPreview = null;
         reconfigureAttempts = 0;
+        closePendingPreview();
         if (reader != null) { reader.close(); reader = null; }
         if (stillReader != null) { stillReader.close(); stillReader = null; }
     }

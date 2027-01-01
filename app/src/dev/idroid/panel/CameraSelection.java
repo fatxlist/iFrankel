@@ -253,4 +253,13 @@ final class CameraSelection<T> {
         if (previewMatches && stillMatches) return false;
         return !steppedDown || requestChanged;
     }
+
+    /**
+     * Resolves the AVC encoder frame rate for camera recordings from capability, guest request,
+     * and the live negotiated Camera2 target FPS range upper bound.
+     */
+    static int cameraEncoderRate(boolean supportsHighFps, int requestedMaxFps, int negotiatedFpsUpper) {
+        if (supportsHighFps && requestedMaxFps == 60 && negotiatedFpsUpper >= 60) return 60;
+        return 30;
+    }
 }

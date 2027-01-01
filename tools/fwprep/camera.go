@@ -312,6 +312,15 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 				}
 				if p == "AVCaptureSessionPresetHigh60" {
 					presetMaxFPS = maxFPS
+					if lens.Width >= 1920 && lens.Height >= 1080 {
+						f = "1920x1080"
+						formats[f] = map[string]any{
+							"Width":                1920,
+							"Height":               1080,
+							"CaptureStreamFormat":  format,
+							"MaxFrameRateOverride": maxFPS,
+						}
+					}
 				}
 			}
 			presets[p] = map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": presetMaxFPS}

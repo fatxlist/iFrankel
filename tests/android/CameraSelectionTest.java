@@ -203,6 +203,18 @@ public final class CameraSelectionTest {
             throw new AssertionError("stepped-down dropped still stream must not loop for same request");
         if (!CameraSelection.shouldReconfigureSession(true, true, false, true))
             throw new AssertionError("changing request (e.g. 60->30) must allow reconfigure after step-down");
+
+        // Camera AVC encoder frame rate must agree with capability, request, and live negotiated range.
+        if (CameraSelection.cameraEncoderRate(true, 60, 60) != 60)
+            throw new AssertionError("capable 60/60/60 must select 60 fps encoder rate");
+        if (CameraSelection.cameraEncoderRate(true, 60, 30) != 30)
+            throw new AssertionError("stepped-down 30 fps live range must select 30 fps encoder rate");
+        if (CameraSelection.cameraEncoderRate(true, 30, 60) != 30)
+            throw new AssertionError("30 fps request must select 30 fps encoder rate");
+        if (CameraSelection.cameraEncoderRate(false, 60, 60) != 30)
+            throw new AssertionError("non-high-fps stream must select 30 fps encoder rate");
+        if (CameraSelection.cameraEncoderRate(true, 60, 0) != 30)
+            throw new AssertionError("missing live range must fall back to 30 fps encoder rate");
     }
 
     private static void assertClose(Float actual, float expected, String label) {

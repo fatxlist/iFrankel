@@ -604,8 +604,9 @@ func TestCameraBackARKitFormats(t *testing.T) {
 	}
 	checkARKitFmt(t, backFmts, "1920x1440", 1920, 1440, "4096x3072")
 	backPresets := backMS["AVCaptureSessionPresets"].(map[string]any)
-	if backPresets["AVCaptureSessionPresetHigh60"].(map[string]any)["MaxFrameRate"] != uint64(60) {
-		t.Fatalf("High60 preset MaxFrameRate = %#v, want 60", backPresets["AVCaptureSessionPresetHigh60"])
+	high60 := backPresets["AVCaptureSessionPresetHigh60"].(map[string]any)
+	if high60["MaxFrameRate"] != uint64(60) || high60["DeviceFormat"] != "1920x1080" {
+		t.Fatalf("High60 preset = %#v, want DeviceFormat=1920x1080 MaxFrameRate=60", high60)
 	}
 	if backPresets["AVCaptureSessionPreset1920x1080"].(map[string]any)["MaxFrameRate"] != uint64(30) {
 		t.Fatalf("1080p default preset should stay 30 fps: %#v", backPresets["AVCaptureSessionPreset1920x1080"])
@@ -620,6 +621,23 @@ func TestCameraBackARKitFormats(t *testing.T) {
 	}
 	if frontMS["AVCaptureSessionPresets"].(map[string]any)["AVCaptureSessionPresetHigh60"].(map[string]any)["MaxFrameRate"] != uint64(30) {
 		t.Fatalf("Front High60 preset should stay 30 fps when lens max is 30")
+	}
+
+	// 720p-only 60 fps sensor keeps High60 on 720p30 at 60 fps.
+	out720, err := configureCameraProfile(
+		src60,
+		map[string]cameraLens{
+			"Back Camera": {Width: 1280, Height: 720, MaxFrameRate: 60},
+		},
+		false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs720, _ := decode(out720)
+	high60_720 := devs720["Back Camera"]["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)["AVCaptureSessionPresetHigh60"].(map[string]any)
+	if high60_720["MaxFrameRate"] != uint64(60) || high60_720["DeviceFormat"] != "720p30" {
+		t.Fatalf("720p High60 preset = %#v, want DeviceFormat=720p30 MaxFrameRate=60", high60_720)
 	}
 }
 

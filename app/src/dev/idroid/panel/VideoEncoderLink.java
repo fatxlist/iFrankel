@@ -265,7 +265,7 @@ final class VideoEncoderLink {
                 if (!change.isEmpty()) codec.setParameters(change);
                 in.readFully(pixels);
                 long ptsUs;
-                if (carplay) {
+                if (!screen) {
                     long nowNs = System.nanoTime();
                     long elapsedUs = (frames == 0) ? (1_000_000L / rate) : (nowNs - lastFrameNs) / 1000L;
                     ptsUs = AvcProtocol.nextCarPlayPtsUs(lastPtsUs, elapsedUs);
@@ -321,7 +321,7 @@ final class VideoEncoderLink {
             Log.w(TAG, "Output failed", e);
             try { socket.shutdownInput(); } catch (IOException ignored) {}
         } finally {
-            if (carplay) {
+            if (!screen) {
                 long elapsedMs = Math.max(1L, SystemClock.elapsedRealtime() - startMs);
                 String avgFps = String.format(Locale.US, "%.1f", frames * 1000.0 / elapsedMs);
                 long avgKbps = (totalBytes * 8L) / elapsedMs;
