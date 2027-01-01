@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:06:41 +0400
+Subject: [PATCH] Runtime: raise shader cache LRU/manifest caps to 1024 and
+ preload old generation
+
+---
+ crates/metal2vulkan-runtime/src/cache.rs | 79 ++++++++++++++++++++----
+ 1 file changed, 68 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index b2a2dceab70944f900539d2eaaa43bb4fd314cc4..f4bdf3fdb1a54f0224826c9fe90d262e5b96dcd1 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -726,15 +726,20 @@ impl Store {
+         None
+     }
+ 
+-    /// Reads `file` from the young generation alone without counting a foreground lookup or
++    /// Reads `file` from young, then old, without counting a foreground lookup or
+     /// touching old-generation promotion state; used for background cache preloading.
+-    fn read_young(&self, file: &str) -> Option<Vec<u8>> {
++    fn read_any(&self, file: &str) -> Option<Vec<u8>> {
+         let young = self.young()?;
+-        if self.lacks(young, file) {
+-            return None;
++        for number in [young, young.saturating_sub(1)] {
++            if number == 0 || self.lacks(number, file) {
++                continue;
++            }
++            let path = self.generation(number).join(file);
++            if let Some(bytes) = read_fitting(&path, |_| true).ok().flatten() {
++                return Some(bytes);
++            }
+         }
+-        let path = self.generation(young).join(file);
+-        read_fitting(&path, |_| true).ok().flatten()
++        None
+     }
+ 
+     /// Leaves `file`, of generation `number`, to the reaper ([`Store::tidy`]).
+@@ -1504,11 +1509,11 @@ pub(crate) fn read_extended(bytes: &[u8], digest: &Hash256) -> Option<()> {
+ 
+ /// Bounds for the in-memory LRU caches of decoded `CompiledFunction` artifacts and render content
+ /// `Lowerings` records on `Caches` (only active when an on-disk store is configured).
+-const COMPILED_CACHE_CAP: usize = 512;
+-const HOT_RECORDS_CAP: usize = 1024;
++const COMPILED_CACHE_CAP: usize = 1024;
++const HOT_RECORDS_CAP: usize = 2048;
+ const HOT_MANIFEST_FILE: &str = "hot-renders-v1";
+ const HOT_MANIFEST_MAGIC: &[u8; 8] = b"m2vhot1\0";
+-const HOT_MANIFEST_CAP: usize = 512;
++const HOT_MANIFEST_CAP: usize = 1024;
+ const HOT_MANIFEST_ENTRY_LEN: usize = 33;
+ 
+ #[derive(Default)]
+@@ -2485,7 +2490,7 @@ impl Caches {
+                     None => {
+                         let file = Caches::record_file(&content, extended);
+                         let decoded = store
+-                            .read_young(&file)
++                            .read_any(&file)
+                             .and_then(|bytes| read_record(&bytes, &content));
+                         if let Some(lowerings) = decoded {
+                             lock(&self.hot_records).insert_if_absent((content, extended), lowerings);
+@@ -2513,7 +2518,7 @@ impl Caches {
+                     return;
+                 }
+                 let file = Caches::translation_file(&key);
+-                let Some(bytes) = store.read_young(&file) else {
++                let Some(bytes) = store.read_any(&file) else {
+                     return;
+                 };
+                 if bytes == OBSERVES || REFUSALS.iter().any(|&(_, m)| m == bytes.as_slice()) {
+@@ -3665,6 +3670,58 @@ fn preload_decodes_a_shared_shader_before_reading_the_next_record() {
+     let _ = fs::remove_dir_all(&dir);
+ }
+ 
++#[test]
++fn preload_reads_record_and_translation_from_old_generation() {
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-preload-old-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let _ = fs::remove_dir_all(&dir);
++
++    let content = [0x55u8; 32];
++    let vertex = [0x66u8; 32];
++    let lowerings = Lowerings {
++        vertex: Some(vertex),
++        fragment: None,
++        bare: None,
++    };
++
++    let counters1 = Counters::new();
++    let caches1 = Caches::new(Some(&dir), 1024, &counters1);
++    let store1 = caches1.store.as_ref().expect("store");
++    let rec_file = Caches::record_file(&content, false);
++    let tx_file = Caches::translation_file(&vertex);
++    assert!(store1.put(&rec_file, &record_bytes(&content, &lowerings)));
++    assert!(store1.put(&tx_file, b"old-gen-vertex"));
++    // Rotate young from generation 1 to generation 2 so record and translation sit in old (g1).
++    assert!(store1.put("renders/filler", &vec![0u8; 450]));
++    assert_eq!(store1.young(), Some(2));
++    assert!(!store1.generation(2).join(&rec_file).exists());
++    caches1.note_hot_record((content, false));
++    caches1.flush_hot_manifest();
++    caches1.join_removal();
++
++    let counters2 = Counters::new();
++    let caches2 = Caches::new(Some(&dir), 1024, &counters2);
++    caches2.prepare_preload();
++    let mut decoded = Vec::new();
++    while caches2.has_preload() {
++        caches2.preload_one_with(|bytes, _| {
++            decoded.push(bytes.to_vec());
++            None
++        });
++    }
++    assert_eq!(
++        lock(&caches2.hot_records).peek(&(content, false)),
++        Some(lowerings)
++    );
++    assert_eq!(decoded, [b"old-gen-vertex".to_vec()]);
++    assert_eq!(counters2.metrics().cache_lookup_nanos, 0);
++    caches2.join_removal();
++    let _ = fs::remove_dir_all(&dir);
++}
++
+ #[test]
+ fn pipe_log_cap_and_retired_merge_flags() {
+     let c = Caches::new(None, 1000, &Counters::new());
