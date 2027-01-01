@@ -2054,13 +2054,13 @@ func TestCameraAutoUnpatchesObsoleteStateEntries(t *testing.T) {
 				p.addr, newState[p.addr].Orig, prevState[p.addr].Orig)
 		}
 	}
-	// Stamp must advance to phone-16|camera|u0.5|t5.
+	// Stamp must advance to phone-17|camera|u0.5|t5.
 	stampBytes, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(stampBytes) != "phone-16|camera|u0.5|t5\n" {
-		t.Fatalf("stamp = %q, want %q", stampBytes, "phone-16|camera|u0.5|t5\n")
+	if string(stampBytes) != "phone-17|camera|u0.5|t5\n" {
+		t.Fatalf("stamp = %q, want %q", stampBytes, "phone-17|camera|u0.5|t5\n")
 	}
 
 	// Removing camera-capabilities.json must restore all remaining active patches back to Orig
@@ -2165,7 +2165,7 @@ func TestRefreshCachePatchStampInterruptedInventory(t *testing.T) {
 	if writes != 3 {
 		t.Fatalf("completion-stamp writes = %d, want 3", writes)
 	}
-	if b, err := os.ReadFile(stamp); err != nil || string(b) != "phone-16|camera|t3.2\n" {
+	if b, err := os.ReadFile(stamp); err != nil || string(b) != "phone-17|camera|t3.2\n" {
 		t.Fatalf("recovered A stamp = %q, %v", b, err)
 	}
 }

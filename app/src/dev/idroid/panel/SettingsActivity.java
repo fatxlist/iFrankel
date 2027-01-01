@@ -897,6 +897,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.ipa_history) summaryRes = R.string.ipa_history_detail;
         else if (titleRes == R.string.nav_title) summaryRes = R.string.nav_detail;
         else if (titleRes == R.string.nav_button) summaryRes = R.string.nav_button_detail;
+        else if (titleRes == R.string.nav_home_cores) summaryRes = R.string.nav_home_cores_detail;
         else if (titleRes == R.string.clip_title) summaryRes = R.string.clip_detail;
         else if (titleRes == R.string.net_check) summaryRes = R.string.net_check_detail;
         else if (titleRes == R.string.settings_camera) summaryRes = R.string.settings_camera_detail;
@@ -1226,6 +1227,9 @@ public final class SettingsActivity extends Activity {
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.nav_button,
                         "quick button floating ball 快捷按钮 悬浮球", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.nav_home_cores,
+                        "touch response latency SpringBoard CPU home-cores 滑动 跟手 延迟 大核", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 if (Device.WATCH.installed(this))
                     indexSetting(R.string.companion_alarms,
@@ -1934,6 +1938,9 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.stop_on_remove), getString(R.string.stop_on_remove_detail),
                     prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
                     (button, checked) -> prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked).apply());
+            ui.switchRow(g, getString(R.string.nav_home_cores), getString(R.string.nav_home_cores_detail),
+                    prefs.getBoolean(Kernel.HOME_CORES, false),
+                    (button, checked) -> prefs.edit().putBoolean(Kernel.HOME_CORES, checked).apply());
         }
         if (current == Device.PAD) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);

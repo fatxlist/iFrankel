@@ -63,7 +63,8 @@ final class CameraLink implements Closeable {
     // profile publishes as that geometry, so a larger still would fail the next camera prepare.
     private static final int STILL_MAX_LONG_SIDE = 4096;
     private static final int STILL_MAX_SHORT_SIDE = 3072;
-    private final Activity activity;
+    private final File path;
+    private volatile Activity activity;  // adopt() changes it
     private final HandlerThread thread = new HandlerThread("camera-frames", Process.THREAD_PRIORITY_DISPLAY);
     private final Handler handler;
     private final HandlerThread socketThread = new HandlerThread("camera-socket", Process.THREAD_PRIORITY_DISPLAY);
@@ -246,7 +247,7 @@ final class CameraLink implements Closeable {
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
-        File path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
+        path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();  // only here: as this link closes, the next one's may be there
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
         LocalServerSocket server = null;
@@ -1776,7 +1777,18 @@ final class CameraLink implements Closeable {
                         dimensions.putInt(swap ? src.getHeight() : src.getWidth()).putInt(swap ? src.getWidth() : src.getHeight());
                     OutputStream out = client.socket.getOutputStream();
                     if (client.sentPreview == null) {
-                        out.write(dimensions.array());
+                        // The guest stream has one writer: the sender every frame and
+                        // metadata packet already goes through. Written from here it could
+                        // land inside a frame still queued from an earlier session.
+                        final byte[] handshake = dimensions.array();
+                        sender.post(() -> {
+                            if (current != client || closed) return;
+                            try {
+                                out.write(handshake);
+                            } catch (IOException e) {
+                                disconnect(client.socket);
+                            }
+                        });
                         client.sentCameraId = camera.getId();
                         client.sentPreview = previewSize;
                         client.sentStill = curStill;
@@ -2656,6 +2668,17 @@ final class CameraLink implements Closeable {
         Client client = current;
         Log.i("iDroidCamera", "resumed, " + (client != null ? "iOS connected" : "no stream"));
         if (client != null) startWhenAllowed(client);
+    }
+
+    /**
+     * MainActivity was made again (dark mode, a font size, a language, iOS restarted) and this
+     * link, paused by onStop, goes on in the new one: iOS does not reconnect a stream that is cut.
+     * False if it serves another system or its listener has ended: the caller makes a new one.
+     */
+    synchronized boolean adopt(Activity next) {
+        if (bound == null || !path.equals(new File(Kernel.home(next), "camera.sock"))) return false;
+        activity = next;
+        return true;
     }
 
     private void releaseNow() {

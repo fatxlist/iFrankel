@@ -22,7 +22,6 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * What the first-run guide (SetupActivity) checks, and what it remembers: whether this
@@ -344,11 +343,9 @@ final class Setup {
 
     // ---- words ----
 
-    /** In decimal units, as Android's own storage settings count. */
+    /** In decimal units, as Android's own storage settings count them (ByteSize). */
     static String bytes(long n) {
-        if (n >= 1_000_000_000L) return String.format(Locale.ROOT, "%.1f GB", n / 1e9);
-        if (n >= 1_000_000L) return String.format(Locale.ROOT, "%.0f MB", n / 1e6);
-        return String.format(Locale.ROOT, "%.0f KB", n / 1e3);
+        return ByteSize.bytes(n);
     }
 
     static String duration(Context c, long seconds) {

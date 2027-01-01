@@ -20,7 +20,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v44\n"
+const launchdPruneVersion = "p1-2-v45\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -181,7 +181,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.sosd",
 	"com.apple.communicationtrustd",
 	"com.apple.transparencyd",
-	"com.apple.StatusKitAgent",
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
@@ -389,7 +388,11 @@ var accountServiceLabels = []string{
 //	(pruneLaunchdDocWith leaves out the service apsd would start it by at every boot).
 //	com.apple.itunescloudd: Music asks it for the subscription's status, the library's token
 //	and the store account (com.apple.itunescloud.*). No other job has these services.
+//	com.apple.StatusKitAgent: Messages looks up com.apple.StatusKit.subscribe when opening a
+//	conversation; with it disabled MobileSMS retries without backoff until FrontBoard kills it.
+//	Starts strictly on demand (no RunAtLoad, KeepAlive, or LaunchEvents).
 var launchdReenabledLabels = append([]string{
+	"com.apple.StatusKitAgent",
 	"com.apple.fitcore",
 	"com.apple.itunescloudd",
 	"com.apple.passd",
@@ -755,6 +758,7 @@ var watchDisabledLabels = []string{
 	"com.apple.passd",
 	"com.apple.fitcore",
 	"com.apple.itunescloudd",
+	"com.apple.StatusKitAgent",
 }
 
 // systemProduct reads ProductName and ProductBuildVersion from SystemVersion.plist.

@@ -37,6 +37,8 @@ final class VideoEncoderLink {
     private static final int FLEXIBLE = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
     private final boolean flexible;
     private static final int CARPLAY_FPS = 30;
+    /** How long a session waits for its writer to end once the stream is shut down. */
+    private static final long JOIN_MS = 2000;
     private final MediaCodec codec;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private final int width, height, stride, slice;
@@ -280,10 +282,14 @@ final class VideoEncoderLink {
                 queued.release();
             }
         } finally {
-            // The guest waits for every reply before closing the stream.
+            // The guest waits for every reply before closing the stream. A writer stuck in a write
+            // to a guest that stopped reading cannot be interrupted: the stream is shut down to
+            // end it, and the writer is never waited for beyond JOIN_MS, so a stalled session
+            // cannot hold this thread and its codec for the rest of the process.
+            try { socket.shutdownOutput(); } catch (IOException ignored) { }
             writer.interrupt();
-            try { writer.join(); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            if (!ThreadWait.join(writer, JOIN_MS))
+                Log.w(TAG, "encoder writer still in a write after " + JOIN_MS + " ms");
         }
     }
 

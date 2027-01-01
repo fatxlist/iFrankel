@@ -1608,6 +1608,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() != 2) return true;
             syncTvHold();
         } else {
+            // A new stream can start without an UP or CANCEL ending the previous pinch.
+            if (action == MotionEvent.ACTION_DOWN) zooming = false;
             if (!zooming) {
                 if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() < 2) return false;
                 cancelTouches(true);  // the first finger's touch was iOS's until now: it ends there

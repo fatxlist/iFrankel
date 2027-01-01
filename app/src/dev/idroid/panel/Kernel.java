@@ -32,6 +32,7 @@ final class Kernel {
      * (also its idle pill): --dynamic-island's mode.
      */
     static final String DYNAMIC_ISLAND = "dynamic_island_mode";
+    static final String HOME_CORES = "home_cores";
     /**
      * In the "panel" preferences: SpringBoard graphics and idle-power tweak profile passed via
      * IDROID_SPRINGBOARD_PERF ("off", "scale=0.25", or "scale=0.25,blur=12,glass=light,clock=freeze").
@@ -46,7 +47,7 @@ final class Kernel {
     static volatile BootStats stats;
     private static volatile String activeMacPanelSpec;
     private static volatile File lastMacPanelFile;
-    private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static volatile Process process;  // the first ikernel process (launchd), if this app process started it
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
     private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
@@ -355,6 +356,9 @@ final class Kernel {
                 cmd.add("--dynamic-island");
                 cmd.add(islandMode);
             }
+            // Leave safe mode, custom programs and developer CPU placement alone.
+            if (!safe && program.isEmpty() && !customArgs && panelPrefs.getBoolean(HOME_CORES, false))
+                cmd.add("--home-cores");
         }
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
@@ -580,11 +584,8 @@ final class Kernel {
     static String why(Context c) {
         File log = new File(home(c), "ikernel.log");
         final int tail = 64 * 1024;
-        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(log, "r")) {
-            long from = Math.max(0, f.length() - tail);
-            f.seek(from);
-            byte[] b = new byte[(int) (f.length() - from)];
-            f.readFully(b);
+        try {
+            byte[] b = LogTail.read(log, tail);
             String[] lines = new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n");
             String recent = null;
             for (int i = lines.length - 1; i >= 0; i--) {
@@ -786,12 +787,17 @@ final class Kernel {
             killAll(false, true);
         }
         File home = d.home(c), trash = trash(c);
-        GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
+        // The backfill writes inside root/private/preboot/Cryptexes; moving the root aside while
+        // it still writes would leave it half-moved. If it did not stop, this device's root stays
+        // where it is rather than being renamed under a writer.
+        boolean backfillStopped = GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
+        if (!backfillStopped) Log.w(TAG, "the App cryptex backfill is still writing: leaving this device's root in place");
         trash.mkdirs();
         boolean moved = true;
         for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", SendActivity.PARTS,
                 "mac-apps.new"}) {
             if (d != Device.MAC && name.equals("mac-apps.new")) continue;
+            if (!backfillStopped && name.equals("root")) continue;
             File f = new File(home, name);
             if (!f.exists()) continue;
             File to = new File(trash, d.model + "-" + name + "-" + System.nanoTime());
