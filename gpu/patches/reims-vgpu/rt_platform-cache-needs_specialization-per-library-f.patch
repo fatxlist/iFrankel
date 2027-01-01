@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:51:43 +0400
+Subject: [PATCH] rt_platform: cache needs_specialization per library function
+ and share StageEntries
+
+Stop calling stage.needs_specialization(&Budget::standard(), &StageEntries::default()) on every pipeline create, which re-decoded AIR bitcode from scratch on warm pipeline hits (+682 ms over 101 creates in baseline-3054, +750 ms over 114 creates at 0 translations in cand-3060). Share a bounded StageEntries LRU on RtDevice and cache the bool answer per (RtLibrary, function_name).
+
+Upstream-Status: Inappropriate [iFrankel Pixel 10 optimization]
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/device.rs                 |  8 ++
+ .../src/rt_platform/library.rs                | 77 ++++++++++++++++++-
+ .../src/rt_platform/pipeline.rs               | 19 ++++-
+ .../src/rt_platform/render_pipeline.rs        | 19 ++---
+ 4 files changed, 108 insertions(+), 15 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 9082c76809785b7b56596b26c463e549fc639da6..66846153df4a288bad43515242d46d4d758db0ed 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2745,6 +2745,8 @@ pub struct RtDevice {
+     /// The fills of the stages rt refuses for a compile not in its store (`super::stage`), which
+     /// its encoders' dispatches wait for.
+     stage_fills: Arc<StageFills<StageKey>>,
++    /// Bounded LRU of decoded AIR modules shared across `needs_specialization` probes.
++    spec_entries: metal2vulkan::pipeline::StageEntries,
+ }
+ 
+ /// Where a device's GPU lies on the host, as Vulkan answers it, which the host's video opens its
+@@ -2789,6 +2791,11 @@ impl RtDevice {
+         &self.numbering
+     }
+ 
++    /// Bounded LRU of decoded AIR modules shared across `needs_specialization` probes.
++    pub(super) fn spec_entries(&self) -> &metal2vulkan::pipeline::StageEntries {
++        &self.spec_entries
++    }
++
+     /// Its loss as its command buffers see it (`super::command`'s docs, "What a completed handler
+     /// learns" and "A lost device's line"), which each of them keeps.
+     pub fn loss(&self) -> &Arc<DeviceLoss> {
+@@ -3118,6 +3125,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+         host_gpu,
+         loss,
+         stage_fills,
++        spec_entries: metal2vulkan::pipeline::StageEntries::default(),
+     }))
+ }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/library.rs b/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
+index 1177607759a0d3704e91311ae0c0117cd97508ef..c7794d09e3d2b48f242dbcd86ededc21329330f0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
+@@ -19,12 +19,14 @@
+ //!   `MTLFunctionOptionCompileToBinary` is the function's `precompiled`, which rt checks of a
+ //!   binary function; the other options change nothing rt compiles.
+ 
+-use std::sync::OnceLock;
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use metal2vulkan::error::{DescriptorError, Error as TranslatorError};
+ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+ use metal2vulkan::metal::{DataType, FunctionOptions};
+-use metal2vulkan::pipeline::LinkedFunction;
++use metal2vulkan::pipeline::{LinkedFunction, StageEntries};
++use metal2vulkan::Budget;
+ use metal2vulkan_runtime as rt;
+ 
+ use crate::core::platform::Handle;
+@@ -45,6 +47,8 @@ const SHADERS: &str = "newLibraryWithSource:options:error:";
+ /// `id<MTLLibrary>` on metal2vulkan-runtime: the translator's library.
+ pub struct RtLibrary {
+     rt: rt::Library,
++    /// Cached `needs_specialization` answers keyed by library function name.
++    needs_spec: Arc<Mutex<HashMap<String, bool>>>,
+ }
+ 
+ impl RtLibrary {
+@@ -58,6 +62,7 @@ impl RtLibrary {
+ /// docs).
+ pub struct RtFunction {
+     made: LinkedFunction,
++    needs_spec: Arc<Mutex<HashMap<String, bool>>>,
+ }
+ 
+ impl RtFunction {
+@@ -75,6 +80,32 @@ impl RtFunction {
+         stage
+     }
+ 
++    /// Whether this function declares function constants while unspecialized, cached per
++    /// `(RtLibrary, function_name)` so warm pipeline creates avoid re-decoding AIR bitcode.
++    pub(super) fn needs_specialization(
++        &self,
++        entries: &StageEntries,
++    ) -> Result<bool, TranslatorError> {
++        if self.made.specialized || !self.made.constants.is_empty() {
++            return Ok(false);
++        }
++        let name = self.made.function.info().name;
++        if let Some(&ans) = self
++            .needs_spec
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .get(name)
++        {
++            return Ok(ans);
++        }
++        let ans = self.stage().needs_specialization(&Budget::standard(), entries)?;
++        self.needs_spec
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .insert(name.to_owned(), ans);
++        Ok(ans)
++    }
++
+     /// The name the function answers: its specialized name where it was made with one, else its
+     /// library function's own.
+     pub fn name(&self) -> &str {
+@@ -86,7 +117,10 @@ impl RtFunction {
+ /// `NSError` of bytes the translator reads no metallib of, counted.
+ pub fn new_library(bytes: &[u8]) -> Result<RtObj<RtLibrary>, NsErrorText> {
+     match rt::Library::from_metallib(bytes) {
+-        Ok(rt) => Ok(RtObj::new(RtLibrary { rt })),
++        Ok(rt) => Ok(RtObj::new(RtLibrary {
++            rt,
++            needs_spec: Arc::new(Mutex::new(HashMap::new())),
++        })),
+         Err(error) => {
+             let error = translation(error);
+             super::diag::keep_refused_library(LIBRARY, &error, bytes);
+@@ -106,7 +140,12 @@ pub fn shader_library(
+     }
+     match rt::Library::from_metallib(crate::gpu::shaders::METALLIB) {
+         Ok(rt) => Ok(shaders
+-            .get_or_init(|| RtObj::new(RtLibrary { rt }))
++            .get_or_init(|| {
++                RtObj::new(RtLibrary {
++                    rt,
++                    needs_spec: Arc::new(Mutex::new(HashMap::new())),
++                })
++            })
+             .clone_ref()),
+         Err(error) => Err(rt_refused_error(SHADERS, &translation(error))),
+     }
+@@ -125,6 +164,7 @@ impl RtObj<RtLibrary> {
+         match self.rt.function(name) {
+             Ok(function) => Some(RtObj::new(RtFunction {
+                 made: made(LinkedFunction::new(function)),
++                needs_spec: Arc::clone(&self.needs_spec),
+             })),
+             Err(TranslatorError::InvalidDescriptor(DescriptorError::EntryNotFound { .. })) => None,
+             Err(error) => {
+@@ -254,3 +294,32 @@ fn constant_values(
+     }
+     Some(values)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn needs_specialization_caches_per_library_function() {
++        let lib = new_library(crate::gpu::shaders::METALLIB).expect("shaders metallib");
++        let name = lib.function_names().into_iter().next().expect("shader fn");
++        let f = lib
++            .made("newFunctionWithName:", &name, |f| f)
++            .expect("function");
++        let entries = StageEntries::default();
++        let first = f.needs_specialization(&entries).expect("first probe");
++        assert!(f
++            .needs_spec
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .contains_key(&name));
++        let second = f.needs_specialization(&entries).expect("cached probe");
++        assert_eq!(first, second);
++        let spec = lib
++            .made("newFunctionWithDescriptor:error:", &name, |f| {
++                f.with_specialized(true)
++            })
++            .expect("specialized function");
++        assert!(!spec.needs_specialization(&entries).expect("specialized"));
++    }
++}
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 5c23dae454eb5e9ac5d29d70c6f1c2d9ceeabcd4..4707f7fa0c9eb324b11fa92ffe295f68ba2312dd 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -281,7 +281,7 @@ pub fn of_function(
+     function: &RtObj<RtFunction>,
+ ) -> Result<RtObj<RtComputePipeline>, NsErrorText> {
+     let stage = function.stage();
+-    specialized(WITH_FUNCTION, &stage)?;
++    specialized_function(WITH_FUNCTION, device, function)?;
+     let descriptor = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(stage));
+     make(device, WITH_FUNCTION, &descriptor)
+ }
+@@ -298,7 +298,7 @@ pub fn of_descriptor(
+         library.unreachable()
+     }
+     let mut stage = desc.function.stage();
+-    specialized(WITH_DESCRIPTOR, &stage)?;
++    specialized_function(WITH_DESCRIPTOR, device, desc.function)?;
+     stage.linked = linked_functions(&desc.linked);
+     let mut d = rt::ComputePipelineDescriptor::new(rt::StageSource::Function(stage));
+     if let Some(input) = &desc.stage_input {
+@@ -322,6 +322,21 @@ pub fn of_descriptor(
+ /// whose creation ends the process on Metal. `Err` is the creator's `NSError`, counted: Metal's
+ /// refusal, or the translator's of the function's constants. Neither names the function, whose
+ /// name is the guest's.
++pub(super) fn specialized_function(
++    sel: &'static str,
++    device: &RtDevice,
++    function: &RtFunction,
++) -> Result<(), NsErrorText> {
++    match function.needs_specialization(device.spec_entries()) {
++        Ok(false) => Ok(()),
++        Ok(true) => {
++            let why = "a function that declares function constants was made unspecialized";
++            Err(refused_error_as(sel, RtRefusal::Refused, &why))
++        }
++        Err(error) => Err(rt_refused_error(sel, &translation(error))),
++    }
++}
++
+ pub(super) fn specialized(
+     sel: &'static str,
+     stage: &rt::FunctionDescriptor,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 918ee89f45085c0b250087c2591893d0239c3271..f8286baeb1ce028212a88349f579141e5e4c787c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -73,7 +73,7 @@ use crate::core::trace;
+ use super::device::RtDevice;
+ use super::pipeline::{
+     IMAGEBLOCK_MEMORY_LENGTH, Lease, Taking, dimensions, linked_functions, next_identifier,
+-    specialized, writes, written_slots,
++    specialized_function, writes, written_slots,
+ };
+ use super::state::value;
+ use super::unbuilt::{
+@@ -342,8 +342,8 @@ pub fn of_value(
+     desc: &RenderPipelineDesc<'_, RtPlatform>,
+ ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
+     let (vertex, fragment) = (desc.vertex.stage(), desc.fragment.stage());
+-    specialized(WITH_DESCRIPTOR, &vertex)?;
+-    specialized(WITH_DESCRIPTOR, &fragment)?;
++    specialized_function(WITH_DESCRIPTOR, device, desc.vertex)?;
++    specialized_function(WITH_DESCRIPTOR, device, desc.fragment)?;
+     let mut d = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(vertex));
+     d.fragment = Some(rt::StageSource::Function(fragment));
+     let color0 = ColorAttachmentDesc {
+@@ -363,12 +363,12 @@ pub fn of_descriptor(
+     desc: &FullRenderPipelineDesc<'_, RtPlatform>,
+ ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
+     let mut vertex = desc.vertex.stage();
+-    specialized(WITH_DESCRIPTOR, &vertex)?;
++    specialized_function(WITH_DESCRIPTOR, device, desc.vertex)?;
+     vertex.linked = linked_functions(&desc.vertex_linked);
+     let fragment = match desc.fragment {
+         Some(function) => {
+             let mut fragment = function.stage();
+-            specialized(WITH_DESCRIPTOR, &fragment)?;
++            specialized_function(WITH_DESCRIPTOR, device, function)?;
+             fragment.linked = linked_functions(&desc.fragment_linked);
+             Some(rt::StageSource::Function(fragment))
+         }
+@@ -402,12 +402,12 @@ pub fn of_mesh_descriptor(
+     device: &RtObj<RtDevice>,
+     desc: &FullMeshRenderPipelineDesc<'_, RtPlatform>,
+ ) -> Result<RtObj<RtRenderPipeline>, NsErrorText> {
+-    let mut d = rt::MeshPipelineDescriptor::new(mesh_stage(desc.mesh, &desc.mesh_linked)?);
++    let mut d = rt::MeshPipelineDescriptor::new(mesh_stage(device, desc.mesh, &desc.mesh_linked)?);
+     if let Some(object) = desc.object {
+-        d.object = Some(mesh_stage(object, &desc.object_linked)?);
++        d.object = Some(mesh_stage(device, object, &desc.object_linked)?);
+     }
+     if let Some(fragment) = desc.fragment {
+-        d.fragment = Some(mesh_stage(fragment, &desc.fragment_linked)?);
++        d.fragment = Some(mesh_stage(device, fragment, &desc.fragment_linked)?);
+     }
+     mesh_fields(&mut d, desc).map_err(|why| refused(WITH_MESH_DESCRIPTOR, &why))?;
+     make_mesh(
+@@ -419,11 +419,12 @@ pub fn of_mesh_descriptor(
+ 
+ /// `function` as a stage of a mesh descriptor, with the functions the stage links.
+ fn mesh_stage(
++    device: &RtDevice,
+     function: &RtObj<RtFunction>,
+     linked: &LinkedFunctionsDesc<RtPlatform>,
+ ) -> Result<rt::StageSource, NsErrorText> {
+     let mut stage = function.stage();
+-    specialized(WITH_MESH_DESCRIPTOR, &stage)?;
++    specialized_function(WITH_MESH_DESCRIPTOR, device, function)?;
+     stage.linked = linked_functions(linked);
+     Ok(rt::StageSource::Function(stage))
+ }

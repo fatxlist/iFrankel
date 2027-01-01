@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:51:42 +0400
+Subject: [PATCH] Runtime: raise private_texture_soft_trim min_idle to 1s and
+ warm reserve to 2
+
+In baseline-3054, freeing idle 64 MiB bufferless texture blocks after 100 ms caused +16 under-250ms frees overlapping 99 vkQueueSubmit2 calls (+202.9 ms rt-submit-call-ns-during-frees) and +8 immediate remakes. Raising min_idle to 1 s and warm reserve to 2 stops transient thrashing while keeping the 960 MiB soft trim ceiling and Pass::Short reclaim intact.
+
+Upstream-Status: Inappropriate [iFrankel Pixel 10 optimization]
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 71 +++++++++--------------
+ 1 file changed, 26 insertions(+), 45 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index d9152037ca69df7bede27188edadd5c4d33c987d..bc6c3d9d0b635c21298f3a4b1f12d635be58d1b9 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -149,11 +149,12 @@ const POOL_CRITICAL_MIN_IDLE_NANOS: u64 = 100_000_000;
+ 
+ /// Soft trim ceiling for total `MemoryClass::Private` allocated bytes (BDA + bufferless live +
+ /// bufferless idle): above 960 MiB (safely above the ~832 MiB WebKit live plateau), release
+-/// completely empty (`live == 0`) idle bufferless `64 MiB` texture blocks older than 100 ms,
+-/// always keeping at least 1 warm idle bufferless unit in the pool.
++/// completely empty (`live == 0`) idle bufferless `64 MiB` texture blocks older than 1 s,
++/// always keeping at least 2 warm idle bufferless units in the pool to avoid free/remake thrash
++/// overlapping `vkQueueSubmit2` on PowerVR.
+ const PRIVATE_TOTAL_SOFT_TRIM_BYTES: u64 = 960 << 20;
+-const PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS: u64 = 100_000_000;
+-const PRIVATE_TEXTURE_WARM_RESERVE_UNITS: usize = 1;
++const PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS: u64 = 1_000_000_000;
++const PRIVATE_TEXTURE_WARM_RESERVE_UNITS: usize = 2;
+ 
+ /// Parses `MemAvailable: <KiB> kB` from `/proc/meminfo` content, returning bytes.
+ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
+@@ -3883,9 +3884,9 @@ impl State {
+     /// Soft trim for completely empty (`live == 0`) idle bufferless `Private` unit allocations
+     /// (`!has_buffer()`, i.e. returned `64 MiB` `TextureBlock`s): when total `Private` bytes
+     /// `>= PRIVATE_TOTAL_SOFT_TRIM_BYTES` (`960 MiB`) and more than
+-    /// `PRIVATE_TEXTURE_WARM_RESERVE_UNITS` (`1`) idle bufferless unit exists, returns
++    /// `PRIVATE_TEXTURE_WARM_RESERVE_UNITS` (`2`) idle bufferless units exist, returns
+     /// `Some(Ok(memory))` once the oldest idle bufferless unit has been idle for at least
+-    /// `PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS` (`100 ms`), or `Some(Err(target_ns))` when it will
++    /// `PRIVATE_TEXTURE_TRIM_MIN_IDLE_NANOS` (`1 s`), or `Some(Err(target_ns))` when it will
+     /// become eligible.
+     fn private_texture_soft_trim(&self, now_ns: u64) -> Option<Result<vk::DeviceMemory, u64>> {
+         if self.private_total_bytes() < PRIVATE_TOTAL_SOFT_TRIM_BYTES {
+@@ -6737,31 +6738,31 @@ mod dmabuf_fit_tests {
+         state.push(make_private(19, false, 1, 0));
+         assert_eq!(state.private_total_bytes(), 16 * PRIVATE_ALLOCATION_LEN);
+ 
+-        // At 99 ms idle (< 100 ms): min_idle protects against thrashing and schedules wake at +100 ms.
+-        let now_99ms = Stamp {
+-            at: 1_099_000_000,
++        // At 999 ms idle (< 1 s): min_idle protects against thrashing and schedules wake at +1 s.
++        let now_999ms = Stamp {
++            at: 1_999_000_000,
+             events: 20,
+         };
+         assert_eq!(
+-            state.private_texture_soft_trim(now_99ms.at),
+-            Some(Err(1_100_000_000))
++            state.private_texture_soft_trim(now_999ms.at),
++            Some(Err(2_000_000_000))
+         );
+-        match pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_99ms), None) {
+-            Rule::KeepUntil(wake) => assert_eq!(wake.at, Some(1_100_000_000)),
+-            _ => panic!("must keep idle bufferless block until 100 ms min_idle"),
++        match pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_999ms), None) {
++            Rule::KeepUntil(wake) => assert_eq!(wake.at, Some(2_000_000_000)),
++            _ => panic!("must keep idle bufferless block until 1 s min_idle"),
+         }
+ 
+-        // At 100 ms idle: oldest idle bufferless block (20) is trimmed via Cause::OverBound.
+-        let now_100ms = Stamp {
+-            at: 1_100_000_000,
++        // At 1 s idle: oldest idle bufferless block (20) is trimmed via Cause::OverBound.
++        let now_1s = Stamp {
++            at: 2_000_000_000,
+             events: 20,
+         };
+         assert_eq!(
+-            state.private_texture_soft_trim(now_100ms.at),
++            state.private_texture_soft_trim(now_1s.at),
+             Some(Ok(vk::DeviceMemory::from_raw(20)))
+         );
+         assert!(matches!(
+-            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_100ms), None),
++            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_1s), None),
+             Rule::Free(mem, Cause::OverBound) if mem == vk::DeviceMemory::from_raw(20)
+         ));
+         state
+@@ -6769,35 +6770,15 @@ mod dmabuf_fit_tests {
+             .expect("remove trimmed block 20");
+         assert_eq!(state.private_total_bytes(), 15 * PRIVATE_ALLOCATION_LEN); // 960 MiB
+ 
+-        // Still at 960 MiB with 2 idle bufferless blocks (21 at 1020 ms, 22 at 1050 ms):
+-        // at 1100 ms block 21 is only 80 ms old -> wait until 1120 ms; at 1120 ms trim block 21.
+-        assert_eq!(
+-            state.private_texture_soft_trim(1_100_000_000),
+-            Some(Err(1_120_000_000))
+-        );
+-        let now_120ms = Stamp {
+-            at: 1_120_000_000,
+-            events: 20,
+-        };
+-        assert!(matches!(
+-            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_120ms), None),
+-            Rule::Free(mem, Cause::OverBound) if mem == vk::DeviceMemory::from_raw(21)
+-        ));
+-        state
+-            .take_out(MemoryClass::Private, vk::DeviceMemory::from_raw(21))
+-            .expect("remove trimmed block 21");
+-
+-        // Push another live block so total is 960 MiB again with ONLY 1 idle bufferless block (22):
+-        // warm reserve of 1 must be preserved even when older than 100 ms.
+-        state.push(make_private(23, false, 1, 0));
+-        assert_eq!(state.private_total_bytes(), 15 * PRIVATE_ALLOCATION_LEN);
+-        let now_200ms = Stamp {
+-            at: 1_200_000_000,
++        // Still at 960 MiB with ONLY 2 idle bufferless blocks (21 at 1020 ms, 22 at 1050 ms):
++        // warm reserve of 2 must be preserved even when older than 1 s.
++        let now_3s = Stamp {
++            at: 3_000_000_000,
+             events: 20,
+         };
+-        assert_eq!(state.private_texture_soft_trim(now_200ms.at), None);
++        assert_eq!(state.private_texture_soft_trim(now_3s.at), None);
+         assert!(matches!(
+-            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_200ms), None),
++            pool.rule_with_mem_avail(&state, MemoryClass::Private, Pass::At(now_3s), None),
+             Rule::KeepUntil(_)
+         ));
+     }
