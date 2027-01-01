@@ -22,6 +22,7 @@
     <string name="nav_home_cores">Ускорение отклика экрана «Домой» (экспериментально)</string>
     <string name="nav_home_cores_detail">Со следующего запуска iOS при касании экрана ненадолго отдавать предпочтение более быстрым ядрам ЦП для экрана «Домой». Действует и внутри приложений и может повысить расход батареи.</string>
     <string name="nav_back">Назад</string>
+    <string name="nav_home">Домашний экран</string>
     <string name="nav_confirm_restart">Перезапустить текущую гостевую систему iOS?</string>
     <string name="nav_output">Медиавыход Android</string>
     <string name="nav_switcher">Переключатель приложений</string>

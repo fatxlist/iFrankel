@@ -59,11 +59,9 @@ final class GuestQuickActions {
     }
 
     private void updateButton() {
-        boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, false);
+        boolean show = active && !restarting && dialog == null && prefs.getBoolean(QuickButton.ENABLED, true);
         if (show && floating == null) {
-            floating = new QuickButton(activity, prefs, background(24,
-                    activity.getColor(R.color.quick_handle_top),
-                    activity.getColor(R.color.quick_handle_bottom)), this::show, panel::home);
+            floating = new QuickButton(activity, prefs, this::show, panel);
             floating.attach(activity.findViewById(android.R.id.content));
         }
         if (floating != null) floating.setVisibility(show ? View.VISIBLE : View.GONE);
@@ -184,25 +182,31 @@ final class GuestQuickActions {
             updateButton();
         });
         LinearLayout navigation = row(box);
+        button(navigation, R.drawable.nav_home, R.string.nav_home, panel::home);
         button(navigation, R.drawable.ic_tray_back, R.string.nav_back, () -> {
             if (panel.backStart(0, panel.getHeight() / 2f)) panel.backEnd(true);
         });
-        button(navigation, R.drawable.ic_tray_switcher, R.string.nav_switcher, panel::appSwitcher);
-        LinearLayout top = row(box);
-        button(top, R.drawable.nav_assist, R.string.nav_enable_assist, () -> guest('E'));
-        ImageButton control = button(top, R.drawable.nav_control, R.string.nav_control, () -> guest('C'));
+        LinearLayout switcherRow = row(box);
+        button(switcherRow, R.drawable.ic_tray_switcher, R.string.nav_switcher, panel::appSwitcher);
+        ImageButton control = button(switcherRow, R.drawable.nav_control, R.string.nav_control, () -> guest('C'));
         control.setContentDescription(activity.getString(R.string.nav_control_hint));
         control.setOnLongClickListener(v -> { close(); guest('N'); return true; });
+        LinearLayout top = row(box);
+        button(top, R.drawable.nav_assist, R.string.nav_enable_assist, () -> guest('E'));
+        button(top, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         LinearLayout middle = row(box);
-        button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
-        LinearLayout mediaRow = row(box);
         if (Build.VERSION.SDK_INT >= 34)
-            button(mediaRow, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
+            button(middle, R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
+        LinearLayout mediaRow = row(box);
         boolean pinned = activity.isScreenPinned();
         ImageButton pin = button(mediaRow, R.drawable.nav_pin,
                 pinned ? R.string.nav_unpin : R.string.nav_pin, activity::toggleScreenPin);
         if (pinned) pin.setColorFilter(activity.getColor(R.color.accent));
+        button(mediaRow, R.drawable.nav_switch, R.string.nav_switch, () -> {
+            activity.unpinIfPinned();
+            activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        });
         if (WatchActivity.available(activity)) {
             LinearLayout companion = row(box);
             button(companion, R.drawable.nav_watch, R.string.companion_open, () -> {
@@ -213,10 +217,6 @@ final class GuestQuickActions {
                     () -> CompanionRemote.show(activity, Device.WATCH));
         }
         LinearLayout bottom = row(box);
-        button(bottom, R.drawable.nav_switch, R.string.nav_switch, () -> {
-            activity.unpinIfPinned();
-            activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        });
         bottom.addView(new HoldPower(), cell());
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(box);
