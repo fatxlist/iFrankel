@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 02:09:01 +0400
+Subject: [PATCH] surface_cache: avoid CopyPool tail stalls, 4-thread fault
+ contention, and prefault large copies
+
+---
+ crates/reims-vgpu-vulkan/src/os.rs            |  6 ++
+ crates/reims-vgpu-vulkan/src/os/linux.rs      | 24 ++++++++
+ .../src/rt_platform/pipeline.rs               |  8 ++-
+ .../src/graphics/decode/surface_cache.rs      | 56 +++++++++++++++++--
+ 4 files changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index f4b6edf341017c8faf9362327acb4853cf3fe1f6..d8fa53bb42f892d27fa9d0069948bdc49fd67995 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -93,6 +93,12 @@ pub fn ask_wake_slice() {}
+ /// no request for a thread's CPU slice.
+ #[cfg(not(any(target_os = "linux", target_os = "android")))]
+ pub fn keep_kernel_slice() {}
++/// Prefaults the interior page-aligned subrange of `[addr, addr + len)` on Linux/Android.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub use host_os::prefault_range;
++/// No-op off Linux/Android.
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++pub fn prefault_range(_addr: usize, _len: usize, _write: bool) {}
+ /// The calling thread yields to the others: a background thread's nice value 10, on Linux.
+ pub fn lower_this_thread() {
+     #[cfg(any(target_os = "linux", target_os = "android"))]
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 2b6f1f4c7217091e051eb5dd1812ec2ecdb9ec03..7e73829fbcf0c432f049bc84ab5c734f95908f3e 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -35,6 +35,30 @@ pub fn register_external_dmabuf(base: u64, len: u64, fd: std::os::fd::OwnedFd) {
+ pub fn unregister_external_dmabuf(base: u64, len: u64) {
+     dma_buf::unregister_external(base, len);
+ }
++
++/// Prefaults the interior page-aligned subrange of `[addr, addr + len)` via `MADV_POPULATE_*`.
++pub fn prefault_range(addr: usize, len: usize, write: bool) {
++    const MADV_POPULATE_READ: libc::c_int = 22;
++    const MADV_POPULATE_WRITE: libc::c_int = 23;
++    let page = usize::try_from(vm::page_size()).unwrap_or(4096).max(4096);
++    let Some(end) = addr.checked_add(len) else {
++        return;
++    };
++    let start = addr.next_multiple_of(page);
++    let end = end & !(page - 1);
++    if end > start {
++        let advice = if write {
++            MADV_POPULATE_WRITE
++        } else {
++            MADV_POPULATE_READ
++        };
++        // SAFETY: strictly interior page-aligned subrange of caller's mapped memory;
++        // EINVAL on dma-heap or older kernels is ignored.
++        unsafe {
++            let _ = libc::madvise(start as *mut libc::c_void, end - start, advice);
++        }
++    }
++}
+ #[cfg(target_env = "gnu")]
+ pub use heap_trim::make_ended;
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 4707f7fa0c9eb324b11fa92ffe295f68ba2312dd..fe224952aa89d96f502c5ce0958f92aae2715fe6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -65,12 +65,15 @@ use std::collections::{BTreeMap, HashMap};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
++#[cfg(test)]
+ use metal2vulkan::Budget;
+ use metal2vulkan::metal::{AttributeFormat, IndexType, StepFunction};
+ use metal2vulkan::pipeline::{
+-    LinkedFunction, LinkedFunctions, StageEntries, StageInputAttributeDescriptor,
+-    StageInputDescriptor, StageInputLayoutDescriptor,
++    LinkedFunction, LinkedFunctions, StageInputAttributeDescriptor, StageInputDescriptor,
++    StageInputLayoutDescriptor,
+ };
++#[cfg(test)]
++use metal2vulkan::pipeline::StageEntries;
+ use metal2vulkan_runtime as rt;
+ 
+ use crate::core::platform::compute::Dispatch;
+@@ -337,6 +340,7 @@ pub(super) fn specialized_function(
+     }
+ }
+ 
++#[cfg(test)]
+ pub(super) fn specialized(
+     sel: &'static str,
+     stage: &rt::FunctionDescriptor,
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 3fbf4dc2b299f88d53a21bdee319edacbe2c3b02..05eed883b658b6e5d7d93ee6f077a2dc0e4c1390 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -2636,6 +2636,11 @@ impl<P: Platform> Named<P> {
+ 
+ /// The minimum surface bytes for [`CopiedPages::copy`] to split across the copy pool's worker
+ /// threads ([`CopyPool`]).
++/// On Android (Pixel 10), 4-thread minor faults over memfd/dma-heap contend on `mmap_lock` / PTL
++/// and sleeping worker wakeups add 1-5 ms tail latency; keep copies on the P-core caller thread.
++#[cfg(target_os = "android")]
++const PARALLEL_COPY_BYTES: u64 = 32 << 20;
++#[cfg(not(target_os = "android"))]
+ const PARALLEL_COPY_BYTES: u64 = 512 << 10;
+ 
+ /// The minimum bytes assigned to each worker chunk when [`CopiedPages::copy`] runs in parallel.
+@@ -2730,23 +2735,23 @@ impl Drop for CopyWorkerGuard<'_> {
+         }
+         g.remaining = g.remaining.saturating_sub(1);
+         if g.remaining == 0 {
+-            g.job = None;
+             self.0.done.notify_one();
+         }
+     }
+ }
+ 
+-/// Held by [`CopyPool::dispatch`] while its workers may use its job: dropped, it waits until
+-/// every worker that claimed the job is done with it.
++/// Held by [`CopyPool::dispatch`] while its workers may use its job: dropped, it cancels any
++/// unclaimed workers immediately and waits only for workers that already claimed the job.
+ struct DispatchWait<'a>(&'a CopyPoolShared);
+ 
+ impl Drop for DispatchWait<'_> {
+     fn drop(&mut self) {
+         let mut g = self.0.state.lock();
++        g.to_claim = 0;
++        g.job = None;
+         while g.remaining > 0 {
+             self.0.done.wait(&mut g);
+         }
+-        g.job = None;
+     }
+ }
+ 
+@@ -2814,7 +2819,7 @@ impl CopyPool {
+             g.generation = g.generation.wrapping_add(1);
+             g.job = Some(job);
+             g.to_claim = active;
+-            g.remaining = active;
++            g.remaining = 0;
+             g.panicked = false;
+             if active >= g.live {
+                 self.shared.wake.notify_all();
+@@ -2983,6 +2988,7 @@ fn copy_worker_loop(shared: Arc<CopyPoolShared>) {
+             };
+             seen = g.generation;
+             g.to_claim -= 1;
++            g.remaining += 1;
+             job
+         };
+         let _guard = CopyWorkerGuard(&shared);
+@@ -3046,6 +3052,8 @@ struct CopiedPages {
+     /// the block's size its `SURFACE_PAGES` gave, which a `BUFFER_OVER_SURFACE_PAGES` is checked
+     /// against, as the block has no view ([`SurfaceCaches::unviewed_buffer`]).
+     block_size: Option<u64>,
++    /// Tracks whether large runs were prefaulted for read (bit 0) or write (bit 1).
++    prefaulted: std::sync::atomic::AtomicU8,
+ }
+ 
+ impl CopiedPages {
+@@ -3079,9 +3087,26 @@ impl CopiedPages {
+             prefix_ends,
+             _hold: None,
+             block_size,
++            prefaulted: std::sync::atomic::AtomicU8::new(0),
+         })
+     }
+ 
++    fn prefault_if_large(&self, total: u64, into: bool) {
++        const PREFAULT_MIN_BYTES: u64 = 2 << 20;
++        if total < PREFAULT_MIN_BYTES {
++            return;
++        }
++        let bit = if into { 2u8 } else { 1u8 };
++        if self.prefaulted.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
++            return;
++        }
++        for &(host, len) in &self.runs {
++            if let Ok(bytes) = usize::try_from(len) {
++                reims_vgpu_vulkan::os::prefault_range(host.addr(), bytes, into);
++            }
++        }
++    }
++
+     /// The pages `view` maps, `length` bytes of them, held by the view while the cache copies
+     /// them (the module doc, "Staged copies"); `None` where it holds fewer.
+     fn of_view<P: Platform>(view: &Arc<SurfaceView<P>>, length: u64) -> Option<Self> {
+@@ -3132,6 +3157,7 @@ impl CopiedPages {
+         if total == 0 {
+             return;
+         }
++        self.prefault_if_large(total, into);
+         let workers = copy_threads(total);
+         if workers <= 1 {
+             // SAFETY: guaranteed by caller.
+@@ -28056,6 +28082,26 @@ pub(super) mod tests {
+         }
+     }
+ 
++    #[test]
++    fn copy_pool_cancels_unclaimed_workers_and_stays_usable() {
++        let len = 4096usize;
++        for round in 0..32u8 {
++            let src: Vec<u8> = (0..4 * len)
++                .map(|i| ((i * 11 + round as usize * 3 + 1) & 0xff) as u8)
++                .collect();
++            let mut dst = vec![0u8; 4 * len];
++            let chunks = four_chunks(&src, &mut dst);
++            // SAFETY: each chunk covers disjoint slices of `src` and `dst`.
++            let ran = unsafe { CopyPool::global().try_run_direct(&chunks) };
++            if !ran {
++                for chunk in &chunks {
++                    unsafe { copy_direct_chunk(chunk.as_slice()) };
++                }
++            }
++            assert_eq!(dst, src, "mismatch in round {round}");
++        }
++    }
++
+     /// Four chunks of one 4 KiB copy each, of `src` into `dst`, the same bytes of each.
+     fn four_chunks(src: &[u8], dst: &mut [u8]) -> Vec<Vec<DirectCopy>> {
+         const LEN: usize = 4096;

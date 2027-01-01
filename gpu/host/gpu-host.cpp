@@ -3946,7 +3946,8 @@ class Host {
       return kIOReturnNoMemory;
     }
     void* target = static_cast<uint8_t*>(ram_base_) + ram_offset;
-    if (mmap(target, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dma_fd, 0) ==
+    // MAP_POPULATE prefaults PTEs ahead of the first CPU copy.
+    if (mmap(target, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_POPULATE, dma_fd, 0) ==
         MAP_FAILED) {
       close(dup_fd);
       close(dma_fd);

@@ -83,3 +83,4 @@ bundle-shrink-a-region-slab-after-a-host-heap-refusa.patch
 decode-pass-verified-two-plane-exclusive-spans-only-.patch
 rt_platform-expose-probed-linear-render-target-plane.patch
 rt_platform-cache-needs_specialization-per-library-f.patch
+surface_cache-avoid-CopyPool-tail-stalls-4-thread-fa.patch
