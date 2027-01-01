@@ -2957,7 +2957,7 @@ bool surface_dma_heap() {
 
 int surface_dma_alloc(uint32_t id, uint64_t ram_offset, uint64_t length) {
   if (g_host.empty() || !id || !length) return -1;
-  const int link = dial();
+  const int link = take_plain();
   if (link < 0) return -1;
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
@@ -2968,9 +2968,9 @@ int surface_dma_alloc(uint32_t id, uint64_t ram_offset, uint64_t length) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int file = -1;
-  const bool ok = exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0;
-  ::close(link);
-  if (!ok) {
+  const bool answered = exchange(link, rq, nullptr, rp, bytes, &file);
+  give_plain(link, answered);
+  if (!answered || rp.result != 0 || file < 0) {
     if (file >= 0) ::close(file);
     return -1;
   }
@@ -2979,7 +2979,7 @@ int surface_dma_alloc(uint32_t id, uint64_t ram_offset, uint64_t length) {
 
 int surface_dma_fd(uint32_t id) {
   if (g_host.empty() || !id) return -1;
-  const int link = dial();
+  const int link = take_plain();
   if (link < 0) return -1;
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
@@ -2988,9 +2988,9 @@ int surface_dma_fd(uint32_t id) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int file = -1;
-  const bool ok = exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0;
-  ::close(link);
-  if (!ok) {
+  const bool answered = exchange(link, rq, nullptr, rp, bytes, &file);
+  give_plain(link, answered);
+  if (!answered || rp.result != 0 || file < 0) {
     if (file >= 0) ::close(file);
     return -1;
   }

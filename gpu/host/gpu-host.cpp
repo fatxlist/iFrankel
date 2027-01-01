@@ -3938,25 +3938,31 @@ class Host {
       close(dma_fd);
       return kIOReturnNoMemory;
     }
-    std::lock_guard<std::mutex> hold(surface_lock_);
-    if (surface_dmabufs_.count(id) || surface_dmabuf_overlaps_locked(ram_offset, length) ||
-        surface_dmabuf_bytes_ + length > kMaxSurfaceDmaHeapBytes) {
-      close(dup_fd);
-      close(dma_fd);
-      return kIOReturnNoMemory;
-    }
     void* target = static_cast<uint8_t*>(ram_base_) + ram_offset;
-    // MAP_POPULATE prefaults PTEs ahead of the first CPU copy.
-    if (mmap(target, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_POPULATE, dma_fd, 0) ==
-        MAP_FAILED) {
-      close(dup_fd);
-      close(dma_fd);
-      return kIOReturnNoMemory;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      if (surface_dmabufs_.count(id) || surface_dmabuf_overlaps_locked(ram_offset, length) ||
+          surface_dmabuf_bytes_ + length > kMaxSurfaceDmaHeapBytes) {
+        close(dup_fd);
+        close(dma_fd);
+        return kIOReturnNoMemory;
+      }
+      if (mmap(target, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dma_fd, 0) ==
+          MAP_FAILED) {
+        close(dup_fd);
+        close(dma_fd);
+        return kIOReturnNoMemory;
+      }
+      rvg_register_dmabuf(target, length, dma_fd);
+      surface_dmabufs_[id] = {dma_fd, ram_offset, length};
+      surface_dmabuf_bytes_ += length;
+      ++surface_dma_made_;
     }
-    rvg_register_dmabuf(target, length, dma_fd);
-    surface_dmabufs_[id] = {dma_fd, ram_offset, length};
-    surface_dmabuf_bytes_ += length;
-    ++surface_dma_made_;
+    // Prefault PTEs outside surface_lock_ so page faults never stall concurrent surface IPC.
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+    (void)madvise(target, length, MADV_POPULATE_WRITE);
     *pass_fd = dup_fd;
     *close_pass_fd = true;
     return kIOReturnSuccess;
