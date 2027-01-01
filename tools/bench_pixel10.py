@@ -373,6 +373,16 @@ def enable_panel_port(port=27042, transport="auto"):
     return 0
 
 
+def force_stop_app(transport="auto"):
+    """Force-stop iDroid after benchmark data collection so it stops using background resources."""
+    res = shell_cmd(f"am force-stop {APP_PACKAGE}", transport=transport, timeout=15, check=False)
+    if res.returncode != 0:
+        print(f"WARNING: failed to force-stop {APP_PACKAGE}: {(res.stderr or '').strip()}", file=sys.stderr)
+        return False
+    print(f"Force-stopped {APP_PACKAGE}.")
+    return True
+
+
 def ensure_foreground(transport="auto", bring_to_front=True):
     res = shell_cmd(
         "dumpsys activity activities | grep -a topResumedActivity",
@@ -587,6 +597,7 @@ def run_benchmark(
     transport="auto",
     no_logs=False,
     compare_path=None,
+    force_stop=True,
 ):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -606,9 +617,11 @@ def run_benchmark(
     capture_shot(out / "end.png", shot_mode=shot_mode, frames=frames, transport=transport)
     print(f"Completed {cycles} cycle(s) in {elapsed:.1f} s (target {duration_s:.1f} s)")
 
+    logs = None if no_logs else pull_logs(out, transport=transport)
+    if force_stop:
+        force_stop_app(transport=transport)
     if no_logs:
         return 0
-    logs = pull_logs(out, transport=transport)
     gpu_log = logs.get("gpu-host.log")
     if not gpu_log:
         print("ERROR: gpu-host.log could not be pulled", file=sys.stderr)
@@ -663,6 +676,7 @@ def parse_args(argv):
     ap.add_argument("--compare", help="Baseline gpu-host.log for parse_bench_log.py --compare.")
     ap.add_argument("--no-logs", action="store_true", help="Skip pulling logs after --run.")
     ap.add_argument("--no-bring-to-front", action="store_true", help="Do not launch iDroid to foreground before running.")
+    ap.add_argument("--no-force-stop", action="store_true", help="Do not force-stop iDroid after collecting data.")
     ap.add_argument("--port", type=int, default=None, help="Override IDROID_PANEL_PORT (default 27042).")
     return ap.parse_args(argv)
 
@@ -704,6 +718,8 @@ def main(argv=None):
                 transport=args.transport,
             )
             print(f"Summary: {len(summary['steps']) - summary['misses']}/{len(summary['steps'])} OK, {summary['misses']} MISS -> {out_dir / 'verify_summary.json'}")
+            if not args.no_force_stop:
+                force_stop_app(transport=args.transport)
             return 1 if summary["misses"] else 0
         duration = args.duration if args.duration is not None else (PASSES_DURATION_S if args.passes else DEFAULT_DURATION_S)
         return run_benchmark(
@@ -717,6 +733,7 @@ def main(argv=None):
             transport=args.transport,
             no_logs=args.no_logs,
             compare_path=args.compare,
+            force_stop=not args.no_force_stop,
         )
     finally:
         panel._close_socket(sock)

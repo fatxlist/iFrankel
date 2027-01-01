@@ -121,6 +121,36 @@ class BenchPixel10Test(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("files/ikernel.args", run.call_args.args[0])
 
+    def test_run_benchmark_force_stops_after_pull_logs_and_respects_opt_out(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_log = Path(tmp) / "gpu-host.log"
+            gpu_log.write_text("", encoding="utf-8")
+
+            def fake_pull(out_dir, transport="auto"):
+                calls.append("pull_logs")
+                return {"gpu-host.log": gpu_log}
+
+            def fake_stop(transport="auto"):
+                calls.append("force_stop")
+                return True
+
+            fake_proc = MagicMock(returncode=0, stdout="ok\n", stderr="")
+            with patch.object(bench, "capture_shot"), patch.object(
+                bench, "pull_logs", side_effect=fake_pull
+            ), patch.object(bench, "force_stop_app", side_effect=fake_stop), patch.object(
+                bench.subprocess, "run", return_value=fake_proc
+            ), contextlib.redirect_stdout(io.StringIO()):
+                rc_default = bench.run_benchmark(
+                    [], tmp, MagicMock(), duration_s=0.01, force_stop=True
+                )
+                rc_skip = bench.run_benchmark(
+                    [], tmp, MagicMock(), duration_s=0.01, force_stop=False
+                )
+        self.assertEqual(rc_default, 0)
+        self.assertEqual(rc_skip, 0)
+        self.assertEqual(calls, ["pull_logs", "force_stop", "pull_logs"])
+
 
 if __name__ == "__main__":
     unittest.main()
