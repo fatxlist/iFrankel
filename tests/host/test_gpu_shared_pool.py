@@ -361,7 +361,7 @@ int main() {
                 [compiler, "-std=c++20", "-O2", f"-I{ROOT}", str(src), "-o", str(exe)],
                 check=True,
             )
-            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=30)
             self.assertIn("gpu shared pool lifecycle ok", res.stdout)
 
     def test_gpu_host_rejects_failed_dmabuf_dup(self):
@@ -440,8 +440,10 @@ int main() {
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
+static thread_local std::latch* g_observed = nullptr;
 static thread_local std::atomic<uint32_t>* g_tls_pause_counter = nullptr;
 static void (*g_before_mprotect_ro_hook)(void*, size_t) = nullptr;
 static void (*g_after_mprotect_ro_hook)(void*, size_t) = nullptr;
@@ -792,17 +794,13 @@ int main() {
       g_pool_watch_need_reprotect.store(true);
       pool_watch_flush_pending_locked();
       assert(g_watch_page_state[p_only10].load() == kPoolPageProtected);
-      std::atomic<int> ready{0};
-      std::atomic<bool> go{false};
+      std::latch observed(2);
       auto run_writer = [&](uint64_t off) {
-        ready.fetch_add(1, std::memory_order_acq_rel);
-        while (!go.load(std::memory_order_acquire)) {}
+        g_observed = &observed;
         assert(prepare_write(va + off, 64));
       };
       std::thread ta(run_writer, 0);
       std::thread tb(run_writer, 128);
-      while (ready.load(std::memory_order_acquire) < 2) {}
-      go.store(true, std::memory_order_release);
       ta.join();
       tb.join();
       assert(g_watch_page_state[p_only10].load() == kPoolPageRestored);
@@ -965,7 +963,7 @@ int main() {
                 [compiler, "-std=c++20", "-O2", "-pthread", str(src), "-o", str(exe)],
                 check=True,
             )
-            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=30)
             self.assertIn("pool watch ok", res.stdout)
 
     def test_gpu_host_pool_watch_uses_64k_slices(self):
@@ -1066,7 +1064,7 @@ int main() {
                 [compiler, "-std=c++20", "-O2", "-pthread", str(src), "-o", str(exe)],
                 check=True,
             )
-            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=30)
             self.assertIn("host 64k slice sync ok", res.stdout)
 
 

@@ -1402,7 +1402,7 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
 // (a script, whose interpreter may be anywhere; a record lock that the close could drop; no descriptor).
 static int validate_sealed_image(const char* guest_path) {
   char host_path[path::kMax];
-  if (const int e = path::resolve_real(guest_path, true, host_path)) return e;
+  if (const int e = path::resolve(guest_path, true, host_path)) return e;
   struct stat st;
   if (access(host_path, X_OK) != 0 || stat(host_path, &st) != 0) return d::err(errno);
   if (!S_ISREG(st.st_mode)) return d::EACCES_;

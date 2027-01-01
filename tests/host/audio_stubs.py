@@ -8,7 +8,7 @@ import tempfile
 PANEL = Path(__file__).resolve().parents[2] / "app/src/dev/idroid/panel"
 # How the panel's onStop hands its link over.
 KEEP, = [s for s in (PANEL / "MainActivity.java").read_text(encoding="utf-8").splitlines() if "BackgroundService.keepAudio(" in s]
-SOURCES = ("AudioLink", "AudioCatchUp", "AudioIdlePolicy", "BackgroundService", "BootWait")
+SOURCES = ("AudioLink", "AudioCatchUp", "AudioIdlePolicy", "AudioReconnectPolicy", "BackgroundService", "BootWait")
 
 BUILDER = "public static class Builder {\n%s\n}\n"
 

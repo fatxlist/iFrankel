@@ -68,7 +68,7 @@ int en0_flags(const NetIfInfo& info) {
 
 // Without a panel (shell and local targets), ask Linux for this route. A direct
 // route, e.g. a cellular or CLAT link, need not have a gateway. Never guess one from the IP.
-uint32_t gateway_to(uint32_t dest, uint32_t src, bool& routed) {
+uint32_t gateway_to(uint32_t dest, uint32_t src) {
   int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (fd < 0) return 0;
   struct Request {
