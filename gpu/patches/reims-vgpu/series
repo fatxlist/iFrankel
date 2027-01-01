@@ -80,3 +80,5 @@ rt_platform-count-vertex-order-inline-discard-reject.patch
 graphics-pass-matrix-only-display-colour-via-flat-ve.patch
 guest-hand-a-signal-s-listeners-out-without-copying-.patch
 bundle-shrink-a-region-slab-after-a-host-heap-refusa.patch
+decode-pass-verified-two-plane-exclusive-spans-only-.patch
+rt_platform-expose-probed-linear-render-target-plane.patch

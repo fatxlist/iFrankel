@@ -167,6 +167,10 @@ enum Op : uint32_t {
   // linear RGB when the display backend defers colour to the GPU layer (kDisplayDefersColor).
   // Older hosts return kIOReturnUnsupported. Of no client.
   kDisplayColor = 24,
+  // Queries the GPU host's probed linear render-target plane layout (out[0..3]:
+  // alignment, size_alignment, rt_tile_bytes, rt_header_bytes). Older hosts return
+  // kIOReturnUnsupported. Of no client.
+  kSurfacePlaneLayout = 25,
   // Optional per-IOSurface /dev/dma_heap/system backing (advertised by kSurfaceDmaHeap in
   // kSurfaceRam's out[1]). Allocates and registers [ram_offset, ram_offset + length) in
   // gpu-host and returns a dup'd dma-buf fd over SCM_RIGHTS.

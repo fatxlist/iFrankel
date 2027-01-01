@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:39:14 +0400
+Subject: [PATCH] rt_platform: expose probed linear render-target plane layout
+ over C API
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu-c/src/graphics.rs           | 18 ++++++++++++++++++
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |  2 +-
+ .../src/rt_platform/device.rs                 | 19 +++++++++++++++++++
+ 3 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 558191a0dba89feeddbc46f5a69b4353466f1e6a..9d9ba0f9323bea5ceed5fc7af78274fa61f63e55 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1109,6 +1109,24 @@ pub extern "C" fn rvg_write_counts() {
+     })
+ }
+ 
++/// Copies the latest Vulkan device's probed linear render-target plane layout
++/// (`[alignment, size_alignment, rt_tile_bytes, rt_header_bytes]`) into `out`.
++///
++/// # Safety
++/// `out` must be writable for 4 `u32` values.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_graphics_linear_plane_layout(out: *mut u32) -> bool {
++    ffi::export(|| {
++        if out.is_null() {
++            return false;
++        }
++        let vals = reims_vgpu_vulkan::rt_platform::linear_plane_layout();
++        // SAFETY: caller guarantees `out` holds 4 writable `u32` elements.
++        unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out, 4) };
++        true
++    })
++}
++
+ /// The device's region: its first byte, page-aligned, and, through `size` where it is not NULL,
+ /// its size, a power of two. The host maps it into the guest as BAR 2, once; it is memory of the
+ /// host's process (on Linux a shared mapping of a memfd of the library's, on macOS private
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 6e17bb2e52d172c16e7c73ea82d33e3b96737168..5f86c6e996f3cc0986897f92709bcdef7ab4bf0a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -109,7 +109,7 @@ pub use buffer::{
+ pub use command::RtCommandBuffer;
+ pub use compute::RtComputeEncoder;
+ pub use descriptor::{PassFields, RateMapFields, TextureFields};
+-pub use device::RtDevice;
++pub use device::{RtDevice, linear_plane_layout};
+ pub use function_table::{RtFunctionHandle, RtFunctionTable};
+ pub use heap::RtHeap;
+ pub use icb::{RtIcb, RtIndirectRenderCommand};
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 2ee56e51d364af94386f5a6abfbdd9c4feb7f8e3..9082c76809785b7b56596b26c463e549fc639da6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1663,6 +1663,15 @@ type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize)>;
+ /// The process's [`Folding`], once a device is made.
+ static COUNTERS: crate::core::sync::Mutex<Folding> = crate::core::sync::Mutex::new(None);
+ 
++/// Driver-probed linear render-target plane layout: `[alignment, size_alignment, rt_tile_bytes, rt_header_bytes]`.
++static LINEAR_PLANE_LAYOUT: crate::core::sync::Mutex<[u32; 4]> =
++    crate::core::sync::Mutex::new([64, 64, 0, 0]);
++
++/// Returns the latest device's probed linear render-target plane layout.
++pub fn linear_plane_layout() -> [u32; 4] {
++    *LINEAR_PLANE_LAYOUT.lock()
++}
++
+ /// The over-copies' kinds the process logged ([`note_over_copy_kinds`]), over its devices, in the
+ /// order logged: at most rt's 256 of each device.
+ static OVER_COPY_KINDS_LOGGED: crate::core::sync::Mutex<Vec<rt::OverCopyKind>> =
+@@ -2997,6 +3006,16 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+         fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
+     // The process's latest device (the module's docs), the one before it folded first.
+     follow(device.counters());
++    {
++        let probed = device.linear_plane_layout();
++        let vals = probed.map(|v| u32::try_from(v).unwrap_or(0));
++        *LINEAR_PLANE_LAYOUT.lock() = vals;
++        log::info!(
++            target: TARGET,
++            "linear plane layout: align={} size_align={} rt_tile_bytes={} rt_header_bytes={}",
++            vals[0], vals[1], vals[2], vals[3]
++        );
++    }
+     // Its gauges in the log, where the log asks for them (`super::gauge_log`).
+     super::gauge_log::start();
+     let mut facts = facts(&device, floor, &uuid, page_size);
