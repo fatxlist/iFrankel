@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:42:49 +0400
+Subject: [PATCH] pool: wire region dma-buf watch sync into ReachDirtyFilter
+
+When the Shared pool is disabled (non-coherent PowerVR), pass pool_watch_sync with the region base/size into KnownBlocks and attach Block::set_reach_dirty_filter on imported non-coherent dma-buf region blocks.
+
+Upstream-Status: Inappropriate [iFrankel Pixel 10 optimization]
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/buffer.rs                 | 19 +++++++++++++++++++
+ crates/reims-vgpu/src/graphics.rs             | 10 ++++++++++
+ crates/reims-vgpu/src/pool.rs                 |  4 ++++
+ crates/reims-vgpu/src/pool/rt_blocks.rs       | 16 ++++++++++++++++
+ 4 files changed, 49 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 9a44bdf400b9bbbd5a39ade76bb2e4463ed60478..2c859da65c31f1989bca7d77d2265c6784ca6c0a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1033,6 +1033,9 @@ pub struct KnownBlocks {
+     homes: HostMappings,
+     /// Guest write-protection watch state for Shared DMA-BUF pool blocks.
+     pool_watch: Arc<PoolWatch>,
++    /// Guest write-protection watch state for non-coherent region `dma-buf` imports when no
++    /// Shared pool is active: `(region_base, region_size, sync)`.
++    region_watch: Arc<Mutex<Option<(u64, u64, PoolWatchSyncFn)>>>,
+ }
+ 
+ /// Interim, until rt takes the mapping of a dma-buf it imports, which it answers no `contents`
+@@ -1120,6 +1123,12 @@ impl KnownBlocks {
+         *self.pool_watch.sync.lock() = Some(f);
+     }
+ 
++    /// Installs the host callback that filters `Point::Reach` flushes for non-coherent region
++    /// `dma-buf` imports when the Shared pool is disabled.
++    pub fn set_region_watch_sync(&self, region_base: u64, region_size: u64, f: PoolWatchSyncFn) {
++        *self.region_watch.lock() = Some((region_base, region_size, f));
++    }
++
+     /// Registers the guest physical address `gpa` for a Shared pool block `id` and opts it into
+     /// `rt::Block::announce_host_writes` when a pool watch callback is installed.
+     pub fn note_pool_gpa(&self, id: rt::BlockId, gpa: u64) {
+@@ -2717,6 +2726,16 @@ fn dma_buf(
+             }
+             let _ = id.set(block.id);
+             let first = at.as_ptr().addr().to_u64().wrapping_sub(skip);
++            if block.is_non_coherent_import()
++                && let Some((base, size, sync)) = device.known_blocks().region_watch.lock().clone()
++                && first >= base
++                && first.saturating_sub(base).saturating_add(block.len) <= size
++            {
++                let region_offset = first - base;
++                let _ = block.set_reach_dirty_filter(move |mask, runs| {
++                    sync(region_offset, mask, runs);
++                });
++            }
+             let again = None;
+             mapped.0.lock().insert(block.id, Mapped { first, again });
+             Ok((block, skip))
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index b41037ab47437bc8ddcfec0525829e5547a464d9..d3848d0ea22810a64ec83afce1cf8ddf3f9f9dcd 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1138,6 +1138,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 },
+                 None => None,
+             };
++            if shared_pool.is_none()
++                && let (Some(source), Some(watch)) =
++                    (block_source.as_ref(), config.callbacks.pool_watch_sync.as_ref())
++            {
++                source.set_region_watch_sync(
++                    region.base().addr() as u64,
++                    region.size(),
++                    Arc::clone(watch),
++                );
++            }
+             // The guest's processes take blocks of it for their buffers' slabs (`POOL`). An
+             // arm64 guest's processes use the blocks write-back, as an x86-64 guest's do: arm64
+             // boots under TCG and HVF ran on them with no fault (docs/graphics-kext/design.md,
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index 5ba166905b809e7c273a2459e001bebed43143eb..f5654beab2c63e7af2b686ec6cc790a90501f892 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -500,6 +500,10 @@ pub trait BlockSource: Send + Sync {
+     /// blocks before command buffer commits.
+     fn set_pool_watch_sync(&self, _f: PoolWatchSyncFn) {}
+ 
++    /// Installs the host callback that filters `Point::Reach` flushes for non-coherent region
++    /// `dma-buf` imports when the Shared pool is disabled.
++    fn set_region_watch_sync(&self, _region_base: u64, _region_size: u64, _f: PoolWatchSyncFn) {}
++
+     /// Records the guest physical address assigned to a live Shared pool block so host writes
+     /// can be announced via the installed pool watch callback.
+     fn note_pool_gpa(&self, _block: BlockId, _gpa: u64) {}
+diff --git a/crates/reims-vgpu/src/pool/rt_blocks.rs b/crates/reims-vgpu/src/pool/rt_blocks.rs
+index d5e9bdcaa853e34f2596d68af182f4718fe11a2f..c009bd3e94b5e084486cb552b31e6fd68214f139 100644
+--- a/crates/reims-vgpu/src/pool/rt_blocks.rs
++++ b/crates/reims-vgpu/src/pool/rt_blocks.rs
+@@ -108,6 +108,8 @@ pub(crate) trait Knowing: Send + Sync {
+     fn forget(&self, id: rt::BlockId);
+     /// Installs the host callback for Shared pool write-protection sync.
+     fn set_pool_watch_sync(&self, _f: PoolWatchSyncFn) {}
++    /// Installs the host callback for non-coherent region `dma-buf` dirty-page filtering.
++    fn set_region_watch_sync(&self, _region_base: u64, _region_size: u64, _f: PoolWatchSyncFn) {}
+     /// Records the guest physical address assigned to a Shared pool block.
+     fn note_pool_gpa(&self, _id: rt::BlockId, _gpa: u64) {}
+ }
+@@ -128,6 +130,15 @@ impl Knowing for reims_vgpu_vulkan::rt_platform::KnownBlocks {
+         reims_vgpu_vulkan::rt_platform::KnownBlocks::set_pool_watch_sync(self, f);
+     }
+ 
++    fn set_region_watch_sync(&self, region_base: u64, region_size: u64, f: PoolWatchSyncFn) {
++        reims_vgpu_vulkan::rt_platform::KnownBlocks::set_region_watch_sync(
++            self,
++            region_base,
++            region_size,
++            f,
++        );
++    }
++
+     fn note_pool_gpa(&self, id: rt::BlockId, gpa: u64) {
+         reims_vgpu_vulkan::rt_platform::KnownBlocks::note_pool_gpa(self, id, gpa);
+     }
+@@ -257,6 +268,11 @@ impl BlockSource for RtBlocks {
+         self.known.set_pool_watch_sync(f);
+     }
+ 
++    fn set_region_watch_sync(&self, region_base: u64, region_size: u64, f: PoolWatchSyncFn) {
++        self.known
++            .set_region_watch_sync(region_base, region_size, f);
++    }
++
+     fn note_pool_gpa(&self, block: BlockId, gpa: u64) {
+         let id = self.held.lock().get(&block).map(|b| b.id);
+         if let Some(id) = id {

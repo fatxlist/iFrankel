@@ -145,3 +145,4 @@ Ignore-stencil-state-when-the-render-pass-has-no-ste.patch
 Runtime-cap-idle-pool-allocation-age-at-IDLE_MAX_AGE.patch
 Runtime-preload-each-render-record-s-shaders-before-.patch
 Runtime-probe-linear-RT-plane-layout-and-honor-verif.patch
+Runtime-narrow-Shared-reach-spans-and-add-submit-tim.patch

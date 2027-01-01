@@ -1,0 +1,597 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:42:48 +0400
+Subject: [PATCH] Runtime: narrow Shared reach spans and add submit-time
+ ReachDirtyFilter
+
+Defer use_resource buffer coherence to unbound accesses, narrow indirect dispatch/draw argument spans and instanced indexed vertex bindings, and allow non-coherent mapped imports to filter Point::Reach flushes via a 4 KiB dirty-page bitmap (widening cleared protected pages to 4 KiB, intersecting unprotected pages with narrow spans).
+
+Upstream-Status: Inappropriate [iFrankel Pixel 10 optimization]
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/block.rs      |  27 ++
+ crates/metal2vulkan-runtime/src/coherence.rs  | 259 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/command.rs    |  22 ++
+ crates/metal2vulkan-runtime/src/encoder.rs    |   9 +-
+ crates/metal2vulkan-runtime/src/memory.rs     |   3 +
+ .../src/render_encoder.rs                     |  48 +++-
+ .../src/render_encoder/pass_cut.rs            |   5 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 8 files changed, 356 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+index 425b981e895744afec269691629ec929ce37e24e..9e1bc1e89d9a316027105d92987eca7c8d9ed562 100644
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -96,6 +96,33 @@ impl Block {
+         })
+     }
+ 
++    /// Registers a host dirty-page filter invoked on `Point::Reach` flushes for a non-coherent
++    /// mapped import block (`Own::Import { vk_mapped: true, .. }` starting at offset 0 of its
++    /// `VkDeviceMemory`). No-op on coherent devices or other blocks.
++    pub fn set_reach_dirty_filter(
++        &self,
++        filter: impl Fn(&[u64], &mut Vec<(u64, u64)>) + Send + Sync + 'static,
++    ) -> Result<(), Error> {
++        let (core, block) = self.held()?;
++        if let Some(coherence) = &core.coherence {
++            if matches!(
++                block.memory.own,
++                Some(crate::memory::Own::Import {
++                    vk_mapped: true,
++                    ..
++                })
++            ) && block.memory.base() == 0
++            {
++                coherence.set_reach_dirty_filter(
++                    block.memory.device_memory(),
++                    block.memory.len,
++                    Arc::new(filter),
++                );
++            }
++        }
++        Ok(())
++    }
++
+     /// For a `MemoryClass::Shared` pool block on an Android device where
+     /// [`Device::exports_shared_dmabuf`](crate::Device::exports_shared_dmabuf) is true: the
+     /// underlying allocation's exported `dma-buf` fd and this block's byte offset within it.
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index fb194654ec653f65b4e2c700590b80e71bb4f289..076ece21b78935b4229bdc0560c50df632c7856f 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -74,8 +74,22 @@ use crate::device::{lock, Core};
+ use crate::memory::{Memory, MemoryClass};
+ use crate::times::host_time;
+ use ash::vk;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, Weak};
+ 
++/// Host-supplied dirty-page filter invoked on `Point::Reach` flushes for a non-coherent imported
++/// block: given a 4 KiB page mask, appends `(start, end)` byte runs to flush. When bit 0 of
++/// `start` is set (`start | 1`), the run represents protected pages whose dirty bit was just
++/// cleared and must be widened to full 4 KiB pages; otherwise it represents unprotected pages
++/// that should be intersected with the original narrow flush spans.
++pub type ReachDirtyFilter = Arc<dyn Fn(&[u64], &mut Vec<(u64, u64)>) + Send + Sync>;
++
++struct ReachFilterEntry {
++    len: u64,
++    filter: ReachDirtyFilter,
++}
++
+ /// The most ranges a call names from an array on the stack; a call naming more collects them.
+ const ON_STACK: usize = 8;
+ 
+@@ -256,6 +270,12 @@ pub(crate) struct Recorded {
+     pub(crate) reads: Writes,
+     /// What its commands may write, as they name it.
+     pub(crate) writes: Writes,
++    /// Shared buffers declared via `use_resource` with read access, flushed only when a command
++    /// may read or write through an unbound address (`reads_unbound || writes_unbound`).
++    pub(crate) declared_reads: Writes,
++    /// Shared buffers declared via `use_resource` with write access, settled only when a command
++    /// may write through an unbound address (`writes_unbound`).
++    pub(crate) declared_writes: Writes,
+     /// The heaps' blocks it declares with `use_heap`, each once.
+     pub(crate) heaps: Vec<crate::memory::BlockId>,
+     /// What its commands reach, as its commit found it: each submission that carries a segment of
+@@ -275,6 +295,16 @@ impl Recorded {
+         self.writes.add(range);
+     }
+ 
++    /// A buffer was declared via `use_resource` with read access; included only on unbound reach.
++    pub(crate) fn declare_read(&mut self, range: Option<Range>) {
++        self.declared_reads.add(range);
++    }
++
++    /// A buffer was declared via `use_resource` with write access; included only on unbound write.
++    pub(crate) fn declare_wrote(&mut self, range: Option<Range>) {
++        self.declared_writes.add(range);
++    }
++
+     /// The command buffer declares the heap whose memory is block `heap`.
+     pub(crate) fn heap(&mut self, heap: crate::memory::BlockId) {
+         if !self.heaps.contains(&heap) {
+@@ -323,6 +353,15 @@ impl Ranges {
+         let mut tex_in_place_src = Vec::new();
+         let mut tex_heap_src = Vec::new();
+         let mut tex_other_src = Vec::new();
++        if writes_unbound {
++            written.extend_from_slice(&recorded.declared_writes.ranges);
++            written_src.extend_from_slice(&recorded.declared_writes.ranges);
++            reached.extend_from_slice(&recorded.declared_reads.ranges);
++            reads_src.extend_from_slice(&recorded.declared_reads.ranges);
++        } else if reads_unbound {
++            reached.extend_from_slice(&recorded.declared_reads.ranges);
++            reads_src.extend_from_slice(&recorded.declared_reads.ranges);
++        }
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+@@ -398,6 +437,8 @@ pub(crate) struct Coherence {
+     /// The device's `nonCoherentAtomSize`.
+     pub(crate) atom: u64,
+     flight: Mutex<Vec<Weak<Ranges>>>,
++    reach_filters: Mutex<HashMap<vk::DeviceMemory, ReachFilterEntry>>,
++    has_reach_filters: AtomicBool,
+ }
+ 
+ impl Coherence {
+@@ -414,9 +455,136 @@ impl Coherence {
+         (!coherent).then(|| Coherence {
+             atom: atom.max(1),
+             flight: Mutex::new(Vec::new()),
++            reach_filters: Mutex::new(HashMap::new()),
++            has_reach_filters: AtomicBool::new(false),
+         })
+     }
+ 
++    pub(crate) fn set_reach_dirty_filter(
++        &self,
++        memory: vk::DeviceMemory,
++        len: u64,
++        filter: ReachDirtyFilter,
++    ) {
++        let mut filters = lock(&self.reach_filters);
++        filters.insert(memory, ReachFilterEntry { len, filter });
++        self.has_reach_filters.store(true, Ordering::Release);
++    }
++
++    pub(crate) fn remove_reach_dirty_filter(&self, memory: vk::DeviceMemory) {
++        let mut filters = lock(&self.reach_filters);
++        filters.remove(&memory);
++        if filters.is_empty() {
++            self.has_reach_filters.store(false, Ordering::Release);
++        }
++    }
++
++    /// Filters sorted `ranges` for `Point::Reach` through registered per-block dirty-page filters.
++    /// Returns `None` when no filter applies so callers can flush `ranges` without allocating.
++    fn filter_reach_ranges(&self, ranges: &[Range]) -> Option<Vec<Range>> {
++        if ranges.is_empty() || !self.has_reach_filters.load(Ordering::Acquire) {
++            return None;
++        }
++        let mut snapshots: Vec<(vk::DeviceMemory, u64, ReachDirtyFilter)> = Vec::new();
++        {
++            let filters = lock(&self.reach_filters);
++            if filters.is_empty() {
++                return None;
++            }
++            let mut last_mem: Option<vk::DeviceMemory> = None;
++            for r in ranges {
++                if last_mem == Some(r.memory) {
++                    continue;
++                }
++                last_mem = Some(r.memory);
++                if let Some(entry) = filters.get(&r.memory) {
++                    snapshots.push((r.memory, entry.len, Arc::clone(&entry.filter)));
++                }
++            }
++        }
++        if snapshots.is_empty() {
++            return None;
++        }
++        let mut out = Vec::with_capacity(ranges.len());
++        let mut runs = Vec::new();
++        let mut mask_vec = Vec::new();
++        let mut snap_idx = 0;
++        let mut i = 0;
++        while i < ranges.len() {
++            let memory = ranges[i].memory;
++            let mut j = i + 1;
++            while j < ranges.len() && ranges[j].memory == memory {
++                j += 1;
++            }
++            let group = &ranges[i..j];
++            if snap_idx < snapshots.len() && snapshots[snap_idx].0 == memory {
++                let (_, len, ref filter) = snapshots[snap_idx];
++                snap_idx += 1;
++                let total_pages = len.div_ceil(4096);
++                let max_page = group
++                    .iter()
++                    .map(|r| r.end.div_ceil(4096))
++                    .max()
++                    .unwrap_or(0)
++                    .min(total_pages);
++                let words = max_page.div_ceil(64) as usize;
++                if words == 0 {
++                    i = j;
++                    continue;
++                }
++                let mut mask_stack = [0u64; 16];
++                let mask: &mut [u64] = if words <= mask_stack.len() {
++                    &mut mask_stack[..words]
++                } else {
++                    mask_vec.clear();
++                    mask_vec.resize(words, 0);
++                    &mut mask_vec[..]
++                };
++                for r in group {
++                    let p0 = r.start >> 12;
++                    let p1 = r.end.div_ceil(4096).min(max_page);
++                    for p in p0..p1 {
++                        mask[(p >> 6) as usize] |= 1u64 << (p & 63);
++                    }
++                }
++                runs.clear();
++                filter(mask, &mut runs);
++                for &(raw_start, raw_end) in &runs {
++                    let widen = (raw_start & 1) != 0;
++                    let run_start = raw_start & !1;
++                    let run_end = raw_end.min(len);
++                    if run_start >= run_end {
++                        continue;
++                    }
++                    if widen {
++                        if let Some(w) =
++                            Range::widened(memory, run_start, run_end - run_start, len, self.atom)
++                        {
++                            out.push(w);
++                        }
++                    } else {
++                        for r in group {
++                            let lo = r.start.max(run_start);
++                            let hi = r.end.min(run_end);
++                            if lo < hi {
++                                if let Some(w) =
++                                    Range::widened(memory, lo, hi - lo, len, self.atom)
++                                {
++                                    out.push(w);
++                                }
++                            }
++                        }
++                    }
++                }
++            } else {
++                out.extend_from_slice(group);
++            }
++            i = j;
++        }
++        merge(&mut out);
++        Some(out)
++    }
++
+     /// What a command buffer holds of Shared memory as its recording starts, nothing written yet:
+     /// boxed, so a command buffer of a device whose Shared type is host-coherent holds one `None`
+     /// pointer in its place.
+@@ -425,6 +593,8 @@ impl Coherence {
+             atom: self.atom,
+             reads: Writes::default(),
+             writes: Writes::default(),
++            declared_reads: Writes::default(),
++            declared_writes: Writes::default(),
+             heaps: Vec::new(),
+             reach: None,
+         })
+@@ -470,6 +640,12 @@ impl Coherence {
+     /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
+     /// none.
+     pub(crate) fn flush(&self, core: &Core, point: Point, ranges: &[Range]) {
++        let filtered = if matches!(point, Point::Reach) {
++            self.filter_reach_ranges(ranges)
++        } else {
++            None
++        };
++        let ranges = filtered.as_deref().unwrap_or(ranges);
+         if ranges.is_empty() {
+             return;
+         }
+@@ -634,6 +810,8 @@ mod narrow_tests {
+             atom: 64,
+             reads: Writes::default(),
+             writes: Writes::default(),
++            declared_reads: Writes::default(),
++            declared_writes: Writes::default(),
+             heaps: Vec::new(),
+             reach: None,
+         };
+@@ -667,6 +845,87 @@ mod narrow_tests {
+         );
+         assert_eq!(buffer_window_span(4096, 256, Window::Whole), (256, 3840));
+     }
++
++    #[test]
++    fn ranges_of_skips_declared_buffers_without_unbound_access() {
++        let mut recorded = Recorded {
++            atom: 64,
++            reads: Writes::default(),
++            writes: Writes::default(),
++            declared_reads: Writes::default(),
++            declared_writes: Writes::default(),
++            heaps: Vec::new(),
++            reach: None,
++        };
++        let r = Range::widened(vk::DeviceMemory::from_raw(9), 0, 8192, 16384, 64);
++        recorded.declare_read(r);
++        recorded.declare_wrote(r);
++        let kept = crate::kept::ByKind::default();
++        assert!(Ranges::of(&kept, &[], &[], &recorded, false, false).is_none());
++        let read_only = Ranges::of(&kept, &[], &[], &recorded, true, false).unwrap();
++        assert_eq!(read_only.reached, vec![r.unwrap()]);
++        assert!(read_only.written.is_empty());
++        let written = Ranges::of(&kept, &[], &[], &recorded, false, true).unwrap();
++        assert_eq!(written.reached, vec![r.unwrap()]);
++        assert_eq!(written.written, vec![r.unwrap()]);
++    }
++
++    #[test]
++    fn filter_reach_ranges_handles_cleared_unprotected_empty_and_removal() {
++        let coherence = Coherence {
++            atom: 64,
++            flight: Mutex::new(Vec::new()),
++            reach_filters: Mutex::new(HashMap::new()),
++            has_reach_filters: AtomicBool::new(false),
++        };
++        let mem_a = vk::DeviceMemory::from_raw(10);
++        let mem_b = vk::DeviceMemory::from_raw(20);
++        let narrow_a = Range::widened(mem_a, 128, 128, 8192, 64).unwrap();
++        let narrow_a2 = Range::widened(mem_a, 4096 + 64, 64, 8192, 64).unwrap();
++        let unreg_b = Range::widened(mem_b, 0, 256, 4096, 64).unwrap();
++        let ranges = vec![narrow_a, narrow_a2, unreg_b];
++
++        // No filter registered -> fast path returns None.
++        assert!(coherence.filter_reach_ranges(&ranges).is_none());
++
++        // Empty result skips flush for mem_a while keeping unregistered mem_b.
++        coherence.set_reach_dirty_filter(mem_a, 8192, Arc::new(|_mask, _runs| {}));
++        assert_eq!(
++            coherence.filter_reach_ranges(&ranges).unwrap(),
++            vec![unreg_b]
++        );
++        assert!(coherence
++            .filter_reach_ranges(&[narrow_a])
++            .unwrap()
++            .is_empty());
++
++        // Bit 0 == 1 widens cleared page to full 4 KiB (clamped to len);
++        // bit 0 == 0 intersects unprotected page with original narrow range.
++        coherence.set_reach_dirty_filter(
++            mem_a,
++            5000,
++            Arc::new(|mask, runs| {
++                assert_eq!(mask, &[0b11]);
++                runs.push((0 | 1, 4096));
++                runs.push((4096, 8192));
++            }),
++        );
++        let filtered = coherence
++            .filter_reach_ranges(&[narrow_a, narrow_a2])
++            .unwrap();
++        assert_eq!(
++            filtered,
++            vec![
++                Range::widened(mem_a, 0, 4096, 5000, 64).unwrap(),
++                Range::widened(mem_a, 4096 + 64, 64, 5000, 64).unwrap(),
++            ]
++        );
++
++        // Removing the filter resets has_reach_filters and stops filtering.
++        coherence.remove_reach_dirty_filter(mem_a);
++        assert!(!coherence.has_reach_filters.load(Ordering::Acquire));
++        assert!(coherence.filter_reach_ranges(&ranges).is_none());
++    }
+ }
+ 
+ #[cfg(all(test, feature = "coherence-trace"))]
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 54f6e0b4fec27b5fa10d275d6290cc1fa07e1f63..cc57d6f5484869867d71081ac82fc634029c766f 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -3319,6 +3319,14 @@ impl Building {
+         }
+     }
+ 
++    /// Records a `use_resource` read declaration for `buffer`, flushed only on unbound reach.
++    #[inline(always)]
++    pub(crate) fn declare_buffer_read(&mut self, buffer: &impl BufferObject) {
++        if let Some(held) = self.coherence() {
++            held.declare_read(buffer.shared_range(held.atom));
++        }
++    }
++
+     /// Marks `[offset, offset + len)` of `buffer` as read for non-coherent Shared coherence.
+     #[inline(always)]
+     pub(crate) fn read_buffer_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
+@@ -3520,6 +3528,20 @@ impl Building {
+         }
+     }
+ 
++    /// Records a `use_resource` write declaration for `buffer`, settled only on unbound write.
++    pub(crate) fn declare_buffer_write(&mut self, buffer: &impl BufferObject) {
++        if let Some(copy) = buffer.held().1 {
++            copy.note_written();
++        }
++        let Some(id) = buffer.shared_block() else {
++            return;
++        };
++        self.gpu.kept.wrote_blocks.insert(id.0);
++        if let Some(held) = self.coherence() {
++            held.declare_wrote(buffer.shared_range(held.atom));
++        }
++    }
++
+     /// Same as [`wrote_buffer`](Self::wrote_buffer), narrowing non-coherent Shared coherence to
+     /// `[offset, offset + len)`.
+     pub(crate) fn wrote_buffer_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index d9d67cb3f6260e2b3d2b69a497225a50c5e9c300..dceb082282fb9df60c26bbce5d4f0f3f1bdc5624 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1186,7 +1186,8 @@ impl ComputeCommandEncoder {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
+-                building.keep(buffer);
++                building.keep_object_only(BufferObject::object(buffer));
++                building.declare_buffer_read(buffer);
+                 (
+                     [buffer.id(), buffer.tracked_id()],
+                     buffer.is_shared(),
+@@ -1243,7 +1244,7 @@ impl ComputeCommandEncoder {
+         // the Shared type is not host-coherent (`crate::coherence`).
+         if access.writes() {
+             match resource {
+-                Resource::Buffer(buffer) => self.building().wrote_buffer(buffer),
++                Resource::Buffer(buffer) => self.building().declare_buffer_write(buffer),
+                 Resource::Texture(texture) => self.building().wrote_texture(texture),
+                 Resource::IndirectCommandBuffer(_) => {}
+             }
+@@ -1811,8 +1812,8 @@ impl ComputeCommandEncoder {
+         if inner.whole.interface.private_arena.is_some() && matches!(grid, Grid::Indirect(..)) {
+             return Err(Error::Unsupported(Gap::IndirectPrivateArena));
+         }
+-        if let Grid::Indirect(buffer, _) = &grid {
+-            recording(&mut self.building).keep(buffer);
++        if let Grid::Indirect(buffer, offset) = &grid {
++            recording(&mut self.building).keep_span(buffer, *offset, 12);
+         }
+         let direct = match &grid {
+             &Grid::Direct(direct) => Some(direct),
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index d9152037ca69df7bede27188edadd5c4d33c987d..b398598ba9c1cb13a8e7d99e35b6cdac5a25c6d3 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1176,6 +1176,9 @@ struct Given {
+ impl Drop for Block {
+     fn drop(&mut self) {
+         if self.memory.own.is_some() {
++            if let Some(coherence) = &self.core.coherence {
++                coherence.remove_reach_dirty_filter(self.memory.device_memory());
++            }
+             let release = (self.release.get_mut())
+                 .unwrap_or_else(PoisonError::into_inner)
+                 .take();
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 76e2d3570dd8a4165e8a3798f6ab58862eddecdd..e85a9bf8893a1a403783b1477680414d209fd45e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5495,7 +5495,8 @@ impl RenderCommandEncoder {
+                 if !buffer.is_of(building.device.core()) {
+                     return Err(Error::Refused(Refusal::OtherDevice));
+                 }
+-                building.keep(buffer);
++                building.keep_object_only(BufferObject::object(buffer));
++                building.declare_buffer_read(buffer);
+                 let id = [buffer.id(), buffer.tracked_id()];
+                 let place = BufferObject::object(buffer).placement().cloned();
+                 (
+@@ -5553,7 +5554,7 @@ impl RenderCommandEncoder {
+         // the Shared type is not host-coherent (`crate::coherence`).
+         if access.writes() {
+             match resource {
+-                Resource::Buffer(buffer) => self.building().wrote_buffer(buffer),
++                Resource::Buffer(buffer) => self.building().declare_buffer_write(buffer),
+                 Resource::Texture(texture) => self.building().wrote_texture(texture),
+                 Resource::IndirectCommandBuffer(_) => {}
+             }
+@@ -6645,15 +6646,30 @@ impl RenderCommandEncoder {
+                         }
+                     }
+                 } else if recomputed || dirty[VERTEX] != 0 {
++                    let indexed = matches!(call, Call::Indexed { .. });
+                     for vb in &draws.bindings {
+-                        if let Some(Bound::Buffer { buffer, offset, .. }) =
+-                            self.tables[VERTEX].buffers.get(vb.index as usize)
++                        if let Some(Bound::Buffer {
++                            buffer,
++                            offset,
++                            stride,
++                        }) = self.tables[VERTEX].buffers.get(vb.index as usize)
+                         {
+-                            building.read_buffer_span(
+-                                &**buffer,
+-                                *offset,
+-                                buffer.length().saturating_sub(*offset),
+-                            );
++                            let (span_off, span_len) =
++                                if indexed && !empty && vb.input_rate == vk::VertexInputRate::INSTANCE
++                                {
++                                    vb.direct_span(
++                                        *stride,
++                                        *offset,
++                                        buffer.length(),
++                                        0,
++                                        0,
++                                        instance_count,
++                                        base_instance,
++                                    )
++                                } else {
++                                    (*offset, buffer.length().saturating_sub(*offset))
++                                };
++                            building.read_buffer_span(&**buffer, span_off, span_len);
+                         }
+                     }
+                 }
+@@ -7101,10 +7117,18 @@ impl RenderCommandEncoder {
+             building.keep_index_span(buffer, off, len);
+         }
+         let [patch_indices, control_points] = patch_buffers;
+-        for buffer in [arguments, patch_indices, control_points]
+-            .into_iter()
+-            .flatten()
++        if let Call::Indirect {
++            arguments,
++            offset,
++            indices,
++            ..
++        } = call
+         {
++            building.keep_span(arguments, offset, indirect_bytes(indices.is_some()));
++        } else if let Some(buffer) = arguments {
++            building.keep(buffer);
++        }
++        for buffer in [patch_indices, control_points].into_iter().flatten() {
+             building.keep(buffer);
+         }
+         // The push bytes hold the patch draw's index buffers' addresses: other ones fill them
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
+index 198e039429f8eadce92b8ec8b1de8b19d86e14b9..a0342a2f866f568c5679feabb9e87f95b83cd7b5 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder/pass_cut.rs
+@@ -206,9 +206,10 @@ fn carried(from: &Declarations, building: &mut Building, before: &mut Building)
+     if !buffers.is_empty() {
+         for buffer in before.gpu_kept().buffers.iter() {
+             if let Some(access) = buffers.get(&[buffer.id(), buffer.tracked_id()]) {
+-                building.keep_object(buffer);
++                building.keep_object_only(buffer);
++                building.declare_buffer_read(buffer);
+                 if access.writes() {
+-                    building.wrote_buffer(buffer);
++                    building.declare_buffer_write(buffer);
+                 }
+             }
+         }
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index c32053a8e66620baf866b6f1057d967a4c211f1d..593036fe1b5246b10dc73c60d6c9f68cec2a6664 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6309,6 +6309,7 @@ method	metal2vulkan-runtime::Block::dmabuf	#[cfg(unix)] pub fn dmabuf(&self) ->
+ method	metal2vulkan-runtime::Block::external_writes_done	pub fn external_writes_done(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::host_writes_done	pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::is_non_coherent_import	pub fn is_non_coherent_import(&self) -> bool
++method	metal2vulkan-runtime::Block::set_reach_dirty_filter	pub fn set_reach_dirty_filter(&self, filter: impl Fn(&[u64], &mut Vec<(u64, u64)>) + Send + Sync + 'static) -> Result<(), Error>
+ method	metal2vulkan-runtime::Block::wait_until_ready	pub fn wait_until_ready(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::BlockId::get	pub fn get(self) -> u64
+ method	metal2vulkan-runtime::Buffer::block	pub fn block(&self) -> BlockId
