@@ -74,6 +74,7 @@ uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
+int g_frame_pace_max = -1;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
 
@@ -3447,6 +3448,7 @@ void* show_swaps(void*) {
     if (asked_ns) {
       std::lock_guard<std::mutex> hold(g_frame_info.lock);
       auto& pace = g_frame_info.pace;
+      pace.set_max_later(g_frame_pace_max);
       not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
       kept = pace.later();
     }

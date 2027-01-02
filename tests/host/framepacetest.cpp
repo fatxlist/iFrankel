@@ -574,6 +574,27 @@ int main() {
     phase.observe(now + period, period / 2, measured / 2, 0, true);
     check(phase.lead(measured / 2) == measured / 2, "refresh change discards the old phase");
   }
+  {
+    Stream s(k120);
+    s.pace.set_max_later(2);
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 2, "set_max_later(2) caps depth at 2 on 120 Hz");
+    s.beat += 500 * kMs;
+    s.issue();
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 2, "idle reset preserves set_max_later(2)");
+    s.pace.reset();
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 2, "reset() preserves set_max_later(2)");
+    s.pace.set_max_later(1);
+    check(s.pace.later() == 1, "set_max_later(1) immediately clamps live depth");
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 1, "set_max_later(1) caps depth at 1");
+    s.pace.set_max_later(0);
+    check(s.pace.later() == 0, "set_max_later(0) clamps live depth to 0");
+    for (int i = 0; i < 12; ++i) s.frame(k120 / 4, k120 / 8, 1);
+    check(s.pace.later() == 0, "set_max_later(0) caps depth at 0");
+  }
 
   printf("%s\n", failures ? "FAILED" : "done");
   return failures ? 1 : 0;

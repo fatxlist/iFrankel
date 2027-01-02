@@ -28,7 +28,9 @@ class FramePace {
     if (!period || !asked || !lead) return 0;
     const uint64_t idle_reset = std::min<uint64_t>(120 * period, kIdleResetNs);
     if (period != period_ || given < given_ || given - given_ >= idle_reset) {
+      const int cap = cap_;
       *this = {};
+      cap_ = cap;
       period_ = period;
     } else if (given - given_ >= 4 * period) {
       // A gap is a cheap opportunity to step down, but only if several
@@ -146,19 +148,32 @@ class FramePace {
     vote_gpu_need_[vote_next_] = gpu_need;
     vote_next_ = (vote_next_ + 1) % 6;
     spare_ = !miss && spare ? std::min(spare_ + 1, 16u) : 0;
-    if (later_ < most(period_) && __builtin_popcount(votes_) >= 3) {
+    if (later_ < limit(period_) && __builtin_popcount(votes_) >= 3) {
       for (uint64_t need : vote_gpu_need_) gpu_lead_ = std::max(gpu_lead_, need);
       ++later_;
       clear_votes();
     }
   }
 
-  void reset() { *this = {}; }
+  void set_max_later(int max_later) {
+    cap_ = max_later;
+    if (cap_ >= 0 && later_ > static_cast<uint32_t>(cap_)) later_ = static_cast<uint32_t>(cap_);
+  }
+
+  void reset() {
+    const int cap = cap_;
+    *this = {};
+    cap_ = cap;
+  }
   uint32_t later() const { return later_; }
   uint64_t budget_ns() const { return budget_; }
   uint64_t gpu_lead_ns() const { return gpu_lead_; }
 
  private:
+  uint32_t limit(uint64_t period) const {
+    const uint32_t m = most(period);
+    return cap_ < 0 ? m : std::min<uint32_t>(m, static_cast<uint32_t>(cap_));
+  }
   void clear_votes() {
     votes_ = spare_ = vote_next_ = 0;
     std::fill_n(vote_gpu_need_, 6, uint64_t{0});
@@ -175,6 +190,7 @@ class FramePace {
   uint64_t issued_ = 0, last_seq_ = 0;
   unsigned next_ = 0, count_ = 0, missing_ = 0, vote_next_ = 0;
   uint32_t later_ = 0, votes_ = 0, spare_ = 0;
+  int cap_ = -1;
 };
 
 }  // namespace idroid
