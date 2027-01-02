@@ -149,3 +149,4 @@ Runtime-raise-private_texture_soft_trim-min_idle-to-.patch
 Runtime-raise-shader-cache-LRU-manifest-caps-to-1024.patch
 Runtime-give-memoryless-scratch-with-ShaderRead-usag.patch
 Runtime-pool-retired-transient-Memoryless-images-for.patch
+Runtime-raise-transient-Memoryless-pool-cap-to-256-a.patch

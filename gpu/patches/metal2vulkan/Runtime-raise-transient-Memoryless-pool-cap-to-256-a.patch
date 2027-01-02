@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:58:25 +0400
+Subject: [PATCH] Runtime: raise transient Memoryless pool cap to 256 and pace
+ inline frees
+
+---
+ crates/metal2vulkan-runtime/src/memory.rs     |  7 +++++-
+ .../src/tests/memoryless_transient.rs         | 13 +++++-----
+ crates/metal2vulkan-runtime/src/texture.rs    | 24 ++++++++++---------
+ 3 files changed, 26 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 6de479440dc1cb92a15463ff28b88fcc59bd0af3..1332e9795a5833c4183b98f9a5dd296a063afcd6 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4840,7 +4840,12 @@ impl Pool {
+ /// runs with the pool's lock dropped ([`idle_step`]).
+ fn free_idle_inline(core: &Core) {
+     let _paced = Paced::here(core);
+-    crate::texture::free_transient_pool_inline(core);
++    for entry in core.transient_textures.drain() {
++        let free = Freeing::begin(&core.pool, &mut core.pool.lock());
++        // SAFETY: only retired entries live in the pool.
++        unsafe { crate::texture::free_transient_entry_inline(core, entry) };
++        free.ended();
++    }
+     let mut state = core.pool.lock();
+     let mut held = false;
+     loop {
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+index 9d7e29e7640a39bbb31b2d134283e83ef948f312..cfb81bb460cb7cac77d826190f2e72fcbd5f371f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+@@ -252,21 +252,22 @@ fn transient_pool_reuses_lifo_evicts_oldest_and_closes() {
+     assert!(pool.take(&k1).is_none());
+ 
+     // Evicts oldest when exceeding TRANSIENT_POOL_MAX_IDLE.
+-    for i in 1..=(TRANSIENT_POOL_MAX_IDLE as u64) {
++    let cap = TRANSIENT_POOL_MAX_IDLE as u64;
++    for i in 1..=cap {
+         assert!(pool.give_back(entry(k1, i)).is_none());
+     }
+-    let evicted = pool.give_back(entry(k1, 99)).expect("oldest evicted");
++    let evicted = pool.give_back(entry(k1, cap + 1)).expect("oldest evicted");
+     assert_eq!(evicted.image.as_raw(), 1);
+ 
+     // drain() clears entries while leaving pool open.
+     let drained = pool.drain();
+     assert_eq!(drained.len(), TRANSIENT_POOL_MAX_IDLE);
+-    assert!(pool.give_back(entry(k1, 200)).is_none());
++    assert!(pool.give_back(entry(k1, cap + 2)).is_none());
+ 
+     // close_and_drain() returns remaining entries and rejects subsequent give_back().
+     let closed = pool.close_and_drain();
+     assert_eq!(closed.len(), 1);
+-    assert_eq!(closed[0].image.as_raw(), 200);
+-    let rejected = pool.give_back(entry(k1, 201)).expect("rejected after close");
+-    assert_eq!(rejected.image.as_raw(), 201);
++    assert_eq!(closed[0].image.as_raw(), cap + 2);
++    let rejected = pool.give_back(entry(k1, cap + 3)).expect("rejected after close");
++    assert_eq!(rejected.image.as_raw(), cap + 3);
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b0344a011dd082483222541139e731955499a04b..f30c9dee777a29b892127f6c3b287d7cd75018a3 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6564,7 +6564,7 @@ fn prefer_local(mask: u32, local: u32) -> u32 {
+     }
+ }
+ 
+-pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 16;
++pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 256;
+ 
+ /// Key matching a reusable transient `Memoryless` image and its dedicated memory allocation.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -6676,17 +6676,19 @@ pub(crate) fn drain_transient_pool(core: &Core, close: bool) {
+     }
+ }
+ 
+-/// Synchronously destroys and frees all pooled transient entries (called during OOM reclaim).
+-pub(crate) fn free_transient_pool_inline(core: &Core) {
+-    for entry in core.transient_textures.drain() {
+-        // SAFETY: only retired entries live in the pool.
+-        unsafe {
+-            core.device.destroy_image(entry.image, None);
+-            crate::memory::free(&core.device, entry.memory);
+-        }
+-        core.counters.fall(Gauge::Blocks);
+-        core.counters.fall_by(Gauge::TextureOwnBytes, entry.bytes);
++/// Synchronously destroys and frees one pooled transient entry (called during OOM reclaim).
++///
++/// # Safety
++///
++/// No pending GPU work uses `entry.image` or `entry.memory`.
++pub(crate) unsafe fn free_transient_entry_inline(core: &Core, entry: TransientEntry) {
++    // SAFETY: the caller's contract.
++    unsafe {
++        core.device.destroy_image(entry.image, None);
++        crate::memory::free(&core.device, entry.memory);
+     }
++    core.counters.fall(Gauge::Blocks);
++    core.counters.fall_by(Gauge::TextureOwnBytes, entry.bytes);
+ }
+ 
+ /// Memory types carrying `LAZILY_ALLOCATED` without `HOST_VISIBLE` or `PROTECTED`.
