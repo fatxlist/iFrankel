@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 14:53:37 +0400
+Subject: [PATCH] Runtime: sub-allocate transient Memoryless images in
+ LazyPlaces blocks
+
+---
+ crates/metal2vulkan-runtime/src/device.rs  |   5 +
+ crates/metal2vulkan-runtime/src/memory.rs  |   8 +
+ crates/metal2vulkan-runtime/src/places.rs  | 291 +++++++++++++++++++++
+ crates/metal2vulkan-runtime/src/reaper.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs |  86 +++---
+ 5 files changed, 357 insertions(+), 34 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 2e4cf0c7510cd499b1e8f8cb12e531ab5dd305d4..f777aa4f7897fd6f62d9acb133bf6f4c0713481e 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -695,6 +695,8 @@ pub(crate) struct Core {
+     pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
+     /// The blocks textures are placed in.
+     pub(crate) places: Places,
++    /// Sub-allocated lazily allocated blocks for transient `Memoryless` images.
++    pub(crate) lazy_places: crate::places::LazyPlaces,
+     /// Retired transient `Memoryless` images pooled for reuse.
+     pub(crate) transient_textures: crate::texture::TransientPool,
+     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
+@@ -1756,6 +1758,7 @@ impl Device {
+             exports,
+             claims: Mutex::new(HashMap::new()),
+             places: Places::new(),
++            lazy_places: crate::places::LazyPlaces::new(),
+             transient_textures: crate::texture::TransientPool::new(),
+             filler: OnceLock::new(),
+             recorders: Recorders::new(
+@@ -2565,6 +2568,7 @@ fn halt(
+     // it: a consumer may wait for its pages while it still holds the device.
+     if quiesce && idle {
+         crate::texture::drain_transient_pool(core, true);
++        core.lazy_places.drain_idle(core, true);
+         memory::free_given_back(core, deadline);
+     }
+     // The consumer's mappings go here, on the thread that stops the device, whichever thread
+@@ -3246,6 +3250,7 @@ impl Drop for Core {
+         // still alive.
+         self.reaper.drain(self);
+         crate::texture::drain_transient_pool(self, true);
++        self.lazy_places.drain_idle(self, true);
+         // SAFETY: the caches are the device's, and no creation runs: every handle is gone.
+         unsafe { self.caches.close(&self.device, &self.counters) };
+         // The store's removal thread, the one thread no stop ends, is waited for here, so every
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 1332e9795a5833c4183b98f9a5dd296a063afcd6..a171459f5bd8b1d4e4f1c90097c18408e2bdeb5c 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4846,6 +4846,14 @@ fn free_idle_inline(core: &Core) {
+         unsafe { crate::texture::free_transient_entry_inline(core, entry) };
+         free.ended();
+     }
++    for (memory, bytes) in core.lazy_places.take_idle() {
++        let freeing = Freeing::begin(&core.pool, &mut core.pool.lock());
++        // SAFETY: idle lazy blocks have `live == 0`, so no pending work uses them.
++        unsafe { free(&core.device, memory) };
++        core.counters.fall(Gauge::Blocks);
++        core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
++        freeing.ended();
++    }
+     let mut state = core.pool.lock();
+     let mut held = false;
+     loop {
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index d5963801e5b5d37b02e1b47279d4bb4bb9d1bdbf..3408f3dd2af6aac96fc4b9329b4008bc9e8c1bba 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -29,6 +29,237 @@ use std::sync::Mutex;
+ /// The length of the blocks a set takes for places no longer than it.
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
++/// Block size for sub-allocated transient `Memoryless` (`LAZILY_ALLOCATED`) attachments.
++pub(crate) const LAZY_BLOCK_LEN: u64 = BLOCK_LEN;
++
++/// Warm idle lazy blocks kept after all their places release so animations avoid churn.
++pub(crate) const LAZY_BLOCKS_MAX_IDLE: usize = 2;
++
++/// A transient `Memoryless` image's place inside a [`LazyPlaces`] block.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct LazyPlace {
++    block: u64,
++    pub(crate) offset: u64,
++    len: u64,
++}
++
++struct LazyBlock {
++    id: u64,
++    memory_type: u32,
++    memory: ash::vk::DeviceMemory,
++    len: u64,
++    free: Ranges,
++    live: usize,
++}
++
++#[derive(Default)]
++struct LazyState {
++    next_id: u64,
++    closed: bool,
++    blocks: Vec<LazyBlock>,
++}
++
++impl LazyState {
++    fn place_in(
++        &mut self,
++        bits: u32,
++        len: u64,
++        align: u64,
++    ) -> Option<(LazyPlace, ash::vk::DeviceMemory)> {
++        self.blocks.iter_mut().find_map(|block| {
++            if bits & (1u32 << block.memory_type) == 0 {
++                return None;
++            }
++            let offset = block.free.take(len, align)?;
++            block.live += 1;
++            Some((
++                LazyPlace {
++                    block: block.id,
++                    offset,
++                    len,
++                },
++                block.memory,
++            ))
++        })
++    }
++
++    fn insert_and_place(
++        &mut self,
++        memory_type: u32,
++        memory: ash::vk::DeviceMemory,
++        block_len: u64,
++        len: u64,
++        align: u64,
++    ) -> Option<(LazyPlace, ash::vk::DeviceMemory)> {
++        let mut free = Ranges::new(block_len);
++        let offset = free.take(len, align)?;
++        let id = self.next_id;
++        self.next_id += 1;
++        self.blocks.push(LazyBlock {
++            id,
++            memory_type,
++            memory,
++            len: block_len,
++            free,
++            live: 1,
++        });
++        Some((LazyPlace { block: id, offset, len }, memory))
++    }
++
++    fn release(&mut self, place: LazyPlace) -> Vec<(ash::vk::DeviceMemory, u64)> {
++        if let Some(block) = self.blocks.iter_mut().find(|b| b.id == place.block) {
++            block.free.give(place.offset, place.len);
++            block.live -= 1;
++        }
++        let mut evicted = Vec::new();
++        if self.closed {
++            let mut i = 0;
++            while i < self.blocks.len() {
++                if self.blocks[i].live == 0 {
++                    let b = self.blocks.remove(i);
++                    evicted.push((b.memory, b.len));
++                } else {
++                    i += 1;
++                }
++            }
++        } else {
++            let mut idle = self.blocks.iter().filter(|b| b.live == 0).count();
++            let mut i = 0;
++            while idle > LAZY_BLOCKS_MAX_IDLE && i < self.blocks.len() {
++                if self.blocks[i].live == 0 {
++                    let b = self.blocks.remove(i);
++                    evicted.push((b.memory, b.len));
++                    idle -= 1;
++                } else {
++                    i += 1;
++                }
++            }
++        }
++        evicted
++    }
++
++    fn take_idle(&mut self, close: bool) -> Vec<(ash::vk::DeviceMemory, u64)> {
++        if close {
++            self.closed = true;
++        }
++        let mut drained = Vec::new();
++        let mut i = 0;
++        while i < self.blocks.len() {
++            if self.blocks[i].live == 0 {
++                let b = self.blocks.remove(i);
++                drained.push((b.memory, b.len));
++            } else {
++                i += 1;
++            }
++        }
++        drained
++    }
++}
++
++/// Sub-allocator for non-dedicated transient `Memoryless` images in `LAZILY_ALLOCATED` blocks.
++pub(crate) struct LazyPlaces {
++    state: Mutex<LazyState>,
++}
++
++impl LazyPlaces {
++    pub(crate) fn new() -> Self {
++        Self {
++            state: Mutex::new(LazyState::default()),
++        }
++    }
++
++    pub(crate) fn place(
++        &self,
++        core: &Core,
++        memory_type: u32,
++        bits: u32,
++        len: u64,
++        align: u64,
++    ) -> Result<(LazyPlace, ash::vk::DeviceMemory), Error> {
++        {
++            let mut state = lock(&self.state);
++            if state.closed {
++                return Err(Error::Quiesced);
++            }
++            if let Some(hit) = state.place_in(bits, len, align) {
++                return Ok(hit);
++            }
++        }
++        let block_len = LAZY_BLOCK_LEN.min(core.max_block_len);
++        let allocate = ash::vk::MemoryAllocateInfo::default()
++            .allocation_size(block_len)
++            .memory_type_index(memory_type);
++        // SAFETY: `memory_type` is a valid lazily allocated memory type for transient images.
++        // The `LazyPlaces` lock is dropped so `allocate_retried` -> `free_idle_inline` cannot deadlock.
++        let (memory, _) = unsafe {
++            crate::memory::allocate_spilling(
++                core,
++                MemoryClass::Private,
++                1u32 << memory_type,
++                &allocate,
++                block_len,
++                Some(Site::TextureBlock),
++            )
++        }?;
++        let mut state = lock(&self.state);
++        if state.closed {
++            drop(state);
++            // SAFETY: `memory` was never bound to any image.
++            unsafe { core.device.free_memory(memory, None) };
++            core.counters.fall(Gauge::Blocks);
++            return Err(Error::Quiesced);
++        }
++        if let Some(hit) = state.place_in(bits, len, align) {
++            drop(state);
++            // SAFETY: `memory` was never bound to any image.
++            unsafe { core.device.free_memory(memory, None) };
++            core.counters.fall(Gauge::Blocks);
++            return Ok(hit);
++        }
++        if let Some(first) = state.insert_and_place(memory_type, memory, block_len, len, align) {
++            core.counters.rise_by(Gauge::TextureOwnBytes, block_len);
++            return Ok(first);
++        }
++        drop(state);
++        // SAFETY: `memory` was never bound to any image.
++        unsafe { core.device.free_memory(memory, None) };
++        core.counters.fall(Gauge::Blocks);
++        Err(Error::out_of_device_memory())
++    }
++
++    pub(crate) fn release(&self, core: &Core, place: LazyPlace) {
++        let evicted = lock(&self.state).release(place);
++        for (memory, bytes) in evicted {
++            // SAFETY: evicted blocks have `live == 0`, so no pending work uses them.
++            unsafe {
++                core.pool.give_back_loose(crate::memory::Loose::Texture {
++                    memory,
++                    bytes,
++                    spilled: 0,
++                });
++            }
++        }
++    }
++
++    pub(crate) fn take_idle(&self) -> Vec<(ash::vk::DeviceMemory, u64)> {
++        lock(&self.state).take_idle(false)
++    }
++
++    pub(crate) fn drain_idle(&self, core: &Core, close: bool) {
++        let drained = lock(&self.state).take_idle(close);
++        for (memory, bytes) in drained {
++            // SAFETY: drained blocks have `live == 0`, so no pending work uses them.
++            unsafe {
++                core.pool.give_back_loose(crate::memory::Loose::Texture {
++                    memory,
++                    bytes,
++                    spilled: 0,
++                });
++            }
++        }
++    }
++}
++
+ /// Maximum size of a small placed texture (4 MiB, matching `BLOCK_LEN / SPARSE` and
+ /// `MAPPED_OVER_MAX_ENTRY_BYTES`): small long-lived textures (glyphs, icons, `scale=0.25`
+ /// backdrops) are placed in their own `64 MiB` blocks so they can never pin a transient `64 MiB`
+@@ -509,4 +740,64 @@ mod tests {
+         assert_eq!(g.texture_block_bytes, 0);
+         assert_eq!(g.texture_block_held_bytes, 0);
+     }
++
++    #[test]
++    fn lazy_places_suballocates_keeps_warm_idle_evicts_excess_and_drains() {
++        use ash::vk::{DeviceMemory, Handle};
++
++        let mut state = LazyState::default();
++        let mem = |raw: u64| DeviceMemory::from_raw(raw);
++        let blen = LAZY_BLOCK_LEN;
++
++        // Sub-allocate two aligned places in block 1 (memory type 2).
++        let (p1, m1) = state
++            .insert_and_place(2, mem(101), blen, 1 << 20, 64 << 10)
++            .expect("first place");
++        let (p2, m2) = state
++            .place_in(1 << 2, 2 << 20, 256 << 10)
++            .expect("sub-allocated place");
++        assert_eq!(m1, m2);
++        assert_eq!(p1.block, p2.block);
++        assert_eq!(p2.offset % (256 << 10), 0);
++        assert!(p2.offset >= 1 << 20);
++
++        // memory_type_bits filter rejects incompatible block.
++        assert!(state.place_in(1 << 3, 1 << 20, 64 << 10).is_none());
++
++        // Release both places: block 1 becomes idle and stays warm (<= LAZY_BLOCKS_MAX_IDLE).
++        assert!(state.release(p1).is_empty());
++        assert!(state.release(p2).is_empty());
++        assert_eq!(state.blocks.len(), 1);
++        assert_eq!(state.blocks[0].live, 0);
++
++        // Create two more blocks that become idle -> 3 idle blocks total evicts the oldest.
++        let (p3, _) = state
++            .insert_and_place(2, mem(102), blen, 1 << 20, 64 << 10)
++            .expect("block 2");
++        let (p4, _) = state
++            .insert_and_place(2, mem(103), blen, 1 << 20, 64 << 10)
++            .expect("block 3");
++        assert!(state.release(p3).is_empty());
++        let evicted = state.release(p4);
++        assert_eq!(evicted.len(), 1);
++        assert_eq!(evicted[0], (mem(101), blen));
++        assert_eq!(state.blocks.len(), LAZY_BLOCKS_MAX_IDLE);
++
++        // take_idle(false) drains all idle blocks while leaving state open.
++        let drained = state.take_idle(false);
++        assert_eq!(drained.len(), LAZY_BLOCKS_MAX_IDLE);
++        assert!(state.blocks.is_empty());
++        assert!(!state.closed);
++
++        // take_idle(true) preserves live block until its release, then evicts immediately.
++        let (p5, _) = state
++            .insert_and_place(2, mem(104), blen, 1 << 20, 64 << 10)
++            .expect("block 4");
++        assert!(state.take_idle(true).is_empty());
++        assert!(state.closed);
++        assert_eq!(state.blocks.len(), 1);
++        let closed_evicted = state.release(p5);
++        assert_eq!(closed_evicted, vec![(mem(104), blen)]);
++        assert!(state.blocks.is_empty());
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 55bf25228a15efa2bc07ae3ca54b44f3ed887c2b..0956f371c767e598e7c9ccd4fb5f0c6685ebb6cf 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -281,6 +281,7 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
+             unsafe { core.pool.give_back_loose(Loose::OverImport { memory }) };
+         }
+         Backing::Placed(place) => core.places.release(core, place),
++        Backing::LazyPlaced(place) => core.lazy_places.release(core, place),
+         Backing::InBlock | Backing::Drawable => {}
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f30c9dee777a29b892127f6c3b287d7cd75018a3..acbce2a78e6cc9f487b554104a6f8ba8533ac35e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2033,6 +2033,8 @@ impl Drop for Image {
+ pub(crate) enum Backing {
+     /// A place in a texture block.
+     Placed(Place),
++    /// A place in a lazily allocated `Memoryless` block.
++    LazyPlaced(crate::places::LazyPlace),
+     /// An allocation of its own, its bytes, and its bytes where it spilled out of device-local
+     /// memory (else 0), counted in the textures' own bytes gauge.
+     Own(vk::DeviceMemory, u64, u64),
+@@ -6564,7 +6566,7 @@ fn prefer_local(mask: u32, local: u32) -> u32 {
+     }
+ }
+ 
+-pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 256;
++pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 32;
+ 
+ /// Key matching a reusable transient `Memoryless` image and its dedicated memory allocation.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -8140,42 +8142,57 @@ impl Made {
+                 // device-local type.
+                 (prefer_local(bits, core.device_local), bits)
+             };
+-            let mut own = vk::MemoryDedicatedAllocateInfo::default().image(image);
+-            let allocate = vk::MemoryAllocateInfo::default()
+-                .allocation_size(requirements.size)
+-                .memory_type_index(memory_type)
+-                .push_next(&mut own);
+-            // SAFETY: the type, and each a spill takes, is one the image's requirements allow, and
+-            // the allocation its own. Its first type is device-local (or lazily allocated for a
+-            // transient image, which never spills), so the allocation takes host charge only where
+-            // it spills.
+-            let (memory, spilled) = unsafe {
+-                memory::allocate_spilling(
++            if is_transient
++                && dedicated.requires_dedicated_allocation == vk::FALSE
++                && requirements.size > 0
++                && requirements.size <= crate::places::LAZY_BLOCK_LEN.min(core.max_block_len)
++            {
++                let (place, memory) = core.lazy_places.place(
+                     core,
+-                    MemoryClass::Private,
+-                    allowed,
+-                    &allocate,
++                    memory_type,
++                    bits,
+                     requirements.size,
+-                    Some(Site::Texture),
+-                )
+-            }?;
+-            let spilled = match !is_transient && spilled {
+-                true => requirements.size,
+-                false => 0,
+-            };
+-            core.counters.rise_by(Gauge::SpilledBytes, spilled);
+-            core.counters
+-                .rise_by(Gauge::TextureOwnBytes, requirements.size);
+-            let backing = if is_transient {
+-                Backing::Transient {
+-                    memory,
+-                    bytes: requirements.size,
+-                    key: TransientKey::of(d, shape, plan),
+-                }
++                    requirements.alignment,
++                )?;
++                (Backing::LazyPlaced(place), memory, place.offset)
+             } else {
+-                Backing::Own(memory, requirements.size, spilled)
+-            };
+-            (backing, memory, 0)
++                let mut own = vk::MemoryDedicatedAllocateInfo::default().image(image);
++                let allocate = vk::MemoryAllocateInfo::default()
++                    .allocation_size(requirements.size)
++                    .memory_type_index(memory_type)
++                    .push_next(&mut own);
++                // SAFETY: the type, and each a spill takes, is one the image's requirements allow, and
++                // the allocation its own. Its first type is device-local (or lazily allocated for a
++                // transient image, which never spills), so the allocation takes host charge only where
++                // it spills.
++                let (memory, spilled) = unsafe {
++                    memory::allocate_spilling(
++                        core,
++                        MemoryClass::Private,
++                        allowed,
++                        &allocate,
++                        requirements.size,
++                        Some(Site::Texture),
++                    )
++                }?;
++                let spilled = match !is_transient && spilled {
++                    true => requirements.size,
++                    false => 0,
++                };
++                core.counters.rise_by(Gauge::SpilledBytes, spilled);
++                core.counters
++                    .rise_by(Gauge::TextureOwnBytes, requirements.size);
++                let backing = if is_transient {
++                    Backing::Transient {
++                        memory,
++                        bytes: requirements.size,
++                        key: TransientKey::of(d, shape, plan),
++                    }
++                } else {
++                    Backing::Own(memory, requirements.size, spilled)
++                };
++                (backing, memory, 0)
++            }
+         };
+         self.backing = Some(backing);
+         // SAFETY: the place or allocation holds the image's size at its alignment, in memory of a
+@@ -8269,6 +8286,7 @@ impl Made {
+                     core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
+                 }
+                 Some(Backing::Placed(place)) => core.places.release(core, place),
++                Some(Backing::LazyPlaced(place)) => core.lazy_places.release(core, place),
+                 Some(Backing::OverImport(memory)) => {
+                     device.free_memory(memory, None);
+                     core.counters.fall(Gauge::Blocks);
