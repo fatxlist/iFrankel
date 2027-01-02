@@ -127,7 +127,7 @@ class BenchPixel10Test(unittest.TestCase):
             gpu_log = Path(tmp) / "gpu-host.log"
             gpu_log.write_text("", encoding="utf-8")
 
-            def fake_pull(out_dir, transport="auto"):
+            def fake_pull(out_dir, transport="auto", logcat_since=None):
                 calls.append("pull_logs")
                 return {"gpu-host.log": gpu_log}
 
@@ -184,6 +184,38 @@ class BenchPixel10Test(unittest.TestCase):
             meta = json.loads((Path(tmp) / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["profile"], "active")
             self.assertEqual(meta["start"]["battery_pct"], 85)
+
+            # With --compare, both report.txt (with --ikernel/--logcat) and compare.txt are written.
+            base_log = Path(tmp) / "base.log"
+            base_log.write_text("", encoding="utf-8")
+            with patch.object(bench, "capture_shot"), patch.object(
+                bench, "shell_cmd", return_value=MagicMock(returncode=0, stdout="01-02 08:00:00.000\n")
+            ), patch.object(
+                bench, "collect_device_meta", return_value={}
+            ), patch.object(
+                bench, "pull_logs", return_value={"gpu-host.log": gpu_log, "ikernel.log": ik_log, "logcat.log": lc_log}
+            ) as pull_mock, patch.object(bench, "force_stop_app", return_value=True), patch.object(
+                bench.subprocess, "run", return_value=fake_proc
+            ) as run_mock2, contextlib.redirect_stdout(io.StringIO()):
+                rc2 = bench.run_benchmark(
+                    active_steps, tmp, MagicMock(), duration_s=0.01, compare_path=base_log
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(pull_mock.call_args.kwargs.get("logcat_since"), "01-02 08:00:00.000")
+            self.assertEqual(run_mock2.call_count, 2)
+            self.assertIn("--logcat", run_mock2.call_args_list[0].args[0])
+            self.assertIn("--compare", run_mock2.call_args_list[1].args[0])
+            self.assertTrue((Path(tmp) / "compare.txt").is_file())
+
+    def test_find_sf_layer_prefers_idroid_panel_without_package(self):
+        listing = (
+            "SurfaceView[dev.idroid.panel/dev.idroid.panel.MainActivity]#10\n"
+            "iDroid panel#42\n"
+        )
+        with patch.object(
+            bench, "shell_cmd", return_value=MagicMock(returncode=0, stdout=listing)
+        ):
+            self.assertEqual(bench._find_sf_layer("rish"), "iDroid panel#42")
 
 
 if __name__ == "__main__":

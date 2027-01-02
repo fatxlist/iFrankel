@@ -336,6 +336,7 @@ reims-vgpu: degradation counts: rt-cache-lookup-ns 208600000, rt-render-content-
 """
         logcat = """\
 01-01 00:00:01.000  100  100 I iDroid  : display link: skipped 2 (late 1, superseded 1), unlatched 3 in 2.00 s
+01-01 00:00:01.500  100  100 I iDroidCamera: preview 1280x720: 30.0 fps, overwrites=1, write=1.1 ms
 01-01 00:00:02.000  100  100 I iDroidCamera: preview 1920x1080: 59.4 fps, overwrites=2, write=1.8 ms
 01-01 00:00:03.000  100  100 I iDroidCamera: preview 1920x1080: 60.0 fps, overwrites=0, write=1.5 ms
 01-01 00:00:04.000  100  100 I iDroidEncoder: c2.exynos.h264.encoder encoded 600 frames (10s avgFps=59.9 avgKbps=14200 idr=10)
@@ -360,6 +361,7 @@ reims-vgpu: degradation counts: rt-cache-lookup-ns 208600000, rt-render-content-
             self.assertIn("rt-cache-lookup-ns: 208600000", res.stdout)
             self.assertIn("rt-surface-pages-answer-ns: 51100000", res.stdout)
             self.assertIn("Display link: skipped=2 (late=1, superseded=1) unlatched=3 in 2.00 s", res.stdout)
+            self.assertIn("Camera preview (1280x720, n=1): med=30.0 fps, overwrites=1", res.stdout)
             self.assertIn("Camera preview (1920x1080, n=2): med=59.7 fps, overwrites=2", res.stdout)
             self.assertIn("Camera encoder: frames=600 (10s avgFps=59.9 avgKbps=14200 idr=10)", res.stdout)
             self.assertIn("SurfaceFlinger glass:", res.stdout)

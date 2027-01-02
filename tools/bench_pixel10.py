@@ -19,6 +19,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -531,15 +532,16 @@ def capture_shot(dst_path, shot_mode="screencap", frames=None, transport="auto")
     return dst
 
 
-def pull_logs(out_dir, transport="auto"):
+def pull_logs(out_dir, transport="auto", logcat_since=None):
     """Copy gpu-host.log, ikernel.log, and logcat via /data/local/tmp -> out_dir."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     shared_out = out if str(out).startswith("/storage/emulated/0/") else DEFAULT_DOWNLOAD_DIR / f"idroid-bench-logs-{int(time.time())}"
+    since_opt = f"-T {shlex.quote(logcat_since)} " if logcat_since else ""
     files = [
         ("gpu-host.log", f"run-as {APP_PACKAGE} sh -c 'cat files/gpu-host.log' > /data/local/tmp/idroid-gpu-host.log"),
         ("ikernel.log", f"run-as {APP_PACKAGE} sh -c 'cat files/ikernel.log' > /data/local/tmp/idroid-ikernel.log"),
-        ("logcat.log", "logcat -d -s iDroid:I iDroidCamera:I iDroidEncoder:I > /data/local/tmp/idroid-logcat.log"),
+        ("logcat.log", f"logcat -d {since_opt}-s iDroid:I iDroidCamera:I iDroidEncoder:I > /data/local/tmp/idroid-logcat.log"),
     ]
     tmp_names = {
         "gpu-host.log": "/data/local/tmp/idroid-gpu-host.log",
@@ -650,12 +652,26 @@ def collect_device_meta(transport="auto"):
 
 def _find_sf_layer(transport="auto"):
     res = shell_cmd("dumpsys SurfaceFlinger --list", transport=transport, timeout=10, check=False)
-    candidates = [ln.strip() for ln in (res.stdout or "").splitlines() if APP_PACKAGE in ln]
+    lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+    for ln in lines:
+        if re.search(r"iDroid panel#\d+", ln):
+            return ln
+    candidates = [ln for ln in lines if APP_PACKAGE in ln]
     for pref in ("iDroid panel", "SurfaceView", APP_PACKAGE):
         for ln in candidates:
             if pref in ln:
+                print(
+                    f"WARNING: 'iDroid panel#<id>' not found; falling back to layer {ln!r}",
+                    file=sys.stderr,
+                )
                 return ln
-    return candidates[0] if candidates else None
+    if candidates:
+        print(
+            f"WARNING: 'iDroid panel#<id>' not found; falling back to layer {candidates[0]!r}",
+            file=sys.stderr,
+        )
+        return candidates[0]
+    return None
 
 
 class SfLatencySampler:
@@ -677,6 +693,15 @@ class SfLatencySampler:
             self.layer = None
         if not self.layer:
             return False
+        try:
+            shell_cmd(
+                f"dumpsys SurfaceFlinger --latency-clear {shlex.quote(self.layer)}",
+                transport=self.transport,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
         self.thread = threading.Thread(target=self._run, name="sf-latency", daemon=True)
         self.thread.start()
         return True
@@ -724,6 +749,13 @@ def run_benchmark(
 ):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    logcat_since = None
+    try:
+        dt_res = shell_cmd("date '+%m-%d %H:%M:%S.000'", transport=transport, timeout=10, check=False)
+        if dt_res.returncode == 0 and (dt_res.stdout or "").strip():
+            logcat_since = dt_res.stdout.strip().splitlines()[-1].strip()
+    except Exception:
+        logcat_since = None
     meta_start = collect_device_meta(transport=transport)
     capture_shot(out / "start.png", shot_mode=shot_mode, frames=frames, transport=transport)
     sf_sampler = SfLatencySampler(out / "sf_latency.txt", transport=transport) if sf_latency else None
@@ -784,7 +816,7 @@ def run_benchmark(
     )
     print(f"Completed {cycles} cycle(s) [{profile}] in {elapsed:.1f} s (target {duration_s:.1f} s)")
 
-    logs = None if no_logs else pull_logs(out, transport=transport)
+    logs = None if no_logs else pull_logs(out, transport=transport, logcat_since=logcat_since)
     if force_stop:
         force_stop_app(transport=transport)
     if no_logs:
@@ -794,21 +826,25 @@ def run_benchmark(
         print("ERROR: gpu-host.log could not be pulled", file=sys.stderr)
         return 1
     parser = TOOLS_DIR / "parse_bench_log.py"
-    cmd = [sys.executable, str(parser)]
-    if compare_path:
-        cmd.extend(["--compare", str(compare_path), str(gpu_log)])
-    else:
-        cmd.append(str(gpu_log))
-        if "ikernel.log" in logs:
-            cmd.extend(["--ikernel", str(logs["ikernel.log"])])
-        if "logcat.log" in logs:
-            cmd.extend(["--logcat", str(logs["logcat.log"])])
-        if sf_path is not None and sf_path.is_file():
-            cmd.extend(["--sf", str(sf_path)])
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    full_cmd = [sys.executable, str(parser), str(gpu_log)]
+    if "ikernel.log" in logs:
+        full_cmd.extend(["--ikernel", str(logs["ikernel.log"])])
+    if "logcat.log" in logs:
+        full_cmd.extend(["--logcat", str(logs["logcat.log"])])
+    if sf_path is not None and sf_path.is_file():
+        full_cmd.extend(["--sf", str(sf_path)])
+    res = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
     report = (res.stdout or "") + (res.stderr or "")
     (out / "report.txt").write_text(report, encoding="utf-8")
     print(report, end="")
+    if compare_path:
+        cmp_cmd = [sys.executable, str(parser), "--compare", str(compare_path), str(gpu_log)]
+        cmp_res = subprocess.run(cmp_cmd, capture_output=True, text=True, check=False)
+        cmp_report = (cmp_res.stdout or "") + (cmp_res.stderr or "")
+        (out / "compare.txt").write_text(cmp_report, encoding="utf-8")
+        print("\n" + cmp_report, end="")
+        if res.returncode == 0:
+            return cmp_res.returncode
     return res.returncode
 
 

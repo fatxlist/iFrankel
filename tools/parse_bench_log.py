@@ -787,14 +787,17 @@ def format_single_report(gpu, ikernel=None, logcat=None, sf=None):
                     f"unlatched={dl['unlatched']} in {dl['secs']:.2f} s"
                 )
             if logcat["camera_preview"]:
-                cp = logcat["camera_preview"]
-                med_fps = statistics.median(x["fps"] for x in cp)
-                tot_ov = sum(x["overwrites"] for x in cp)
-                med_wr = statistics.median(x["write_ms"] for x in cp)
-                lines.append(
-                    f"  Camera preview ({cp[-1]['size']}, n={len(cp)}): "
-                    f"med={med_fps:.1f} fps, overwrites={tot_ov}, med_write={med_wr:.1f} ms"
-                )
+                by_size = {}
+                for item in logcat["camera_preview"]:
+                    by_size.setdefault(item["size"], []).append(item)
+                for size, cp in by_size.items():
+                    med_fps = statistics.median(x["fps"] for x in cp)
+                    tot_ov = sum(x["overwrites"] for x in cp)
+                    med_wr = statistics.median(x["write_ms"] for x in cp)
+                    lines.append(
+                        f"  Camera preview ({size}, n={len(cp)}): "
+                        f"med={med_fps:.1f} fps, overwrites={tot_ov}, med_write={med_wr:.1f} ms"
+                    )
             for enc in logcat["encoder_sessions"]:
                 lines.append(
                     f"  Camera encoder: frames={enc['frames']} ({enc['secs']}s "

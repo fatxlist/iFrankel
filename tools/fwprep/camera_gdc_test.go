@@ -122,7 +122,7 @@ func TestCameraBridgeGeometricCorrection(t *testing.T) {
 								equal(name+" preset names", len(ps), len(presets))
 								equal(name+" Common preset", ps["Common"] != nil, true)
 								physical := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
-								for preset, format := range map[string]string{"AVCaptureSessionPresetPhoto": physical, "AVCaptureSessionPreset1920x1080": "1920x1080", "AVCaptureSessionPresetHigh60": "720p30"} {
+								for preset, format := range map[string]string{"AVCaptureSessionPresetPhoto": physical, "AVCaptureSessionPreset1920x1080": "1920x1080", "AVCaptureSessionPresetHigh60": "1920x1080"} {
 									rate := uint64(30)
 									if preset == "AVCaptureSessionPresetHigh60" {
 										rate = uint64(fps)
