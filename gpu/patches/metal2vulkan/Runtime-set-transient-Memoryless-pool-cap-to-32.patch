@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 19:26:03 +0400
+Subject: [PATCH] Runtime: set transient Memoryless pool cap to 32
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f30c9dee777a29b892127f6c3b287d7cd75018a3..129ba0a3bd31915916b2b0556dcf2e86a3b151d3 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6564,7 +6564,8 @@ fn prefer_local(mask: u32, local: u32) -> u32 {
+     }
+ }
+ 
+-pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 256;
++// Keep dedicated Memoryless entries: PowerVR leaks on non-dedicated LAZILY_ALLOCATED sub-allocations and OOMs at 256 idle entries.
++pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 32;
+ 
+ /// Key matching a reusable transient `Memoryless` image and its dedicated memory allocation.
+ #[derive(Clone, Copy, PartialEq, Eq)]

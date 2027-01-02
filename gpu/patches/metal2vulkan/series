@@ -150,5 +150,4 @@ Runtime-raise-shader-cache-LRU-manifest-caps-to-1024.patch
 Runtime-give-memoryless-scratch-with-ShaderRead-usag.patch
 Runtime-pool-retired-transient-Memoryless-images-for.patch
 Runtime-raise-transient-Memoryless-pool-cap-to-256-a.patch
-Runtime-sub-allocate-transient-Memoryless-images-in-.patch
-Runtime-log-LazyPlaces-block-diagnostics.patch
+Runtime-set-transient-Memoryless-pool-cap-to-32.patch
