@@ -151,3 +151,4 @@ Runtime-give-memoryless-scratch-with-ShaderRead-usag.patch
 Runtime-pool-retired-transient-Memoryless-images-for.patch
 Runtime-raise-transient-Memoryless-pool-cap-to-256-a.patch
 Runtime-sub-allocate-transient-Memoryless-images-in-.patch
+Runtime-log-LazyPlaces-block-diagnostics.patch
