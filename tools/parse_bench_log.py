@@ -447,6 +447,8 @@ def parse_sf_latency(path):
         "gap_max_ms": None,
         "over_2x": 0,
         "over_33ms": 0,
+        "approx": False,
+        "periods_ns": [],
     }
     if err is not None:
         return result
@@ -455,9 +457,38 @@ def parse_sf_latency(path):
         return result
     try:
         period, times = sf_present.frames(text.splitlines())
+        result["periods_ns"] = [period]
     except ValueError as exc:
-        result["error"] = f"invalid latency data: {exc}"
-        return result
+        msg = str(exc)
+        if "display period changed" not in msg and "non-overlapping windows" not in msg:
+            result["error"] = f"invalid latency data: {exc}"
+            return result
+        periods = []
+        shown = set()
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 1:
+                try:
+                    val = int(parts[0])
+                except ValueError:
+                    continue
+                if 0 < val <= sf_present.MAX_INT64 and val not in periods:
+                    periods.append(val)
+            elif len(parts) == 3:
+                try:
+                    vals = [int(x) for x in parts]
+                except ValueError:
+                    continue
+                if all(0 < t < sf_present.MAX_INT64 for t in vals):
+                    shown.add(vals[1])
+        times = sorted(shown)
+        if not periods or len(times) < 2:
+            result["error"] = f"invalid latency data: {exc}"
+            return result
+        period = min(periods)
+        result["approx"] = True
+        result["periods_ns"] = periods
+        result["note"] = msg
     gaps = [b - a for a, b in zip(times, times[1:])]
     span_s = (times[-1] - times[0]) / 1e9 if len(times) >= 2 else 0.0
     result["period_ns"] = period
@@ -811,9 +842,13 @@ def format_single_report(gpu, ikernel=None, logcat=None, sf=None):
         elif sf["empty"]:
             lines.append("  empty log (no data)")
         else:
+            extra = ""
+            if sf.get("approx"):
+                ps = ",".join(f"{p / 1e6:.2f}" for p in sf.get("periods_ns", []))
+                extra = f" [approx, periods_ms={ps}]"
             lines.append(
                 f"  frames={sf['frames']} span={sf['span_s']:.2f} s "
-                f"fps={_fmt_num(sf['fps'], 2)} period={sf['period_ns'] / 1e6:.3f} ms"
+                f"fps={_fmt_num(sf['fps'], 2)} period={sf['period_ns'] / 1e6:.3f} ms{extra}"
             )
             lines.append(
                 f"  gaps ms: med={sf['gap_med_ms']:.2f} p95={sf['gap_p95_ms']:.2f} "

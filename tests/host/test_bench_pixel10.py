@@ -209,8 +209,8 @@ class BenchPixel10Test(unittest.TestCase):
 
     def test_find_sf_layer_prefers_idroid_panel_without_package(self):
         listing = (
-            "SurfaceView[dev.idroid.panel/dev.idroid.panel.MainActivity]#10\n"
-            "iDroid panel#42\n"
+            "RequestedLayerState{553b4b0 SurfaceView[dev.idroid.panel/dev.idroid.panel.MainActivity]#10 parentId=9}\n"
+            "RequestedLayerState{iDroid panel#42 parentId=10 z=1}\n"
         )
         with patch.object(
             bench, "shell_cmd", return_value=MagicMock(returncode=0, stdout=listing)

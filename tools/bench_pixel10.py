@@ -651,11 +651,21 @@ def collect_device_meta(transport="auto"):
 
 
 def _find_sf_layer(transport="auto"):
-    res = shell_cmd("dumpsys SurfaceFlinger --list", transport=transport, timeout=10, check=False)
+    res = shell_cmd(
+        "dumpsys SurfaceFlinger --list | grep -a -oE 'iDroid panel#[0-9]+' | head -n 1",
+        transport=transport,
+        timeout=15,
+        check=False,
+    )
+    hit = (res.stdout or "").strip().splitlines()
+    if hit and re.fullmatch(r"iDroid panel#\d+", hit[0].strip()):
+        return hit[0].strip()
+    res = shell_cmd("dumpsys SurfaceFlinger --list", transport=transport, timeout=15, check=False)
     lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
     for ln in lines:
-        if re.search(r"iDroid panel#\d+", ln):
-            return ln
+        m = re.search(r"iDroid panel#\d+", ln)
+        if m:
+            return m.group(0)
     candidates = [ln for ln in lines if APP_PACKAGE in ln]
     for pref in ("iDroid panel", "SurfaceView", APP_PACKAGE):
         for ln in candidates:
@@ -677,7 +687,7 @@ def _find_sf_layer(transport="auto"):
 class SfLatencySampler:
     """Polls overlapping `dumpsys SurfaceFlinger --latency` snapshots on a background thread."""
 
-    def __init__(self, out_path, transport="auto", interval_s=0.5):
+    def __init__(self, out_path, transport="auto", interval_s=0.2):
         self.out_path = Path(out_path)
         self.transport = transport
         self.interval_s = interval_s

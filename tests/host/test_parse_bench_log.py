@@ -367,6 +367,22 @@ reims-vgpu: degradation counts: rt-cache-lookup-ns 208600000, rt-render-content-
             self.assertIn("SurfaceFlinger glass:", res.stdout)
             self.assertIn("over_2x=2 over_33ms=1", res.stdout)
 
+        # LTPO period switch fallback still computes gaps using min period.
+        p1, p2 = 8333333, 24999999
+        t0 = 1_000_000_000
+        ltpo = (
+            f"{p1}\n{t0} {t0} {t0 - 1_000_000}\n{t0 + p1} {t0 + p1} {t0 + p1 - 1_000_000}\n"
+            f"{p2}\n{t0 + p1 + p2} {t0 + p1 + p2} {t0 + p1 + p2 - 1_000_000}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_ltpo = self._write(tmp, "sf_ltpo.txt", ltpo)
+            parsed = parse_bench_log.parse_sf_latency(sf_ltpo)
+            self.assertIsNone(parsed["error"])
+            self.assertTrue(parsed["approx"])
+            self.assertEqual(parsed["period_ns"], p1)
+            self.assertEqual(parsed["frames"], 3)
+            self.assertEqual(parsed["over_2x"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
