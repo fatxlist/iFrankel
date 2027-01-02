@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 12:33:33 +0400
+Subject: [PATCH] Runtime: pool retired transient Memoryless images for reuse
+
+Signed-off-by: fatxlist <fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |   5 +
+ crates/metal2vulkan-runtime/src/memory.rs     |   1 +
+ crates/metal2vulkan-runtime/src/reaper.rs     |  27 +++
+ .../src/tests/memoryless_transient.rs         |  64 ++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 191 ++++++++++++++++--
+ 5 files changed, 275 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 0d008503d2a81ad5bba52d2122d5b362a9730636..2e4cf0c7510cd499b1e8f8cb12e531ab5dd305d4 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -695,6 +695,8 @@ pub(crate) struct Core {
+     pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
+     /// The blocks textures are placed in.
+     pub(crate) places: Places,
++    /// Retired transient `Memoryless` images pooled for reuse.
++    pub(crate) transient_textures: crate::texture::TransientPool,
+     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
+     pub(crate) filler: OnceLock<Filler>,
+     pub(crate) recorders: Recorders,
+@@ -1754,6 +1756,7 @@ impl Device {
+             exports,
+             claims: Mutex::new(HashMap::new()),
+             places: Places::new(),
++            transient_textures: crate::texture::TransientPool::new(),
+             filler: OnceLock::new(),
+             recorders: Recorders::new(
+                 family,
+@@ -2561,6 +2564,7 @@ fn halt(
+     // What the block-maker thread had not freed as it stopped goes here, an import's release with
+     // it: a consumer may wait for its pages while it still holds the device.
+     if quiesce && idle {
++        crate::texture::drain_transient_pool(core, true);
+         memory::free_given_back(core, deadline);
+     }
+     // The consumer's mappings go here, on the thread that stops the device, whichever thread
+@@ -3241,6 +3245,7 @@ impl Drop for Core {
+         // it, which may give a texture block back to the pool), and then the pools of the queues
+         // still alive.
+         self.reaper.drain(self);
++        crate::texture::drain_transient_pool(self, true);
+         // SAFETY: the caches are the device's, and no creation runs: every handle is gone.
+         unsafe { self.caches.close(&self.device, &self.counters) };
+         // The store's removal thread, the one thread no stop ends, is waited for here, so every
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index bc6c3d9d0b635c21298f3a4b1f12d635be58d1b9..6de479440dc1cb92a15463ff28b88fcc59bd0af3 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4840,6 +4840,7 @@ impl Pool {
+ /// runs with the pool's lock dropped ([`idle_step`]).
+ fn free_idle_inline(core: &Core) {
+     let _paced = Paced::here(core);
++    crate::texture::free_transient_pool_inline(core);
+     let mut state = core.pool.lock();
+     let mut held = false;
+     loop {
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 3237ed227f73feffc0ea0511575c90ef853be05a..55bf25228a15efa2bc07ae3ca54b44f3ed887c2b 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -260,6 +260,15 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
+             // SAFETY: the caller's contract: no work uses the memory, and its image is destroyed.
+             unsafe { core.pool.give_back_loose(loose) };
+         }
++        Backing::Transient { memory, bytes, .. } => {
++            let loose = Loose::Texture {
++                memory,
++                bytes,
++                spilled: 0,
++            };
++            // SAFETY: the caller's contract: no work uses the memory, and its image is destroyed.
++            unsafe { core.pool.give_back_loose(loose) };
++        }
+         Backing::Import(memory, bytes) => {
+             // SAFETY: as above.
+             unsafe {
+@@ -306,6 +315,24 @@ pub(crate) fn free(core: &Core, object: Free) {
+             image,
+             backing,
+         } => {
++            if views == [None, None] {
++                if let Backing::Transient { memory, bytes, key } = backing {
++                    if let Some(evicted) =
++                        core.transient_textures
++                            .give_back(crate::texture::TransientEntry {
++                                key,
++                                image,
++                                memory,
++                                bytes,
++                            })
++                    {
++                        // SAFETY: no pending work uses the retired or evicted image.
++                        unsafe { crate::texture::destroy_transient_entry(core, evicted) };
++                    }
++                    core.counters.fall(Gauge::Textures);
++                    return;
++                }
++            }
+             // SAFETY: no pending work uses them: every command buffer and upload that used the
+             // texture held it until it retired, and its elements of set 1 are null.
+             unsafe {
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+index 73215306d7c2e681dc09723ce918d42c1c7a47c4..9d7e29e7640a39bbb31b2d134283e83ef948f312 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+@@ -206,3 +206,67 @@ fn memoryless_textures_skip_home_zero_even_when_pooled() {
+     assert!(!owes_home_zero(true, S::Memoryless));
+     assert!(!owes_home_zero(false, S::Memoryless));
+ }
++
++#[test]
++fn transient_pool_reuses_lifo_evicts_oldest_and_closes() {
++    use super::{TRANSIENT_POOL_MAX_IDLE, TransientEntry, TransientKey, TransientPool};
++    use ash::vk::Handle;
++
++    let key = |w: u32, format: vk::Format, usage: vk::ImageUsageFlags| TransientKey {
++        image_type: vk::ImageType::TYPE_2D,
++        flags: vk::ImageCreateFlags::empty(),
++        format,
++        extent: [w, 64, 1],
++        mip_levels: 1,
++        array_layers: 1,
++        samples: vk::SampleCountFlags::TYPE_1,
++        usage,
++    };
++    let entry = |k: TransientKey, raw: u64| TransientEntry {
++        key: k,
++        image: vk::Image::from_raw(raw),
++        memory: vk::DeviceMemory::from_raw(raw + 1000),
++        bytes: raw * 1024,
++    };
++    let pool = TransientPool::new();
++    let k1 = key(
++        64,
++        vk::Format::R16G16B16A16_SFLOAT,
++        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
++    );
++    let k_size = key(128, k1.format, k1.usage);
++    let k_fmt = key(64, vk::Format::B8G8R8A8_UNORM, k1.usage);
++    let k_use = key(64, k1.format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
++
++    assert!(pool.give_back(entry(k1, 1)).is_none());
++    assert!(pool.give_back(entry(k1, 2)).is_none());
++    assert!(pool.take(&k_size).is_none());
++    assert!(pool.take(&k_fmt).is_none());
++    assert!(pool.take(&k_use).is_none());
++
++    // LIFO reuse: entry 2 returned before entry 1.
++    let (img, mem, bytes) = pool.take(&k1).expect("lifo hit");
++    assert_eq!((img.as_raw(), mem.as_raw(), bytes), (2, 1002, 2048));
++    let (img, _, _) = pool.take(&k1).expect("second hit");
++    assert_eq!(img.as_raw(), 1);
++    assert!(pool.take(&k1).is_none());
++
++    // Evicts oldest when exceeding TRANSIENT_POOL_MAX_IDLE.
++    for i in 1..=(TRANSIENT_POOL_MAX_IDLE as u64) {
++        assert!(pool.give_back(entry(k1, i)).is_none());
++    }
++    let evicted = pool.give_back(entry(k1, 99)).expect("oldest evicted");
++    assert_eq!(evicted.image.as_raw(), 1);
++
++    // drain() clears entries while leaving pool open.
++    let drained = pool.drain();
++    assert_eq!(drained.len(), TRANSIENT_POOL_MAX_IDLE);
++    assert!(pool.give_back(entry(k1, 200)).is_none());
++
++    // close_and_drain() returns remaining entries and rejects subsequent give_back().
++    let closed = pool.close_and_drain();
++    assert_eq!(closed.len(), 1);
++    assert_eq!(closed[0].image.as_raw(), 200);
++    let rejected = pool.give_back(entry(k1, 201)).expect("rejected after close");
++    assert_eq!(rejected.image.as_raw(), 201);
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 9998cdc324168720424ec0058b0b24a3915b2158..b0344a011dd082483222541139e731955499a04b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2036,6 +2036,13 @@ pub(crate) enum Backing {
+     /// An allocation of its own, its bytes, and its bytes where it spilled out of device-local
+     /// memory (else 0), counted in the textures' own bytes gauge.
+     Own(vk::DeviceMemory, u64, u64),
++    /// A transient `Memoryless` attachment's dedicated lazily allocated memory, pooled by
++    /// [`TransientKey`] for reuse without `vkAllocateMemory`/`vkFreeMemory` churn.
++    Transient {
++        memory: vk::DeviceMemory,
++        bytes: u64,
++        key: TransientKey,
++    },
+     /// A place in a block the image holds: a heap's range ([`Device::new_heap_texture`]), or a
+     /// buffer's bytes ([`Buffer::new_texture`]).
+     InBlock,
+@@ -3436,20 +3443,39 @@ impl Device {
+         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
+         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
+         let mut made = match tr {
+-            Some(t) => match try_transient_then_ordinary(
+-                // SAFETY: the device is live, and `t` and `plan` were checked against their image
+-                // format queries; a heap's or a buffer's block is the device's, and the texture
+-                // holds it.
+-                || unsafe { make(core, &d, &shape, &t, Bind::Transient) },
+-                || unsafe { make(core, &d, &shape, &plan, bind) },
+-            ) {
+-                Ok((objects, true)) => {
++            Some(t) => {
++                let key = TransientKey::of(&d, &shape, &t);
++                if let Some((image, memory, bytes)) = core.transient_textures.take(&key) {
+                     (home, plan, is_transient) = (t.home(), t, true);
+-                    Ok(objects)
++                    Ok((
++                        image,
++                        Backing::Transient {
++                            memory,
++                            bytes,
++                            key,
++                        },
++                        bytes,
++                        plan.image_usage(),
++                        None,
++                        None,
++                    ))
++                } else {
++                    match try_transient_then_ordinary(
++                        // SAFETY: the device is live, and `t` and `plan` were checked against their image
++                        // format queries; a heap's or a buffer's block is the device's, and the texture
++                        // holds it.
++                        || unsafe { make(core, &d, &shape, &t, Bind::Transient) },
++                        || unsafe { make(core, &d, &shape, &plan, bind) },
++                    ) {
++                        Ok((objects, true)) => {
++                            (home, plan, is_transient) = (t.home(), t, true);
++                            Ok(objects)
++                        }
++                        Ok((objects, false)) => Ok(objects),
++                        Err(error) => Err(error),
++                    }
+                 }
+-                Ok((objects, false)) => Ok(objects),
+-                Err(error) => Err(error),
+-            },
++            }
+             None => fit_linear(&mut plan, bind, |plan, bind| {
+                 // SAFETY: the device is live, and `plan` was checked against its image format query
+                 // (a retry's without the usages its query was asked with first); a heap's or a
+@@ -6538,6 +6564,131 @@ fn prefer_local(mask: u32, local: u32) -> u32 {
+     }
+ }
+ 
++pub(crate) const TRANSIENT_POOL_MAX_IDLE: usize = 16;
++
++/// Key matching a reusable transient `Memoryless` image and its dedicated memory allocation.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct TransientKey {
++    pub(crate) image_type: vk::ImageType,
++    pub(crate) flags: vk::ImageCreateFlags,
++    pub(crate) format: vk::Format,
++    pub(crate) extent: [u32; 3],
++    pub(crate) mip_levels: u32,
++    pub(crate) array_layers: u32,
++    pub(crate) samples: vk::SampleCountFlags,
++    pub(crate) usage: vk::ImageUsageFlags,
++}
++
++impl TransientKey {
++    fn of(d: &TextureDescriptor, shape: &Shape, plan: &Plan) -> Self {
++        Self {
++            image_type: shape.image_type,
++            flags: plan.flags(shape),
++            format: plan.format,
++            extent: shape.extent,
++            mip_levels: d.mipmap_level_count,
++            array_layers: shape.layers,
++            samples: plan.samples,
++            usage: plan.image_usage(),
++        }
++    }
++}
++
++pub(crate) struct TransientEntry {
++    pub(crate) key: TransientKey,
++    pub(crate) image: vk::Image,
++    pub(crate) memory: vk::DeviceMemory,
++    pub(crate) bytes: u64,
++}
++
++#[derive(Default)]
++struct TransientPoolState {
++    closed: bool,
++    entries: std::collections::VecDeque<TransientEntry>,
++}
++
++/// Bounded LIFO pool of retired transient `Memoryless` `(VkImage, VkDeviceMemory)` pairs.
++pub(crate) struct TransientPool(Mutex<TransientPoolState>);
++
++impl TransientPool {
++    pub(crate) fn new() -> Self {
++        Self(Mutex::new(TransientPoolState::default()))
++    }
++
++    pub(crate) fn take(&self, key: &TransientKey) -> Option<(vk::Image, vk::DeviceMemory, u64)> {
++        let mut state = lock(&self.0);
++        let idx = state.entries.iter().rposition(|e| &e.key == key)?;
++        let entry = state.entries.remove(idx)?;
++        Some((entry.image, entry.memory, entry.bytes))
++    }
++
++    pub(crate) fn give_back(&self, entry: TransientEntry) -> Option<TransientEntry> {
++        let mut state = lock(&self.0);
++        if state.closed {
++            return Some(entry);
++        }
++        state.entries.push_back(entry);
++        if state.entries.len() > TRANSIENT_POOL_MAX_IDLE {
++            state.entries.pop_front()
++        } else {
++            None
++        }
++    }
++
++    pub(crate) fn drain(&self) -> Vec<TransientEntry> {
++        lock(&self.0).entries.drain(..).collect()
++    }
++
++    pub(crate) fn close_and_drain(&self) -> Vec<TransientEntry> {
++        let mut state = lock(&self.0);
++        state.closed = true;
++        state.entries.drain(..).collect()
++    }
++}
++
++/// Destroys a pooled transient image and hands its memory back to the block-maker thread.
++///
++/// # Safety
++///
++/// No pending GPU work uses `entry.image` or `entry.memory`.
++pub(crate) unsafe fn destroy_transient_entry(core: &Core, entry: TransientEntry) {
++    // SAFETY: the caller's contract.
++    unsafe {
++        core.device.destroy_image(entry.image, None);
++        core.pool.give_back_loose(crate::memory::Loose::Texture {
++            memory: entry.memory,
++            bytes: entry.bytes,
++            spilled: 0,
++        });
++    }
++}
++
++/// Drains (and optionally closes) `core.transient_textures`, queuing each entry's free.
++pub(crate) fn drain_transient_pool(core: &Core, close: bool) {
++    let entries = if close {
++        core.transient_textures.close_and_drain()
++    } else {
++        core.transient_textures.drain()
++    };
++    for entry in entries {
++        // SAFETY: only retired entries live in the pool.
++        unsafe { destroy_transient_entry(core, entry) };
++    }
++}
++
++/// Synchronously destroys and frees all pooled transient entries (called during OOM reclaim).
++pub(crate) fn free_transient_pool_inline(core: &Core) {
++    for entry in core.transient_textures.drain() {
++        // SAFETY: only retired entries live in the pool.
++        unsafe {
++            core.device.destroy_image(entry.image, None);
++            crate::memory::free(&core.device, entry.memory);
++        }
++        core.counters.fall(Gauge::Blocks);
++        core.counters.fall_by(Gauge::TextureOwnBytes, entry.bytes);
++    }
++}
++
+ /// Memory types carrying `LAZILY_ALLOCATED` without `HOST_VISIBLE` or `PROTECTED`.
+ pub(crate) fn lazily_allocated_memory_types(memory: &vk::PhysicalDeviceMemoryProperties) -> u32 {
+     let forbidden = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::PROTECTED;
+@@ -8013,7 +8164,16 @@ impl Made {
+             core.counters.rise_by(Gauge::SpilledBytes, spilled);
+             core.counters
+                 .rise_by(Gauge::TextureOwnBytes, requirements.size);
+-            (Backing::Own(memory, requirements.size, spilled), memory, 0)
++            let backing = if is_transient {
++                Backing::Transient {
++                    memory,
++                    bytes: requirements.size,
++                    key: TransientKey::of(d, shape, plan),
++                }
++            } else {
++                Backing::Own(memory, requirements.size, spilled)
++            };
++            (backing, memory, 0)
+         };
+         self.backing = Some(backing);
+         // SAFETY: the place or allocation holds the image's size at its alignment, in memory of a
+@@ -8101,6 +8261,11 @@ impl Made {
+                     // The host charge of a spilled one; one in the Private type took none.
+                     core.counters.fall_by(Gauge::HostBytes, spilled);
+                 }
++                Some(Backing::Transient { memory, bytes, .. }) => {
++                    device.free_memory(memory, None);
++                    core.counters.fall(Gauge::Blocks);
++                    core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
++                }
+                 Some(Backing::Placed(place)) => core.places.release(core, place),
+                 Some(Backing::OverImport(memory)) => {
+                     device.free_memory(memory, None);
